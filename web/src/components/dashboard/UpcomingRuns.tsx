@@ -31,9 +31,13 @@ import { useStats } from "@/lib/queries";
 export function UpcomingRuns() {
   const { data, error, isLoading, refetch } = useStats();
 
-  const upcoming = [...(data?.upcoming_runs ?? [])]
-    .filter((run) => Boolean(run.run_at))
-    .sort((a, b) => new Date(a.run_at).getTime() - new Date(b.run_at).getTime())
+  const upcoming = [
+    ...(data?.upcoming ?? []),
+    ...(data?.upcoming_runs ?? []),
+  ]
+    .map((run) => ({ ...run, at: run.next_fire_at ?? run.run_at }))
+    .filter((run): run is typeof run & { at: string } => Boolean(run.at))
+    .sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime())
     .slice(0, 6);
 
   return (
@@ -79,16 +83,16 @@ export function UpcomingRuns() {
             </TableHeader>
             <TableBody>
               {upcoming.map((run) => (
-                <TableRow key={`${run.schedule_id}-${run.run_at}`}>
+                <TableRow key={`${run.schedule_id}-${run.at}`}>
                   <TableCell className="whitespace-nowrap">
                     <span
                       className="text-sm text-ink"
-                      title={formatDateTime(run.run_at)}
+                      title={formatDateTime(run.at)}
                     >
-                      {formatRelative(run.run_at)}
+                      {formatRelative(run.at)}
                     </span>
                     <span className="block text-xs text-subtle">
-                      {formatTime(run.run_at)}
+                      {formatTime(run.at)}
                     </span>
                   </TableCell>
                   <TableCell className="max-w-[16rem]">
@@ -96,14 +100,14 @@ export function UpcomingRuns() {
                       to={`/schedules/${encodeURIComponent(run.schedule_id)}`}
                       className="block truncate text-sm font-medium text-ink transition-colors hover:text-accent"
                     >
-                      {run.schedule_name || "Unnamed schedule"}
+                      {run.schedule_name || run.task_name || "Unnamed schedule"}
                     </Link>
                     <span className="block font-mono text-2xs text-subtle">
                       {shortId(run.schedule_id)}
                     </span>
                   </TableCell>
                   <TableCell className="hidden max-w-[14rem] truncate text-xs text-muted sm:table-cell">
-                    {triggerLabel(run.trigger)}
+                    {run.trigger ? triggerLabel(run.trigger) : "Scheduled fire"}
                   </TableCell>
                 </TableRow>
               ))}

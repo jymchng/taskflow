@@ -25,6 +25,7 @@ const STATUS_TONES: Record<string, Tone> = {
   cancelled: "neutral",
   disabled: "neutral",
   expired: "neutral",
+  deleted: "neutral",
   healthy: "success",
   ok: "success",
   degraded: "warning",

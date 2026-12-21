@@ -11,6 +11,7 @@ import type { RunFilters } from "@/types/api";
 export const queryKeys = {
   health: ["health"] as const,
   stats: ["stats"] as const,
+  tasks: ["tasks"] as const,
   runs: (filters: RunFilters = {}) => ["runs", filters] as const,
   run: (id: string) => ["runs", id] as const,
   schedules: (filters: Record<string, unknown> = {}) =>
@@ -35,6 +36,60 @@ export function useStats() {
 }
 
 export function useRecentRuns(limit = 8) {
+  return useQuery({
+    queryKey: queryKeys.runs({ limit }),
+    queryFn: ({ signal }) => api.runs.list({ limit }, signal),
+  });
+}
+
+/** Registered task definitions, used by the schedule task picker. */
+export function useTasks() {
+  return useQuery({
+    queryKey: queryKeys.tasks,
+    queryFn: ({ signal }) => api.tasks(signal),
+    staleTime: 60_000,
+  });
+}
+
+/** Every schedule; the list page filters and pages client-side. */
+export function useSchedules() {
+  return useQuery({
+    queryKey: queryKeys.schedules(),
+    queryFn: ({ signal }) => api.schedules.list({}, signal),
+  });
+}
+
+export function useSchedule(id?: string) {
+  return useQuery({
+    queryKey: queryKeys.schedule(id ?? "none"),
+    queryFn: ({ signal }) => api.schedules.get(id as string, signal),
+    enabled: Boolean(id),
+  });
+}
+
+/** Runs belonging to one schedule, newest first. */
+export function useScheduleRuns(scheduleId?: string, limit = 20) {
+  return useQuery({
+    queryKey: queryKeys.runs({ schedule_id: scheduleId, limit }),
+    queryFn: ({ signal }) =>
+      api.runs.list({ schedule_id: scheduleId, limit }, signal),
+    enabled: Boolean(scheduleId),
+    // Follow a dispatched run until it settles; idle schedules stay static.
+    refetchInterval: (query) => {
+      const runs = query.state.data;
+      const pending = runs?.some(
+        (run) => run.status === "queued" || run.status === "running",
+      );
+      return pending ? 5_000 : false;
+    },
+  });
+}
+
+/**
+ * A wide slice of recent runs, used to show each schedule's latest run status
+ * on the list page without a per-row request.
+ */
+export function useLatestRuns(limit = 500) {
   return useQuery({
     queryKey: queryKeys.runs({ limit }),
     queryFn: ({ signal }) => api.runs.list({ limit }, signal),
