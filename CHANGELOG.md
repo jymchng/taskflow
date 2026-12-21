@@ -17,6 +17,11 @@ versions follow [Semantic Versioning](https://semver.org).
 - `SchedulerConfig.dispatch_batch_size` (default `100`) tunes how many due
   schedules one tick claims. `tick_interval` and it are validated eagerly and
   documented in `docs/guides/scheduling.md` and `docs/web-console.md`.
+- Web console test harness: Vitest + Testing Library (jsdom) with `npm test`
+  and `npm run test:watch`, first suites for the shared status mapping, the
+  typed API client's error envelope and pagination, and shared UI components
+  (`ErrorState`, `EmptyState`, `RunStatusBadge`); CI's web job now runs
+  `npm test` before the build.
 
 ### Performance
 

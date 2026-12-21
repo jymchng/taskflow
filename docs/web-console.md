@@ -423,6 +423,24 @@ envelopes and SPA fallback. They use FastAPI's `TestClient` with a temporary
 SQLite database per test and a fast scheduler tick, so no external services are
 required.
 
+The React console under `web/` is tested separately with Vitest and Testing
+Library in a jsdom environment:
+
+```bash
+cd web
+npm ci
+npm test             # vitest run (also runs in CI's web job)
+npm run test:watch   # re-run changed tests while developing
+npm run typecheck    # tsc --noEmit
+npm run build        # typecheck + production build
+```
+
+Test files sit next to the code as `src/**/*.test.ts(x)` (setup in
+`src/test/setup.ts`). They cover the shared status mapping, the typed API
+client's error envelope and query serialization, and shared UI components such
+as `ErrorState`, `EmptyState` and `RunStatusBadge`. Test dependencies are
+dev-only, so they do not change the production bundle.
+
 ## Deployment
 
 - One process is enough: uvicorn serves the API, the scheduler engine, the

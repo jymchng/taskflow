@@ -214,13 +214,27 @@ Reports land in `dist/lighthouse/`.
 
 ## Testing
 
-There is no local test runner in this slice. `npm run typecheck`, `npm run build`
-and `npm run budget` are the local sanity checks; the authoritative gate is the
-`web` job in `.github/workflows/ci.yml` (Node 22, `npm ci`, `npm run build`,
-bundle budget and Lighthouse budget).
+Vitest and Testing Library run the console's unit and component tests in a
+jsdom environment:
+
+```bash
+npm ci               # once, or when dependencies change
+npm test             # vitest run - what CI runs
+npm run test:watch   # re-run changed tests while developing
+npm run typecheck    # tsc --noEmit
+npm run build        # typecheck + production build
+npm run budget       # check dist/ against bundle-budget.json
+```
+
+Tests live next to the code as `*.test.ts(x)` under `src/`; the setup file is
+`src/test/setup.ts`. The first suites cover the shared status mapping, the API
+client's error envelope and query serialization, and shared UI components
+(`ErrorState`, `EmptyState`, `RunStatusBadge`). The `web` job in
+`.github/workflows/ci.yml` (Node 22) runs `npm ci`, `npm test`, `npm run build`,
+the bundle budget and the Lighthouse budget.
 
 ## Known gaps
 
 - The console assumes the admin API is reachable and trusted (no auth UI).
-- No component-test harness yet; the schedules slice documents a manual
-  checklist in `docs/schedules.md` instead.
+- Tests focus on shared helpers and components; page-level flows are still
+  checked manually (see `docs/schedules.md`).
