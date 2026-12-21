@@ -185,6 +185,7 @@ class Scheduler:
                     queue_recovery_interval=self.config.queue_recovery_interval,
                     cleanup_interval=self.config.cleanup_interval,
                     worker_heartbeat_timeout=self.config.worker_heartbeat_timeout,
+                    due_index_refresh_interval=self.config.due_index_refresh_interval,
                     default_misfire_policy=self.config.default_misfire_policy,
                 )
                 await self._engine.start()
@@ -718,10 +719,20 @@ class Scheduler:
         return await self._create_schedule_named(task, spec)
 
     # -- schedule management ------------------------------------------------
+    def _note_schedule_saved(self, record: ScheduleRecord) -> None:
+        """Keep the engine's due index (SCH-011) in sync after a mutation."""
+        if self._engine is not None:
+            self._engine.note_schedule_saved(record)
+
+    def _note_schedule_removed(self, schedule_id: str) -> None:
+        if self._engine is not None:
+            self._engine.note_schedule_removed(schedule_id)
+
     async def pause_schedule(self, schedule_id: str, *, actor: str = "api") -> None:
         await self._ensure_started()
         if not await self.persistence.update_schedule_status(schedule_id, ScheduleStatus.PAUSED):
             raise ScheduleNotFoundError(schedule_id)
+        self._note_schedule_removed(schedule_id)
         self.events.emit(_event("SchedulePaused", schedule_id=schedule_id))
         await self._audit("schedule.pause", "schedule", schedule_id, actor=actor)
 
@@ -740,6 +751,7 @@ class Scheduler:
         )
         record.status = ScheduleStatus.ACTIVE
         await self.persistence.save_schedule(record)
+        self._note_schedule_saved(record)
         self.events.emit(_event("ScheduleResumed", schedule_id=schedule_id))
         await self._audit("schedule.resume", "schedule", schedule_id, actor=actor)
 
@@ -747,12 +759,14 @@ class Scheduler:
         await self._ensure_started()
         if not await self.persistence.update_schedule_status(schedule_id, ScheduleStatus.COMPLETED):
             raise ScheduleNotFoundError(schedule_id)
+        self._note_schedule_removed(schedule_id)
         await self._audit("schedule.cancel", "schedule", schedule_id, actor=actor)
 
     async def delete_schedule(self, schedule_id: str, *, actor: str = "api") -> None:
         await self._ensure_started()
         if not await self.persistence.delete_schedule(schedule_id):
             raise ScheduleNotFoundError(schedule_id)
+        self._note_schedule_removed(schedule_id)
         self.events.emit(_event("ScheduleDeleted", schedule_id=schedule_id))
         await self._audit("schedule.delete", "schedule", schedule_id, actor=actor)
 
@@ -813,6 +827,7 @@ class Scheduler:
         )
         record.status = ScheduleStatus.ACTIVE
         await self.persistence.save_schedule(record)
+        self._note_schedule_saved(record)
 
     # -- schedule lifecycle extensions (PRD 4.7 / SCH-005) -----------------
     async def disable_schedule(self, schedule_id: str, *, actor: str = "api") -> None:
@@ -820,6 +835,7 @@ class Scheduler:
         await self._ensure_started()
         if not await self.persistence.update_schedule_status(schedule_id, ScheduleStatus.DISABLED):
             raise ScheduleNotFoundError(schedule_id)
+        self._note_schedule_removed(schedule_id)
         await self._audit("schedule.disable", "schedule", schedule_id, actor=actor)
 
     async def enable_schedule(self, schedule_id: str, *, actor: str = "api") -> None:
@@ -829,6 +845,7 @@ class Scheduler:
             raise ScheduleNotFoundError(schedule_id)
         record.status = ScheduleStatus.ACTIVE
         await self.persistence.save_schedule(record)
+        self._note_schedule_saved(record)
         await self._audit("schedule.enable", "schedule", schedule_id, actor=actor)
 
     async def clone_schedule(
@@ -872,6 +889,7 @@ class Scheduler:
         await self._ensure_started()
         if not await self.persistence.update_schedule_status(schedule_id, ScheduleStatus.COMPLETED):
             raise ScheduleNotFoundError(schedule_id)
+        self._note_schedule_removed(schedule_id)
         await self._audit("schedule.expire", "schedule", schedule_id, actor=actor)
 
     async def recalculate_schedule(self, schedule_id: str, *, actor: str = "api") -> datetime | None:
@@ -889,6 +907,7 @@ class Scheduler:
             last_fire=record.last_run_at,
         )
         await self.persistence.save_schedule(record)
+        self._note_schedule_saved(record)
         await self._audit("schedule.recalculate", "schedule", schedule_id, actor=actor)
         return record.next_run_at
 
@@ -1017,6 +1036,7 @@ class Scheduler:
             options={**(spec.options or {}), **({"invocation_id": invocation_id} if invocation_id else {})},
         )
         await self.persistence.save_schedule(record)
+        self._note_schedule_saved(record)
         return Schedule(self, record)
 
     async def _create_pending_schedules(self) -> None:

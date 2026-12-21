@@ -174,15 +174,16 @@ The contract suite covers the race explicitly.
 
 ### Engine tuning and introspection
 
-Two `SchedulerConfig` fields (also `TASKFLOW_*` environment variables or TOML
-keys) tune the engine loop:
+Three `SchedulerConfig` fields (also `TASKFLOW_*` environment variables or
+TOML keys) tune the engine loop:
 
 | Field | Default | Meaning |
 |---|---|---|
 | `tick_interval` | `1.0` | Seconds to wait between ticks (also the sleep when idle). |
 | `dispatch_batch_size` | `100` | Maximum due schedules claimed and processed per tick. |
+| `due_index_refresh_interval` | `5.0` | Seconds between authoritative due-scan claims even while the due-index heap says nothing is due (bounds staleness from other processes). |
 
-Both are validated eagerly: a non-positive value raises
+All are validated eagerly: a non-positive value raises
 `ConfigurationError` at `Scheduler(...)` construction, never at first use.
 
 ```python

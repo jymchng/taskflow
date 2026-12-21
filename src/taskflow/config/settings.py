@@ -110,6 +110,10 @@ class SchedulerConfig:
     engine_enabled: bool = True
     tick_interval: float = 1.0
     dispatch_batch_size: int = 100
+    # How often an idle engine still runs the authoritative due-scan claim even
+    # when its due-schedule min-heap says nothing is due (SCH-011). Bounds how
+    # long a schedule changed by another process can go unnoticed.
+    due_index_refresh_interval: float = 5.0
     misfire_grace_seconds: float = 60.0
     misfire_catchup_limit: int = 50
     default_misfire_policy: str = "fire_once"
@@ -151,6 +155,7 @@ class SchedulerConfig:
         valid_queue(self, "default_queue", self.default_queue)
         positive(self, "tick_interval", self.tick_interval)
         positive(self, "dispatch_batch_size", float(self.dispatch_batch_size))
+        positive(self, "due_index_refresh_interval", self.due_index_refresh_interval)
         positive(self, "misfire_grace_seconds", self.misfire_grace_seconds)
         positive(self, "misfire_catchup_limit", float(self.misfire_catchup_limit))
         positive(self, "scheduler_lease_seconds", self.scheduler_lease_seconds)

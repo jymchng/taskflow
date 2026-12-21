@@ -49,6 +49,13 @@ versions follow [Semantic Versioning](https://semver.org).
   (`Cache-Control: public, max-age=31536000, immutable`), the SPA shell is
   `no-cache` so deploys are picked up immediately, and responses of 1 KiB or
   more are gzipped when the client supports it.
+- The scheduler engine keeps a due-schedule min-heap index (SCH-011): an idle
+  tick skips the due-scan claim entirely while the earliest known fire is in
+  the future (0.43 ms -> 0.004 ms CPU per idle tick with 1,000 schedules),
+  while the atomic polling claim remains the correctness layer. The index is
+  rebuilt when it drifts from the store and reconciled periodically through
+  `SchedulerConfig.due_index_refresh_interval` (default `5.0` s) so schedules
+  changed by other processes are still picked up.
 
 ## [0.3.0] - 2026-12-21
 

@@ -22,7 +22,7 @@ applicable to this delivery.
 | SCH-008 | Overlap policies across workers | PASS | `tests/integration/test_scheduling_advanced.py` (forbid/coalesce/queue/replace); cross-worker actives resolved via persisted `schedule_id` |
 | SCH-009 | Preview without dispatching | PASS | `test_preview_schedule_does_not_dispatch`, `test_preview_trigger_pure` |
 | SCH-010 | Deterministic testing via injectable clock | PASS | `tests/unit/test_clock.py`; engine accepts `clock=` (backend clock remains default authority) |
-| SCH-011 | Hybrid (min-heap) scheduler consistent with store | PARTIAL | Polling engine only; the heap optimization is a roadmap item — polling is correct and atomic, the heap is a performance optimization only |
+| SCH-011 | Hybrid (min-heap) scheduler consistent with store | PASS | Due-schedule min-heap index in the engine (`tests/test_scheduler_due_index.py`): idle ticks skip the due scan, the atomic polling claim stays authoritative, and the index is rebuilt on drift |
 | SCH-012 | Calendar exclusions/inclusions tested | PASS | 0.1.0 `tests/unit/test_calendar.py` |
 
 ## 24.2 Reliability
