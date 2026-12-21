@@ -1,0 +1,80 @@
+@import "./tokens.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    @apply bg-canvas font-sans text-base text-ink antialiased;
+  }
+
+  ::selection {
+    background-color: rgb(var(--color-accent) / 0.24);
+  }
+
+  :focus-visible {
+    outline: 2px solid rgb(var(--color-focus));
+    outline-offset: 2px;
+  }
+
+  hr {
+    @apply border-line;
+  }
+
+  [data-numeric] {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Thin, quiet scrollbars; content stays the loudest thing on screen. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--color-border-strong)) transparent;
+  }
+}
+
+@layer components {
+  .skip-link {
+    position: fixed;
+    top: var(--space-stack);
+    left: var(--space-stack);
+    z-index: 100;
+    transform: translateY(-200%);
+    border-radius: var(--radius-md);
+    background-color: rgb(var(--color-surface));
+    padding: 0.5rem 0.875rem;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: rgb(var(--color-ink));
+    box-shadow: var(--shadow-popover);
+  }
+
+  .skip-link:focus {
+    transform: translateY(0);
+  }
+
+  /* Faint paper grain for empty canvases; purely decorative. */
+  .canvas-texture {
+    background-image: radial-gradient(
+      rgb(var(--color-border) / 0.7) 1px,
+      transparent 1px
+    );
+    background-size: 22px 22px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
