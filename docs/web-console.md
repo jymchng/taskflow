@@ -126,6 +126,7 @@ OpenAPI document: `/api/openapi.json`.
 |---|---|---|
 | GET | `/api/health` | `{status, version, scheduler_running, database}` |
 | GET | `/api/tasks` | Registered task definitions `[{name, queue, description?}]` |
+| GET | `/api/workers` | Live worker pool metrics (concurrency, counters, depth, p95) |
 | GET | `/api/schedules` | All schedules, soonest fire first |
 | POST | `/api/schedules` | Create a schedule (`201`) |
 | GET | `/api/schedules/{id}` | One schedule |
@@ -145,6 +146,54 @@ OpenAPI document: `/api/openapi.json`.
 | GET | `/api/scheduler/next-runs?occurrences=&limit=` | Next N fire times per schedule (debug preview) |
 
 Collection endpoints return JSON arrays. `limit` is `1..500` (default `50`).
+
+### Worker pool metrics
+
+`GET /api/workers` returns one entry per running worker pool (the console's
+built-in worker), or `[]` when the scheduler is not running:
+
+```json
+[
+  {
+    "worker_id": "wrk_host_1234_ab12cd34",
+    "state": "running",
+    "queues": ["default"],
+    "concurrency": 10,
+    "active": 2,
+    "claimed": 128,
+    "executed": 126,
+    "failed": 1,
+    "queue_depth": 3,
+    "queue_depths": {"default": 3},
+    "p95_latency_ms": 12.4,
+    "adaptive": {
+      "enabled": true,
+      "limit": 10,
+      "min_concurrency": 2,
+      "max_concurrency": 32,
+      "target_latency_ms": 250.0,
+      "p95_latency_ms": 12.4,
+      "samples": 20,
+      "increases": 3,
+      "decreases": 1,
+      "errors": 0,
+      "last_reason": "latency_within_target"
+    }
+  }
+]
+```
+
+- `concurrency` is the **current** limit (it moves when adaptive concurrency
+  is on), `active` the tasks executing right now.
+- `claimed` counts messages claimed from the queue; `executed` counts attempts
+  that reached a local outcome (success, retry, cancellation or failure);
+  `failed` counts terminal failures (a timed-out attempt is included there).
+- `queue_depth` (and per-queue `queue_depths`) is the backend's pending count:
+  ready + delayed + in-flight messages.
+- `p95_latency_ms` is the 95th percentile of the recent per-task processing
+  latency window; `adaptive` carries the controller's bounds, target and
+  adjustment counters. With adaptive concurrency disabled the metrics are
+  still collected and `adaptive.enabled` is `false`.
 
 ### Schedule object
 

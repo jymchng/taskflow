@@ -39,6 +39,8 @@ __all__ = [
     "TickTiming",
     "TriggerIn",
     "UpcomingRun",
+    "WorkerAdaptiveInfo",
+    "WorkerPoolInfo",
 ]
 
 MisfirePolicy = Literal["skip", "fire_once", "fire_latest", "fire_all"]
@@ -244,6 +246,39 @@ class UpcomingRun(BaseModel):
     schedule_id: str
     task_name: str
     next_fire_at: datetime
+
+
+class WorkerAdaptiveInfo(BaseModel):
+    """Adaptive concurrency controller state for one worker pool."""
+
+    enabled: bool
+    limit: int
+    min_concurrency: int
+    max_concurrency: int
+    target_latency_ms: float
+    p95_latency_ms: float | None = None
+    samples: int
+    increases: int
+    decreases: int
+    errors: int
+    last_reason: str | None = None
+
+
+class WorkerPoolInfo(BaseModel):
+    """Live metrics of one worker pool (concurrency, counters, depth, p95)."""
+
+    worker_id: str
+    state: str
+    queues: list[str]
+    concurrency: int
+    active: int
+    claimed: int
+    executed: int
+    failed: int
+    queue_depth: int
+    queue_depths: dict[str, int]
+    p95_latency_ms: float | None = None
+    adaptive: WorkerAdaptiveInfo
 
 
 class StatsInfo(BaseModel):

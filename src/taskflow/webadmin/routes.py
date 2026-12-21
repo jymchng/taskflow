@@ -20,6 +20,7 @@ from taskflow.webadmin.schemas import (
     SubmissionCreate,
     SubmissionInfo,
     TaskInfo,
+    WorkerPoolInfo,
 )
 from taskflow.webadmin.service import WebAdminService
 
@@ -54,6 +55,12 @@ async def health(service: ServiceDep) -> HealthInfo:
 async def list_tasks(service: ServiceDep) -> list[TaskInfo]:
     """Registered task definitions available to schedules."""
     return service.list_tasks()
+
+
+@router.get("/workers", response_model=list[WorkerPoolInfo], tags=["workers"])
+async def list_workers(service: ServiceDep) -> list[WorkerPoolInfo]:
+    """Live worker pool metrics: concurrency, counters, queue depth, p95."""
+    return await service.list_workers()
 
 
 @router.get("/schedules", response_model=list[ScheduleInfo], tags=["schedules"])

@@ -11,6 +11,7 @@ import pytest
 from tests.fixtures.helpers import Sandbox, fast_config
 
 from taskflow import Scheduler, task
+from taskflow.config.settings import AdaptiveConcurrencyConfig
 from taskflow.core.context import TaskContext
 from taskflow.core.task import TaskDefinition
 from taskflow.execution.executor import wants_context
@@ -32,11 +33,21 @@ async def perf_noop() -> int:
     return 1
 
 
-async def _worker_round() -> tuple[float, float]:
+@task(name="perf.burst")
+async def perf_burst(n: int) -> int:
+    # Mostly fast work with an occasional slow tail, so the adaptive
+    # controller has a signal in both directions during a burst.
+    await asyncio.sleep(0.02 if n % 10 == 0 else 0.002)
+    return n
+
+
+async def _worker_round(adaptive=None) -> tuple[float, float]:
     """One benchmark round; returns (wall seconds, cpu seconds)."""
     scheduler = Scheduler(config=fast_config(builtin_worker=False))
     scheduler.register(perf_work)
-    async with Sandbox(scheduler=scheduler, concurrency=CONCURRENCY) as sandbox:
+    async with Sandbox(
+        scheduler=scheduler, concurrency=CONCURRENCY, adaptive=adaptive
+    ) as sandbox:
         cpu0, wall0 = time.process_time(), time.monotonic()
         handles = [await sandbox.scheduler.enqueue(perf_work, i) for i in range(COUNT)]
         results = [await handle.result(timeout=30) for handle in handles]
@@ -143,3 +154,65 @@ async def test_worker_semaphore_pipeline():
         f"\n[perf] pipeline: enqueue {enqueued * 1e3:.2f} ms, "
         f"worker makespan {processed * 1e3:.2f} ms, result wait {finished * 1e3:.2f} ms"
     )
+
+
+# --------------------------------------------------------------------- #
+# Adaptive concurrency (follow-up to the #12 hot-path work)
+# --------------------------------------------------------------------- #
+BURST = 100
+BURST_WAVES = 3
+
+
+def _adaptive_config(**overrides) -> AdaptiveConcurrencyConfig:
+    base = dict(
+        enabled=True,
+        min_concurrency=2,
+        max_concurrency=CONCURRENCY,
+        target_latency=0.01,
+        sample_window=20,
+    )
+    base.update(overrides)
+    return AdaptiveConcurrencyConfig(**base)
+
+
+async def test_worker_adaptive_steady_state():
+    """Steady load: adaptive at the ceiling must not cost throughput."""
+    fixed = [await _worker_round() for _ in range(3)]
+    adaptive = [
+        await _worker_round(adaptive=_adaptive_config(target_latency=1.0)) for _ in range(3)
+    ]
+    fixed_wall = min(wall for wall, _ in fixed)
+    adaptive_wall = min(wall for wall, _ in adaptive)
+    fixed_cpu = min(cpu for _, cpu in fixed) / COUNT * 1e6
+    adaptive_cpu = min(cpu for _, cpu in adaptive) / COUNT * 1e6
+    print(
+        f"\n[perf] steady state: fixed {COUNT / fixed_wall:.0f} tasks/s "
+        f"({fixed_cpu:.1f} us cpu/task) vs adaptive {COUNT / adaptive_wall:.0f} tasks/s "
+        f"({adaptive_cpu:.1f} us cpu/task)"
+    )
+
+
+async def test_worker_adaptive_burst():
+    """Bursty load: fixed pool vs adaptive pool, reusing the #12 harness."""
+    for label, adaptive in (("fixed", None), ("adaptive", _adaptive_config())):
+        scheduler = Scheduler(config=fast_config(builtin_worker=False))
+        scheduler.register(perf_burst)
+        async with Sandbox(
+            scheduler=scheduler, concurrency=CONCURRENCY, adaptive=adaptive
+        ) as sandbox:
+            start = time.monotonic()
+            for _wave in range(BURST_WAVES):
+                handles = [await sandbox.scheduler.enqueue(perf_burst, i) for i in range(BURST)]
+                for handle in handles:
+                    await handle.result(timeout=30)
+                await asyncio.sleep(0.01)  # idle gap between bursts
+            wall = time.monotonic() - start
+            metrics = await sandbox.worker.pool_metrics()
+        total = BURST * BURST_WAVES
+        p95 = metrics["p95_latency_ms"]
+        print(
+            f"\n[perf] burst {label}: {total / wall:.0f} tasks/s, "
+            f"p95 {p95:.1f} ms, final limit {metrics['concurrency']}, "
+            f"increases {metrics['adaptive']['increases']}, "
+            f"decreases {metrics['adaptive']['decreases']}"
+        )
