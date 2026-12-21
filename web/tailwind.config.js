@@ -1,0 +1,96 @@
+/** @type {import('tailwindcss').Config} */
+export default {
+  darkMode: "class",
+  content: ["./index.html", "./src/**/*.{ts,tsx}"],
+  theme: {
+    extend: {
+      colors: {
+        canvas: "rgb(var(--color-canvas) / <alpha-value>)",
+        surface: "rgb(var(--color-surface) / <alpha-value>)",
+        "surface-2": "rgb(var(--color-surface-2) / <alpha-value>)",
+        "surface-3": "rgb(var(--color-surface-3) / <alpha-value>)",
+        ink: "rgb(var(--color-ink) / <alpha-value>)",
+        muted: "rgb(var(--color-ink-muted) / <alpha-value>)",
+        subtle: "rgb(var(--color-ink-subtle) / <alpha-value>)",
+        line: "rgb(var(--color-border) / <alpha-value>)",
+        "line-strong": "rgb(var(--color-border-strong) / <alpha-value>)",
+        accent: "rgb(var(--color-accent) / <alpha-value>)",
+        "accent-strong": "rgb(var(--color-accent-strong) / <alpha-value>)",
+        "accent-soft": "rgb(var(--color-accent-soft) / <alpha-value>)",
+        "accent-ink": "rgb(var(--color-accent-ink) / <alpha-value>)",
+        success: "rgb(var(--color-success) / <alpha-value>)",
+        "success-soft": "rgb(var(--color-success-soft) / <alpha-value>)",
+        warning: "rgb(var(--color-warning) / <alpha-value>)",
+        "warning-soft": "rgb(var(--color-warning-soft) / <alpha-value>)",
+        danger: "rgb(var(--color-danger) / <alpha-value>)",
+        "danger-soft": "rgb(var(--color-danger-soft) / <alpha-value>)",
+        info: "rgb(var(--color-info) / <alpha-value>)",
+        "info-soft": "rgb(var(--color-info-soft) / <alpha-value>)",
+        focus: "rgb(var(--color-focus) / <alpha-value>)",
+      },
+      fontFamily: {
+        sans: "var(--font-sans)",
+        mono: "var(--font-mono)",
+      },
+      fontSize: {
+        "2xs": ["var(--text-2xs)", { lineHeight: "var(--leading-2xs)" }],
+        xs: ["var(--text-xs)", { lineHeight: "var(--leading-xs)" }],
+        sm: ["var(--text-sm)", { lineHeight: "var(--leading-sm)" }],
+        base: ["var(--text-base)", { lineHeight: "var(--leading-base)" }],
+        md: ["var(--text-md)", { lineHeight: "var(--leading-md)" }],
+        lg: ["var(--text-lg)", { lineHeight: "var(--leading-lg)" }],
+        xl: ["var(--text-xl)", { lineHeight: "var(--leading-xl)" }],
+        "2xl": ["var(--text-2xl)", { lineHeight: "var(--leading-2xl)" }],
+        "3xl": ["var(--text-3xl)", { lineHeight: "var(--leading-3xl)" }],
+        display: ["var(--text-display)", { lineHeight: "var(--leading-display)" }],
+      },
+      spacing: {
+        gutter: "var(--space-gutter)",
+        section: "var(--space-section)",
+        inline: "var(--space-inline)",
+        stack: "var(--space-stack)",
+        sidebar: "var(--layout-sidebar)",
+        topbar: "var(--layout-topbar)",
+      },
+      borderRadius: {
+        xs: "var(--radius-xs)",
+        sm: "var(--radius-sm)",
+        DEFAULT: "var(--radius-md)",
+        md: "var(--radius-md)",
+        lg: "var(--radius-lg)",
+        xl: "var(--radius-xl)",
+      },
+      boxShadow: {
+        card: "var(--shadow-card)",
+        popover: "var(--shadow-popover)",
+        dialog: "var(--shadow-dialog)",
+      },
+      maxWidth: {
+        content: "var(--layout-content)",
+      },
+      transitionTimingFunction: {
+        out: "var(--ease-out)",
+      },
+      keyframes: {
+        "fade-in": {
+          from: { opacity: "0" },
+          to: { opacity: "1" },
+        },
+        "pop-in": {
+          from: { opacity: "0", transform: "translateY(6px) scale(0.98)" },
+          to: { opacity: "1", transform: "none" },
+        },
+        "toast-in": {
+          from: { opacity: "0", transform: "translateY(8px)" },
+          to: { opacity: "1", transform: "none" },
+        },
+      },
+      animation: {
+        "fade-in": "fade-in 150ms var(--ease-out)",
+        "pop-in": "pop-in 180ms var(--ease-out)",
+        "toast-in": "toast-in 180ms var(--ease-out)",
+      },
+    },
+  },
+  plugins: [],
+};

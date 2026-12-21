@@ -1,0 +1,137 @@
+import { X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Outlet, useLocation } from "react-router-dom";
+
+import { CommandPalette } from "@/components/layout/CommandPalette";
+import { Sidebar } from "@/components/layout/Sidebar";
+import { Topbar } from "@/components/layout/Topbar";
+
+/**
+ * Responsive console frame: persistent sidebar on desktop, a drawer on
+ * mobile, a sticky topbar with breadcrumbs, and the routed page body.
+ */
+export function AppShell() {
+  const [navOpen, setNavOpen] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const { pathname } = useLocation();
+
+  // New route: back to the top, and close transient navigation.
+  useEffect(() => {
+    window.scrollTo(0, 0);
+    setNavOpen(false);
+  }, [pathname]);
+
+  // Global command palette shortcut.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandOpen((current) => !current);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Mobile drawer: focus, Escape and scroll lock.
+  useEffect(() => {
+    if (!navOpen) return;
+
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    closeButtonRef.current?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setNavOpen(false);
+        return;
+      }
+      if (event.key !== "Tab" || !drawerRef.current) return;
+
+      const focusable = Array.from(
+        drawerRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])',
+        ),
+      );
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+
+    return () => {
+      document.body.style.overflow = originalOverflow;
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [navOpen]);
+
+  return (
+    <div className="min-h-dvh lg:grid lg:grid-cols-[var(--layout-sidebar)_minmax(0,1fr)]">
+      <a href="#main" className="skip-link">
+        Skip to content
+      </a>
+
+      <aside className="sticky top-0 hidden h-dvh border-r border-line bg-surface/50 lg:block">
+        <Sidebar />
+      </aside>
+
+      <div className="flex min-h-dvh min-w-0 flex-col">
+        <Topbar
+          onOpenNav={() => setNavOpen(true)}
+          onOpenCommand={() => setCommandOpen(true)}
+        />
+        <main
+          id="main"
+          tabIndex={-1}
+          className="mx-auto w-full max-w-content flex-1 px-4 py-6 focus:outline-none sm:px-6 lg:px-8 lg:py-8"
+        >
+          <Outlet />
+        </main>
+      </div>
+
+      {navOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden">
+          <div
+            aria-hidden="true"
+            onClick={() => setNavOpen(false)}
+            className="absolute inset-0 animate-fade-in bg-canvas/70 backdrop-blur-[2px]"
+          />
+          <div
+            ref={drawerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navigation"
+            className="absolute inset-y-0 left-0 flex w-72 max-w-[85%] flex-col border-r border-line bg-surface shadow-dialog"
+          >
+            <div className="flex items-center justify-end p-2">
+              <button
+                ref={closeButtonRef}
+                type="button"
+                onClick={() => setNavOpen(false)}
+                aria-label="Close navigation"
+                className="inline-flex size-8 items-center justify-center rounded-md text-muted transition-colors hover:bg-surface-2 hover:text-ink"
+              >
+                <X aria-hidden="true" className="size-4" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <Sidebar onNavigate={() => setNavOpen(false)} />
+            </div>
+          </div>
+        </div>
+      )}
+
+      <CommandPalette open={commandOpen} onOpenChange={setCommandOpen} />
+    </div>
+  );
+}
