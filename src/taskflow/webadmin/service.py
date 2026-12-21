@@ -216,6 +216,12 @@ class WebAdminService:
                 hint="Check the cron expression, timezone and trigger parameters",
             ) from exc
         record = await self.scheduler.get_schedule_record(created.id)
+        if record is None:
+            # schedule_once returns a handle to the pre-created invocation, not
+            # the persisted schedule; resolve it through the persisted link.
+            schedule_id = (await self._schedule_id_index()).get(created.id)
+            if schedule_id is not None:
+                record = await self.scheduler.get_schedule_record(schedule_id)
         if record is None:  # pragma: no cover - the scheduler just persisted it
             raise ApiError(500, "internal_error", "the schedule was not persisted")
         return self._schedule_info(record)

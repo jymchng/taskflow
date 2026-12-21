@@ -200,8 +200,10 @@ def test_failed_run_records_error(client: TestClient, wait_for: Callable[..., No
     assert "boom" in detail["error"]
 
 
-def test_runs_listing_and_filters(client: TestClient, wait_for: Callable[..., None]) -> None:
-    schedule_id = _create_interval(client)
+def test_runs_listing_and_filters(
+    client: TestClient, tmp_path: Path, wait_for: Callable[..., None]
+) -> None:
+    schedule_id = _create_interval(client, args=[str(tmp_path / "calls.log")])
     run_id = client.post(f"/api/schedules/{schedule_id}/run-now").json()["id"]
 
     def completed() -> bool:
@@ -228,8 +230,8 @@ def test_runs_listing_and_filters(client: TestClient, wait_for: Callable[..., No
     assert empty.json() == []
 
 
-def test_stats(client: TestClient, wait_for: Callable[..., None]) -> None:
-    schedule_id = _create_interval(client)
+def test_stats(client: TestClient, tmp_path: Path, wait_for: Callable[..., None]) -> None:
+    schedule_id = _create_interval(client, args=[str(tmp_path / "calls.log")])
     run_id = client.post(f"/api/schedules/{schedule_id}/run-now").json()["id"]
 
     def completed() -> bool:
