@@ -41,6 +41,19 @@ __all__ = ["create_app"]
 
 logger = logging.getLogger("taskflow.webadmin")
 
+# Stable error codes for HTTP errors raised by the framework (routing, methods,
+# ...) so every non-2xx JSON response uses the documented envelope.
+_HTTP_ERROR_CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    422: "validation_error",
+    429: "rate_limited",
+}
+
 
 def _error_response(
     status_code: int,
@@ -87,7 +100,7 @@ def _install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(StarletteHTTPException)
     async def _handle_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         message = exc.detail if isinstance(exc.detail, str) else "HTTP error"
-        code = "not_found" if exc.status_code == 404 else "http_error"
+        code = _HTTP_ERROR_CODES.get(exc.status_code, "http_error")
         return _error_response(exc.status_code, code, message)
 
     @app.exception_handler(Exception)

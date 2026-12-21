@@ -21,17 +21,10 @@ import {
 import { useRecentRuns } from "@/lib/queries";
 import { statusLabel, toneForStatus } from "@/lib/status";
 
-function runTitle(run: {
-  schedule_name?: string | null;
-  task_name?: string;
-}): string {
-  return run.schedule_name || run.task_name || "Manual run";
-}
-
 /** Latest executions, each linking to its run detail. */
 export function RecentActivity() {
   const { data, error, isLoading, refetch } = useRecentRuns(8);
-  const runs = data?.slice(0, 8) ?? [];
+  const runs = data?.data.slice(0, 8) ?? [];
 
   return (
     <Card>
@@ -76,15 +69,15 @@ export function RecentActivity() {
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="truncate text-sm font-medium text-ink">
-                        {runTitle(run)}
+                        {run.task_name}
                       </span>
                       <Badge tone={toneForStatus(run.status)}>
                         {statusLabel(run.status)}
                       </Badge>
                     </span>
                     <span className="flex items-center gap-1.5 text-xs text-subtle">
-                      <span title={formatDateTime(run.started_at ?? run.scheduled_for)}>
-                        {formatRelative(run.started_at ?? run.scheduled_for)}
+                      <span title={formatDateTime(run.started_at)}>
+                        {formatRelative(run.started_at)}
                       </span>
                       {run.duration_ms !== null &&
                         run.duration_ms !== undefined && (

@@ -77,7 +77,7 @@ export function useScheduleRuns(scheduleId?: string, limit = 20) {
     // Follow a dispatched run until it settles; idle schedules stay static.
     refetchInterval: (query) => {
       const runs = query.state.data;
-      const pending = runs?.some(
+      const pending = runs?.data.some(
         (run) => run.status === "queued" || run.status === "running",
       );
       return pending ? 5_000 : false;

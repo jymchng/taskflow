@@ -127,7 +127,7 @@ OpenAPI document: `/api/openapi.json`.
 | GET | `/api/health` | `{status, version, scheduler_running, database}` |
 | GET | `/api/tasks` | Registered task definitions `[{name, queue, description?}]` |
 | GET | `/api/workers` | Live worker pool metrics (concurrency, counters, depth, p95) |
-| GET | `/api/schedules` | All schedules, soonest fire first |
+| GET | `/api/schedules?limit=&offset=` | One page of schedules, soonest fire first |
 | POST | `/api/schedules` | Create a schedule (`201`) |
 | GET | `/api/schedules/{id}` | One schedule |
 | PATCH | `/api/schedules/{id}` | Update trigger/queue/description/limits/enabled |
@@ -135,7 +135,7 @@ OpenAPI document: `/api/openapi.json`.
 | POST | `/api/schedules/{id}/pause` | Pause |
 | POST | `/api/schedules/{id}/resume` | Resume and recompute the next fire |
 | POST | `/api/schedules/{id}/run-now` | Dispatch immediately (`202`, returns the run) |
-| GET | `/api/runs?schedule_id=&status=&limit=` | Recorded runs, newest first |
+| GET | `/api/runs?schedule_id=&status=&limit=&offset=` | One page of runs, newest first |
 | GET | `/api/runs/{id}` | One run, enriched with its latest execution |
 | GET | `/api/stats` | Schedule/run counters and upcoming fires |
 | POST | `/api/submissions` | Submit a task remotely (`201`; see [remote-submission.md](remote-submission.md)) |
@@ -145,7 +145,39 @@ OpenAPI document: `/api/openapi.json`.
 | GET | `/api/scheduler` | Engine counters, tick timing and effective tuning knobs |
 | GET | `/api/scheduler/next-runs?occurrences=&limit=` | Next N fire times per schedule (debug preview) |
 
-Collection endpoints return JSON arrays. `limit` is `1..500` (default `50`).
+### Pagination
+
+`GET /api/schedules` and `GET /api/runs` are paginated. Both accept `limit`
+(`1..500`, default `50`) and `offset` (default `0`) and return one envelope:
+
+```json
+{
+  "data": [ ... ],
+  "meta": {"limit": 50, "offset": 0, "total": 123}
+}
+```
+
+`meta.total` is the number of matching records before pagination (after the
+`schedule_id`/`status` filters for runs). Out-of-range or non-numeric values
+return the standard error envelope with code `validation_error`. The remaining
+endpoints (`/api/tasks`, `/api/stats`, single-resource routes) keep their
+existing shapes.
+
+### Typed TypeScript client
+
+The OpenAPI document is the single source of truth for the web console's API
+types. `web/openapi.json` and `web/src/api/schema.d.ts` are committed so the
+web build needs no Python toolchain; regenerate both when the API changes:
+
+```bash
+python scripts/export_openapi.py   # FastAPI app -> web/openapi.json
+cd web && npm run generate:api     # openapi-typescript -> src/api/schema.d.ts
+```
+
+`web/src/types/api.ts` re-exports the generated schemas and
+`web/src/lib/api.ts` is the thin typed fetch client the console uses, so a
+backend contract change becomes a TypeScript error instead of a runtime
+surprise.
 
 ### Worker pool metrics
 
@@ -346,9 +378,14 @@ Every failure uses one envelope with an appropriate HTTP status:
 | Status | Codes |
 |---|---|
 | 404 | `schedule_not_found`, `run_not_found`, `task_not_found`, `not_found` |
+| 405 | `method_not_allowed` |
 | 409 | `task_not_registered`, `scheduler_not_running` |
 | 422 | `validation_error`, `unknown_task`, `invalid_trigger`, `invalid_status` |
 | 500 | `internal_error` |
+
+Every non-2xx JSON response uses this envelope, including FastAPI request
+validation errors (bad query parameters, malformed or invalid bodies) and
+framework errors such as unknown routes or wrong HTTP methods.
 
 ## Where the data comes from (honest adaptations)
 
@@ -381,9 +418,10 @@ mypy src/taskflow                       # types
 
 Tests live in `tests/webadmin/` and cover health, task listing, schedule CRUD,
 trigger validation, pause/resume, run-now execution, failure recording, run
-filters, 404/validation envelopes and SPA fallback. They use FastAPI's
-`TestClient` with a temporary SQLite database per test and a fast scheduler
-tick, so no external services are required.
+filters, list pagination, the served OpenAPI document, 404/405/validation/500
+envelopes and SPA fallback. They use FastAPI's `TestClient` with a temporary
+SQLite database per test and a fast scheduler tick, so no external services are
+required.
 
 ## Deployment
 

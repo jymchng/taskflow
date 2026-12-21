@@ -25,7 +25,7 @@ export function useRunsQuery(filters: RunFilters) {
     refetchInterval: (query) => {
       if (!visible) return false;
       const runs = query.state.data;
-      return runs?.some((run) => isRunActive(run.status))
+      return runs?.data.some((run) => isRunActive(run.status))
         ? RUN_POLL_INTERVAL_MS
         : false;
     },

@@ -75,7 +75,9 @@ def test_schedule_crud(client: TestClient) -> None:
 
     listed = client.get("/api/schedules")
     assert listed.status_code == 200
-    assert [item["id"] for item in listed.json()] == [schedule_id]
+    page = listed.json()
+    assert [item["id"] for item in page["data"]] == [schedule_id]
+    assert page["meta"] == {"limit": 50, "offset": 0, "total": 1}
 
     fetched = client.get(f"/api/schedules/{schedule_id}")
     assert fetched.status_code == 200
@@ -219,9 +221,12 @@ def test_runs_listing_and_filters(
         params={"schedule_id": schedule_id, "status": "succeeded", "limit": 5},
     )
     assert listing.status_code == 200
-    items = listing.json()
+    page = listing.json()
+    items = page["data"]
     assert any(item["id"] == run_id for item in items)
     assert all(item["schedule_id"] == schedule_id for item in items)
+    assert page["meta"]["limit"] == 5
+    assert page["meta"]["total"] == len(items)
 
     invalid = client.get("/api/runs", params={"status": "bogus"})
     assert invalid.status_code == 422
@@ -229,7 +234,10 @@ def test_runs_listing_and_filters(
 
     empty = client.get("/api/runs", params={"schedule_id": "sch_missing"})
     assert empty.status_code == 200
-    assert empty.json() == []
+    assert empty.json() == {
+        "data": [],
+        "meta": {"limit": 50, "offset": 0, "total": 0},
+    }
 
 
 def test_worker_pool_metrics(

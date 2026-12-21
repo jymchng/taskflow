@@ -1,13 +1,47 @@
 /**
- * Shared response types for the taskflow admin API.
+ * API types for the console.
  *
- * The endpoint surface and the error envelope are fixed by the shared
- * contract. Success payloads are not pinned field-by-field there, so this file
- * is the frontend's canonical reading of them. Keep it in one place and
- * coordinate shape changes with the backend service rather than widening
- * types ad hoc in components.
+ * Domain shapes are the frontend's canonical reading of the admin API; list
+ * envelopes and query parameters are pinned to the backend's OpenAPI
+ * document in `@/api/schema` (generated from `web/openapi.json`, see `npm run
+ * generate:api`). When the backend contract changes, update the schema and
+ * reconcile these types:
+ *
+ *     python scripts/export_openapi.py
+ *     cd web && npm run generate:api
  */
 
+import type { components, paths } from "@/api/schema";
+
+type Schemas = components["schemas"];
+
+export type PageMeta = Schemas["PageMeta"];
+
+/**
+ * Paginated list envelopes: the backend pages, the frontend's domain types.
+ * `meta` stays pinned to the backend's OpenAPI document.
+ */
+export interface SchedulePage {
+  data: Schedule[];
+  meta: PageMeta;
+}
+
+export interface RunPage {
+  data: Run[];
+  meta: PageMeta;
+}
+
+/** Query parameters accepted by GET /api/runs. */
+export type RunFilters = NonNullable<
+  paths["/api/runs"]["get"]["parameters"]["query"]
+>;
+
+/** Query parameters accepted by GET /api/schedules. */
+export type ScheduleFilters = NonNullable<
+  paths["/api/schedules"]["get"]["parameters"]["query"]
+>;
+
+/** Trigger shapes accepted by create/update requests. */
 export type Trigger =
   | { kind: "cron"; expr: string; timezone: string }
   | { kind: "interval"; seconds: number; fixed_rate?: boolean }
@@ -102,7 +136,7 @@ export interface RunError {
 
 export interface Run {
   id: string;
-  schedule_id: string | null;
+  schedule_id?: string | null;
   schedule_name?: string | null;
   task_name?: string;
   status: RunStatus | string;
@@ -171,14 +205,8 @@ export interface RegisteredTask {
   schedules?: number;
 }
 
-export interface RunFilters {
-  schedule_id?: string;
-  status?: string;
-  limit?: number;
-}
-
 export interface ApiErrorShape {
   code: string;
   message: string;
-  hint?: string;
+  hint?: string | null;
 }

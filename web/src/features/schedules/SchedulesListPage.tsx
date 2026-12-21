@@ -50,11 +50,11 @@ export function SchedulesListPage() {
   const [taskFilter, setTaskFilter] = useState("all");
   const [page, setPage] = useState(1);
 
-  const schedules = schedulesQuery.data ?? [];
+  const schedules = schedulesQuery.data?.data ?? [];
 
   const latestRunBySchedule = useMemo(() => {
     const map = new Map<string, Run>();
-    for (const run of runsQuery.data ?? []) {
+    for (const run of runsQuery.data?.data ?? []) {
       if (run.schedule_id && !map.has(run.schedule_id)) {
         map.set(run.schedule_id, run);
       }

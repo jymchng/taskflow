@@ -48,7 +48,7 @@ export function RunsHistory() {
   const runsQuery = useRunsQuery(apiFilters);
   const scheduleQuery = useRunScheduleQuery(filters.scheduleId || null);
 
-  const loadedRuns = runsQuery.data ?? [];
+  const loadedRuns = runsQuery.data?.data ?? [];
   const runs = useMemo(
     () => loadedRuns.filter((run) => runMatchesText(run, filters.q)),
     [loadedRuns, filters.q],

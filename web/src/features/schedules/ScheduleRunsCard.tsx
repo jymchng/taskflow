@@ -41,7 +41,7 @@ function errorText(error: unknown): string | null {
 /** Recent runs for one schedule, with a link to the filtered run list. */
 export function ScheduleRunsCard({ schedule }: { schedule: Schedule }) {
   const runsQuery = useScheduleRuns(schedule.id, SCHEDULE_RUNS_LIMIT);
-  const runs = runsQuery.data ?? [];
+  const runs = runsQuery.data?.data ?? [];
   const runsHref = `/runs?schedule_id=${encodeURIComponent(schedule.id)}`;
 
   return (

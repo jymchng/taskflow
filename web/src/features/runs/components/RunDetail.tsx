@@ -98,7 +98,7 @@ export function RunDetail({ runId }: { runId: string }) {
             <RunErrorCard error={run.error} />
           </div>
           <div className="flex min-w-0 flex-col gap-5">
-            <RunScheduleCard scheduleId={run.schedule_id} now={now} />
+            <RunScheduleCard scheduleId={run.schedule_id ?? null} now={now} />
           </div>
         </div>
       ) : null}
