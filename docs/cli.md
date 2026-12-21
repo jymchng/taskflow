@@ -189,6 +189,25 @@ taskflow backend health --json       # exit 1 when unhealthy
 taskflow backend capabilities --json
 ```
 
+### `remote`
+
+Talks to a running `taskflow.webadmin` service over HTTP (see
+[remote-submission.md](remote-submission.md)). `--url` and `--token` default to
+`TASKFLOW_REMOTE_URL` and `TASKFLOW_REMOTE_TOKEN`.
+
+```bash
+taskflow remote submit reports.nightly --url http://127.0.0.1:8000 \
+  --arg 2026-12-21 --kwargs-json '{"format": "pdf"}' \
+  --queue reports --priority 5 --idempotency-key nightly-2026-12-21
+
+taskflow remote status inv_123 --url http://127.0.0.1:8000
+taskflow remote list --url http://127.0.0.1:8000 --status failed --task reports.nightly --json
+```
+
+Each `--arg` is parsed as JSON when valid (numbers, booleans, objects) and
+kept as a string otherwise. Exit code `1` covers HTTP errors (unknown task,
+bad arguments, unreachable service), `2` covers usage errors.
+
 ### `plugins`
 
 ```bash
