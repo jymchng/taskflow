@@ -168,12 +168,12 @@ class AdaptiveConcurrencyController:
         return max(1, self._config.sample_window)
 
     def _increase(self) -> None:
+        self._samples_since_change = 0
         if self._limit >= self._config.max_concurrency:
             self._last_reason = "at_max"
             return
         self._limit = min(self._config.max_concurrency, self._limit + self._config.increase_step)
         self._increases += 1
-        self._samples_since_change = 0
         self._last_reason = "latency_within_target"
 
     def _decrease(self, reason: str) -> None:

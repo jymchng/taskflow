@@ -199,7 +199,8 @@ class Worker:
         """
         depths: dict[str, int] = {}
         try:
-            depths = {str(k): int(v) for k, v in (await self._scheduler.queue.depths(self._queues)).items()}
+            raw_depths = await self._scheduler.queue.depths(self._queues)
+            depths = {str(k): int(v) for k, v in raw_depths.items()}
         except Exception:
             logger.debug("could not read queue depths for pool metrics", exc_info=True)
         counts = dict(self.counts)

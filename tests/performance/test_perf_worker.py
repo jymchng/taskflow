@@ -33,14 +33,6 @@ async def perf_noop() -> int:
     return 1
 
 
-@task(name="perf.burst")
-async def perf_burst(n: int) -> int:
-    # Mostly fast work with an occasional slow tail, so the adaptive
-    # controller has a signal in both directions during a burst.
-    await asyncio.sleep(0.02 if n % 10 == 0 else 0.002)
-    return n
-
-
 async def _worker_round(adaptive=None) -> tuple[float, float]:
     """One benchmark round; returns (wall seconds, cpu seconds)."""
     scheduler = Scheduler(config=fast_config(builtin_worker=False))
@@ -166,9 +158,9 @@ BURST_WAVES = 3
 def _adaptive_config(**overrides) -> AdaptiveConcurrencyConfig:
     base = dict(
         enabled=True,
-        min_concurrency=2,
+        min_concurrency=4,
         max_concurrency=CONCURRENCY,
-        target_latency=0.01,
+        target_latency=0.05,
         sample_window=20,
     )
     base.update(overrides)
@@ -193,16 +185,32 @@ async def test_worker_adaptive_steady_state():
 
 
 async def test_worker_adaptive_burst():
-    """Bursty load: fixed pool vs adaptive pool, reusing the #12 harness."""
+    """Bursty load against a narrow downstream: fixed pool vs adaptive pool.
+
+    Every task needs one of four simulated DB permits, so per-task latency
+    grows with worker concurrency. That is the contention the controller must
+    detect: it should converge towards the downstream width, keeping p95 near
+    the target instead of queueing behind it.
+    """
     for label, adaptive in (("fixed", None), ("adaptive", _adaptive_config())):
+        downstream = asyncio.Semaphore(4)
+
+        def make_burst(permits: asyncio.Semaphore):
+            async def burst(n: int) -> int:
+                async with permits:
+                    await asyncio.sleep(0.02 if n % 10 == 0 else 0.002)
+                return n
+
+            return burst
+
         scheduler = Scheduler(config=fast_config(builtin_worker=False))
-        scheduler.register(perf_burst)
+        scheduler.register(make_burst(downstream), name="perf.burst")
         async with Sandbox(
             scheduler=scheduler, concurrency=CONCURRENCY, adaptive=adaptive
         ) as sandbox:
             start = time.monotonic()
             for _wave in range(BURST_WAVES):
-                handles = [await sandbox.scheduler.enqueue(perf_burst, i) for i in range(BURST)]
+                handles = [await sandbox.scheduler.enqueue("perf.burst", i) for i in range(BURST)]
                 for handle in handles:
                     await handle.result(timeout=30)
                 await asyncio.sleep(0.01)  # idle gap between bursts
@@ -216,3 +224,23 @@ async def test_worker_adaptive_burst():
             f"increases {metrics['adaptive']['increases']}, "
             f"decreases {metrics['adaptive']['decreases']}"
         )
+
+
+async def test_adaptive_controller_observe_overhead():
+    """Per-completion cost the controller adds to the worker hot path."""
+    from taskflow.worker.adaptive import AdaptiveConcurrencyController
+
+    controller = AdaptiveConcurrencyController(
+        _adaptive_config(target_latency=1.0), initial=CONCURRENCY
+    )
+    n = 100_000
+    for _ in range(1000):
+        controller.observe(0.001)
+    start = time.process_time()
+    for _ in range(n):
+        controller.observe(0.001)
+    per_call = (time.process_time() - start) / n
+    print(
+        f"\n[perf] AdaptiveConcurrencyController.observe: {per_call * 1e6:.3f} us cpu/call "
+        f"over {n} calls"
+    )

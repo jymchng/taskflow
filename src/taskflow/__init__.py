@@ -51,7 +51,7 @@ from taskflow.authz import (
 )
 from taskflow.checkpoints import Checkpoint, CheckpointError, CheckpointManager
 from taskflow.clock import Clock, FakeClock, SystemClock
-from taskflow.config.settings import SchedulerConfig, WorkerConfig
+from taskflow.config.settings import AdaptiveConcurrencyConfig, SchedulerConfig, WorkerConfig
 from taskflow.core.context import TaskContext, get_current_context
 from taskflow.core.handle import TaskHandle
 from taskflow.core.registry import TaskRegistry
@@ -105,6 +105,7 @@ from taskflow.workflow.workflow import ParallelGroup, Step, Workflow, WorkflowHa
 __version__ = "0.3.0"
 
 __all__ = [
+    "AdaptiveConcurrencyConfig",
     "AdminAPI",
     "AppHandlerSpec",
     "ApplicationEvent",
