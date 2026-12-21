@@ -38,9 +38,9 @@ jobs:
         # Redis contract tests need Lua scripting (fakeredis[lua]) and the
         # PostgreSQL contract tests need a live server; both are covered when
         # those services are available. Everything else runs here.
-        run: uv run --no-sync pytest -k "not redis and not postgres" --cov=src/taskflow --cov-report=term-missing
+        run: uv run --no-sync python -m pytest -k "not redis and not postgres" --cov=src/taskflow --cov-report=term-missing
       - name: Benchmarks (recorded, not gating)
-        run: uv run --no-sync pytest -m perf -s || true
+        run: uv run --no-sync python -m pytest -m perf -s || true
 
   package:
     runs-on: ubuntu-latest
