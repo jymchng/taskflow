@@ -63,8 +63,7 @@ the changelog:
   loading.
 
 Criterion-level result: of 67 numbered criteria in
-[acceptance.md](acceptance.md), 65 are PASS and 2 are PARTIAL (SCH-011 and
-WF-009 below).
+[acceptance.md](acceptance.md), 66 are PASS and 1 is PARTIAL (WF-009 below).
 
 ## Open items
 
@@ -80,8 +79,6 @@ against the protocols and conformance suites (see
 
 ### Documented gaps and partials
 
-- **Hybrid scheduler optimization (SCH-011, PARTIAL).** The polling engine is
-  authoritative and correct; the min-heap optimization is not implemented.
 - **Runtime-mutable workflow steps (WF-009, PARTIAL).** Workflow steps are
   constructed at definition time. Declarative graphs are preserved and
   inspectable; runtime-added steps are not supported.

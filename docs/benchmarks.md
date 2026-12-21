@@ -37,6 +37,23 @@ regressions (accidental O(n²), a lost trigger cache, a full table scan per
 fire), not scheduler noise. The test also asserts that fires were actually
 dispatched, so a "fast" no-op tick cannot pass.
 
+### Due-schedule index (SCH-011)
+
+The engine mirrors persisted due times in a min-heap and skips the due-scan
+claim while the earliest entry is in the future (the polling claim remains the
+authority and runs periodically and on drift). Measured on the same harness
+(1,000 schedules, memory backends, process CPU median, this sandbox):
+
+| Scenario | Before | After |
+|---|---|---|
+| Idle tick (nothing due; median of 20) | 0.426 ms | 0.004 ms |
+| Active tick (regression harness above) | ~3.3 ms | ~3.2 ms |
+
+The active tick is unchanged within noise: that harness advances 60 seconds
+per tick, so schedules are due every tick and the claim still runs. The win is
+the common idle case, where a full due scan over the schedule table is
+skipped entirely.
+
 ## Interpretation notes
 
 - Enqueue numbers measure the full production path: argument serialization,

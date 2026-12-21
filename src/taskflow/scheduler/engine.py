@@ -9,6 +9,13 @@ The engine is a periodic loop (``tick``):
 5. periodically: recover expired queue leases, requeue lost claims, mark lost
    workers, run backend cleanup.
 
+A due-schedule min-heap index (SCH-011) fronts step 1: the engine mirrors the
+persisted ``next_run_at`` of active schedules and skips the due-scan claim
+entirely while the earliest entry is in the future. The index is never
+authoritative: the polled claim stays the correctness layer, and the index is
+rebuilt from storage when the heap disagrees with what the claim returned (or
+periodically, to pick up changes made by other processes).
+
 Every tick is failure-isolated: an exception in one schedule or subsystem is
 logged and the loop continues. Multiple engine instances may run concurrently
 against shared storage without duplicate dispatches (see coordinator.py).
@@ -18,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import heapq
 import logging
 import time
 from collections import Counter
@@ -50,6 +58,9 @@ _OVERLAP_ACTIVE = frozenset({
     TaskState.RETRYING,
 })
 
+# Page size when the due index is built from the persistence layer.
+_DUE_INDEX_PAGE = 500
+
 
 class SchedulerEngine:
     """Periodic schedule evaluation loop."""
@@ -73,12 +84,15 @@ class SchedulerEngine:
         cleanup_interval: float = 60.0,
         worker_heartbeat_timeout: float = 120.0,
         event_schedule_refresh_interval: float = 5.0,
+        due_index_refresh_interval: float = 5.0,
         default_misfire_policy: MisfirePolicy | str = MisfirePolicy.FIRE_ONCE,
     ) -> None:
         if tick_interval <= 0:
             raise ValueError("tick_interval must be positive")
         if claim_limit <= 0:
             raise ValueError("claim_limit must be positive")
+        if due_index_refresh_interval <= 0:
+            raise ValueError("due_index_refresh_interval must be positive")
         self._persistence = persistence
         self._queue = queue
         self._dispatcher = dispatcher
@@ -95,9 +109,19 @@ class SchedulerEngine:
         self._cleanup_interval = cleanup_interval
         self._heartbeat_timeout = worker_heartbeat_timeout
         self._event_refresh_interval = event_schedule_refresh_interval
+        self._due_refresh_interval = due_index_refresh_interval
         self._default_policy = MisfirePolicy(default_misfire_policy)
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        # Due-schedule index (SCH-011): a min-heap of (due epoch, schedule id)
+        # mirroring persisted ACTIVE schedules. _due_times is the live view;
+        # heap entries not matching it are stale and popped lazily. The index
+        # is an optimization only - claim_due remains authoritative.
+        self._due_heap: list[tuple[float, str]] = []
+        self._due_times: dict[str, float] = {}
+        self._due_built = False
+        self._due_stale = False
+        self._due_next_claim = 0.0
         # Trigger objects are pure per spec: sharing them across ticks and
         # schedules avoids re-parsing cron expressions on every dispatch.
         self._triggers = TriggerCache()
@@ -118,6 +142,9 @@ class SchedulerEngine:
         self.overlap_deferrals = 0
         self.overlap_skips = 0
         self.stale_revisions = 0
+        # Due-index effectiveness (SCH-011): rebuilds and skipped claim scans.
+        self.due_index_rebuilds = 0
+        self.due_claims_skipped = 0
         # Why fires were skipped (misfire:<policy>, overlap:<policy>, ...).
         self.skipped_by_reason: Counter[str] = Counter()
         # Late dispatches grouped by the misfire policy that resolved them.
@@ -265,6 +292,8 @@ class SchedulerEngine:
             "overlap_deferrals": self.overlap_deferrals,
             "overlap_skips": self.overlap_skips,
             "stale_revisions": self.stale_revisions,
+            "due_index_rebuilds": self.due_index_rebuilds,
+            "due_claims_skipped": self.due_claims_skipped,
             "leases_recovered": self.leases_recovered,
             "lost_workers_detected": self.lost_workers_detected,
             "skipped_by_reason": dict(self.skipped_by_reason),
@@ -317,18 +346,138 @@ class SchedulerEngine:
         return await self._persistence.now()
 
     async def _process_schedules(self, now: datetime) -> None:
+        await self._ensure_due_index()
+        head = self._due_peek()
+        now_epoch = to_utc(now).timestamp()
+        if (
+            head is not None
+            and head[0] > now_epoch
+            and time.monotonic() < self._due_next_claim
+        ):
+            # SCH-011 fast path: the earliest known fire is in the future, so
+            # there is nothing to claim. A periodic authoritative claim still
+            # reconciles schedules changed by other processes.
+            self.due_claims_skipped += 1
+            return
+        head_due = head is not None and head[0] <= now_epoch
         claimed = await self._coordinator.claim_due(now, limit=self._claim_limit)
         self.due_schedules += len(claimed)
+        drift = self._reconcile_claims(claimed)
         for schedule in claimed:
             try:
                 await self._fire_schedule(schedule, now)
                 self.schedules_processed += 1
             except Exception:
+                # Keep the schedule hot: the claim lease expires and the next
+                # claim retries it.
+                self._due_push(schedule.id, schedule.next_run_at)
                 logger.exception(
                     "failed to process schedule %s (%s); claim will expire and retry",
                     schedule.id,
                     schedule.task_name,
                 )
+        if drift or self._due_stale:
+            await self._rebuild_due_index()
+        elif head_due and not claimed and head is not None:
+            # The earliest entry was due but the store had nothing claimable
+            # (locked by another engine, paused, deleted, ...). Drop it; the
+            # periodic authoritative claim re-discovers it if it is still due.
+            self._due_remove(head[1])
+        self._due_next_claim = time.monotonic() + self._due_refresh_interval
+
+    # -- due-schedule index (SCH-011) -------------------------------------- #
+    async def _ensure_due_index(self) -> None:
+        """Build the due index from persisted schedules on first use."""
+        if not self._due_built:
+            await self._rebuild_due_index()
+
+    async def _rebuild_due_index(self) -> None:
+        """Reload the due index from the persistence layer.
+
+        Runs lazily on first use and whenever the heap disagrees with the
+        authoritative claim (another engine advanced a schedule, a schedule was
+        paused/deleted externally, a release was rejected as stale, ...).
+        """
+        heap: list[tuple[float, str]] = []
+        times: dict[str, float] = {}
+        offset = 0
+        while True:
+            page = await self._persistence.list_schedules(
+                status=ScheduleStatus.ACTIVE, limit=_DUE_INDEX_PAGE, offset=offset
+            )
+            for record in page.items:
+                if record.next_run_at is not None:
+                    due = to_utc(record.next_run_at).timestamp()
+                    times[record.id] = due
+                    heap.append((due, record.id))
+            offset += len(page.items)
+            if not page.items or offset >= page.total:
+                break
+        heapq.heapify(heap)
+        self._due_heap = heap
+        self._due_times = times
+        self._due_built = True
+        self._due_stale = False
+        self._due_next_claim = time.monotonic() + self._due_refresh_interval
+        self.due_index_rebuilds += 1
+
+    def _due_push(self, schedule_id: str, next_run_at: datetime | None) -> None:
+        """Mirror one schedule's due time (``None`` removes it)."""
+        if next_run_at is None:
+            self._due_times.pop(schedule_id, None)
+            return
+        due = to_utc(next_run_at).timestamp()
+        self._due_times[schedule_id] = due
+        heapq.heappush(self._due_heap, (due, schedule_id))
+
+    def _due_remove(self, schedule_id: str) -> None:
+        self._due_times.pop(schedule_id, None)
+
+    def _due_peek(self) -> tuple[float, str] | None:
+        """Earliest live entry, discarding stale heap entries on the way."""
+        heap = self._due_heap
+        while heap:
+            due, schedule_id = heap[0]
+            if self._due_times.get(schedule_id) == due:
+                return due, schedule_id
+            heapq.heappop(heap)
+        return None
+
+    def _reconcile_claims(self, claimed: list[Any]) -> bool:
+        """Compare claimed schedules with the heap; ``True`` means drift."""
+        drift = False
+        for schedule in claimed:
+            expected = self._due_times.pop(schedule.id, None)
+            actual = (
+                to_utc(schedule.next_run_at).timestamp()
+                if schedule.next_run_at is not None
+                else None
+            )
+            if expected != actual:
+                drift = True
+        return drift
+
+    def _due_advance(
+        self, schedule_id: str, next_run_at: datetime | None, *, completed: bool = False
+    ) -> None:
+        if completed or next_run_at is None:
+            self._due_remove(schedule_id)
+        else:
+            self._due_push(schedule_id, next_run_at)
+
+    def note_schedule_saved(self, record: Any) -> None:
+        """Mirror a persisted create/update/resume into the due index."""
+        if not self._due_built:
+            return
+        if record.status is ScheduleStatus.ACTIVE and record.next_run_at is not None:
+            self._due_push(record.id, record.next_run_at)
+        else:
+            self._due_remove(record.id)
+
+    def note_schedule_removed(self, schedule_id: str) -> None:
+        """Mirror a persisted pause/disable/complete/delete into the index."""
+        if self._due_built:
+            self._due_remove(schedule_id)
 
     async def _fire_schedule(self, schedule: Any, now: datetime) -> None:
         trigger = self._triggers.get(schedule.trigger, schedule.timezone)
@@ -359,11 +508,20 @@ class SchedulerEngine:
                     run_count=schedule.run_count,
                     last_run_at=schedule.last_run_at or now,
                 )
+                self._due_push(schedule.id, schedule.next_run_at or now)
                 self.overlap_deferrals += 1
                 self.skipped_by_reason[f"overlap_defer:{schedule.overlap_policy}"] += 1
                 return
             if action == "skip":
-                await self._release_advanced(schedule, trigger, decision, fires, anchor_utc, claimed_revision, now, completed=None)
+                next_run, released = await self._release_advanced(
+                    schedule, trigger, decision, fires, anchor_utc,
+                    claimed_revision, now, completed=None,
+                )
+                if released:
+                    self._due_advance(schedule.id, next_run)
+                else:
+                    self._due_remove(schedule.id)
+                    self._due_stale = True
                 self.overlap_skips += 1
                 self.skipped_by_reason[f"overlap:{schedule.overlap_policy}"] += 1
                 return
@@ -422,9 +580,15 @@ class SchedulerEngine:
             # our advancement is stale and was discarded by the backend (SCH-005).
             self.stale_revisions += 1
             self.skipped_by_reason["stale_revision"] += 1
+            self._due_remove(schedule.id)
+            self._due_stale = True
             logger.info(
                 "schedule %s changed during processing; discarded stale advancement",
                 schedule.id,
+            )
+        else:
+            self._due_advance(
+                schedule.id, next_run, completed=status is ScheduleStatus.COMPLETED
             )
         if decision.skipped_count:
             self.misfires += decision.skipped_count
@@ -447,13 +611,13 @@ class SchedulerEngine:
     async def _release_advanced(
         self, schedule: Any, trigger: Any, decision: Any, fires: list, anchor_utc: Any,
         claimed_revision: int, now: datetime, completed: Any,
-    ) -> None:
+    ) -> tuple[datetime | None, bool]:
         """Release the claim advancing the schedule WITHOUT dispatching fires."""
         fires_last = max((to_utc(f) for f in fires), default=None)
         next_run = decision.next_after or trigger.next_fire_time(
             after=now, anchor=anchor_utc, last_fire=fires_last
         )
-        await self._coordinator.release(
+        released = await self._coordinator.release(
             schedule.id,
             next_run_at=next_run or now,
             run_count=schedule.run_count + len(fires),
@@ -461,6 +625,7 @@ class SchedulerEngine:
             status=completed,
             expected_revision=claimed_revision,
         )
+        return next_run, released
 
     async def _resolve_overlap(self, schedule: Any, *, policy_value: str) -> str:
         """Decide how an overlap-policy-constrained fire should proceed.
@@ -543,6 +708,8 @@ class SchedulerEngine:
         if not released:
             self.stale_revisions += 1
             self.skipped_by_reason["stale_revision"] += 1
+        # Event schedules have no due time; they are never time-claimed.
+        self._due_remove(schedule.id)
         if self._events is not None:
             self._events.emit(
                 ScheduleFired(
