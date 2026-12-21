@@ -42,8 +42,11 @@ delivery semantics in production.
 
 ## API
 - [API overview](api/index.md) — core objects, decorators, selected `Scheduler` methods and the protocol extension surface.
+- [Ergonomics layer](api/ergonomics.md) — `managed`, `run_task`, `gather`, `as_completed`, `wait_all`, awaitable handles and the `TaskContext` helpers.
 
 ## Reference
+- [CLI reference](cli.md) — every `taskflow` command, option, exit code and JSON output mode.
+- [Errors](errors.md) — exception hierarchy, structured hints and context, and aggregated configuration validation.
 - [FAQ](FAQ.md) — common questions answered from the codebase, not marketing.
 - [Glossary](GLOSSARY.md) — task, lease, fencing, outbox, saga, tenant and the rest of the vocabulary.
 - [Releases](RELEASES.md) — release and tag history, with highlights drawn from the changelog.

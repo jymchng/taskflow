@@ -151,9 +151,12 @@ async def test_reject_requeue_immediate_and_delayed(queue):
     reclaimed = await queue.dequeue(queues=["q"], timeout=1.0)
     assert reclaimed is not None and reclaimed.message.id == "m1"
 
-    await queue.reject("m1", queue="q", requeue=True, delay=0.05)
+    # A generous delay keeps this deterministic: under CPU contention the
+    # 10 ms wait can overshoot by tens of milliseconds, so a 50 ms delay
+    # could legitimately become ready mid-wait on a loaded machine.
+    await queue.reject("m1", queue="q", requeue=True, delay=1.0)
     assert await queue.dequeue(queues=["q"], timeout=0.01) is None
-    delivered = await queue.dequeue(queues=["q"], timeout=1.0)
+    delivered = await queue.dequeue(queues=["q"], timeout=3.0)
     assert delivered is not None and delivered.message.id == "m1"
 
 

@@ -12,7 +12,7 @@
   <a href="https://github.com/jymchng/taskflow/releases"><img alt="Release" src="https://img.shields.io/github/v/release/jymchng/taskflow?include_prereleases&amp;sort=semver"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
   <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&amp;logoColor=white"></a>
-  <a href="pyproject.toml"><img alt="Python 3.12 | 3.13" src="https://img.shields.io/badge/python-3.12%20%7C%203.13-3776AB?logo=python&amp;logoColor=white"></a>
+  <a href="pyproject.toml"><img alt="Python 3.12 to 3.15" src="https://img.shields.io/badge/python-3.12%20--%203.15-3776AB?logo=python&amp;logoColor=white"></a>
   <a href="docs/development/testing.md"><img alt="mypy strict" src="https://img.shields.io/badge/mypy-strict-blue"></a>
   <a href="docs/development/testing.md"><img alt="Code style: ruff" src="https://img.shields.io/badge/code%20style-ruff-000000"></a>
   <a href="docs/development/testing.md"><img alt="pytest" src="https://img.shields.io/badge/tests-pytest-0A9EDC?logo=pytest&amp;logoColor=white"></a>

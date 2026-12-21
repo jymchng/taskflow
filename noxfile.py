@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import nox
 
-PYTHON_VERSIONS = ["3.12", "3.13"]
+PYTHON_VERSIONS = ["3.12", "3.13", "3.14", "3.15"]
 
 
 @nox.session(python=PYTHON_VERSIONS)

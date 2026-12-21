@@ -27,7 +27,7 @@ claims about the internals of those other frameworks.
 ## Which Python versions are supported?
 
 Python 3.12 and newer. `pyproject.toml` declares `requires-python = ">=3.12"`,
-classifiers list 3.12 and 3.13, and CI runs the quality gate on both.
+classifiers list 3.12 through 3.15, and CI runs the quality gate on all four.
 
 ## Which backends are supported?
 
