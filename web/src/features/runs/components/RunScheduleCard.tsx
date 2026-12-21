@@ -15,7 +15,7 @@ import { CopyButton } from "@/features/runs/components/CopyButton";
 import { Meta } from "@/features/runs/components/Meta";
 import { Timestamp } from "@/features/runs/components/Timestamp";
 import { runsHref, scheduleHref } from "@/features/runs/lib/links";
-import { scheduleTitle } from "@/features/runs/lib/schedule";
+import { scheduleNextRunAt, scheduleTitle } from "@/features/runs/lib/schedule";
 import { useRunScheduleQuery } from "@/features/runs/queries";
 import { shortId, triggerLabel } from "@/lib/format";
 import { statusLabel, toneForStatus } from "@/lib/status";
@@ -78,7 +78,7 @@ export function RunScheduleCard({ scheduleId, now }: RunScheduleCardProps) {
                 <Meta label="Trigger">{triggerLabel(schedule.trigger)}</Meta>
                 <Meta label="Next run">
                   <Timestamp
-                    value={schedule.next_fire_at}
+                    value={scheduleNextRunAt(schedule)}
                     now={now}
                     fallback="No next run"
                   />

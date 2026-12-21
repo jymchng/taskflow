@@ -4,8 +4,7 @@ The web console for taskflow: a Vite + React 18 + TypeScript + Tailwind app that
 talks to the FastAPI admin service under `/api`.
 
 This is the **foundation** - design system, app shell, API client, dashboard and
-settings. Schedule and run routes are placeholders marked `TODO(feature)` for
-the feature slices that replace them.
+settings - plus the schedules and runs feature slices.
 
 ## Quick start
 
@@ -170,9 +169,9 @@ CSS. Lazy route chunks are reported but not counted.
 
 | Budget | Limit | Why |
 | --- | --- | --- |
-| Initial JS | 100 KB gzip | The dashboard currently loads ~87 KB; ~15% headroom catches accidental eager imports without blocking normal feature work. |
-| Initial CSS | 10 KB gzip | Currently ~6.9 KB. |
-| Total JS (all routes) | 110 KB gzip | Currently ~91 KB; keeps the whole app from creeping up unnoticed. |
+| Initial JS | 100 KB gzip | The dashboard currently loads ~88 KB; ~15% headroom catches accidental eager imports without blocking normal feature work. |
+| Initial CSS | 10 KB gzip | Currently ~7.3 KB. |
+| Total JS (all routes) | 120 KB gzip | Currently ~114 KB after adding the runs slice (history, detail and live status chunks); keeps the whole app from creeping up unnoticed. |
 
 ```bash
 npm run build        # typecheck + production build
@@ -207,7 +206,6 @@ bundle budget and Lighthouse budget).
 
 ## Known gaps
 
-- Runs routes are still placeholders; schedule runs link into them.
 - The console assumes the admin API is reachable and trusted (no auth UI).
 - No component-test harness yet; the schedules slice documents a manual
   checklist in `docs/schedules.md` instead.

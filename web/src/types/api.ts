@@ -33,11 +33,24 @@ export interface ScheduleStats {
  */
 export interface Schedule {
   id: string;
+  /**
+   * Display name. The admin API's schedule payload currently returns
+   * `task_name` instead, so consumers should prefer `name` when present and
+   * fall back (see the runs feature's scheduleTitle helper).
+   */
+  name?: string;
+  /** Console reading of the task; the API field is `task_name`. */
+  task?: string;
   task_name: string;
   trigger: Trigger;
   enabled: boolean;
   status: ScheduleStatus | string;
+  /** The API's field is `next_fire_at`; `next_run_at` is the console alias. */
   next_fire_at?: string | null;
+  next_run_at?: string | null;
+  last_run_at?: string | null;
+  runs_total?: number;
+  runs_failed?: number;
   queue?: string;
   description?: string | null;
   stats?: ScheduleStats;

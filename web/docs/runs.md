@@ -38,10 +38,10 @@ Code lives in `src/features/runs/`; `src/pages/RunsPage.tsx` and
 
 ### Contract notes
 
-The admin API's schedule payload identifies schedules by `task_name` and
-reports `next_fire_at`; `Schedule` in `src/types/api.ts` mirrors that. The runs
-feature falls back to the schedule id when `task_name` is empty
-(`scheduleTitle` in `src/features/runs/lib/schedule.ts`).
+The admin API's schedule payload returns `task_name` and `next_fire_at`; the
+console's `Schedule` type also knows `name` and `next_run_at`. The runs feature
+reads whichever exists (`scheduleTitle`, `scheduleNextRunAt` in
+`src/features/runs/lib/schedule.ts`) rather than assuming one shape.
 
 ## Deep links
 
