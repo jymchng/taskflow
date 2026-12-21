@@ -7,18 +7,31 @@
 
 <h1 align="center">taskflow</h1>
 
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Checked with mypy](https://img.shields.io/badge/mypy-strict-blue)](#development)
-[![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000)](#development)
-[![CI](https://github.com/jymchng/taskflow/actions/workflows/ci.yml/badge.svg)](https://github.com/jymchng/taskflow/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/jymchng/taskflow?include_prereleases&sort=semver)](https://github.com/jymchng/taskflow/releases)
-[![Python 3.12 | 3.13](https://img.shields.io/badge/python-3.12%20%7C%203.13-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![Backends: memory | sqlite | redis | postgres](https://img.shields.io/badge/backends-memory%20%7C%20sqlite%20%7C%20redis%20%7C%20postgres-4B8BBE)](docs/backends/)
-[![Docs](https://img.shields.io/badge/docs-extensive-blue)](docs/)
-[![Stars](https://img.shields.io/github/stars/jymchng/taskflow?style=flat)](https://github.com/jymchng/taskflow/stargazers)
-[![Issues](https://img.shields.io/github/issues/jymchng/taskflow)](https://github.com/jymchng/taskflow/issues)
-[![Last commit](https://img.shields.io/github/last-commit/jymchng/taskflow)](https://github.com/jymchng/taskflow/commits/main)
+<p align="center">
+  <a href="https://github.com/jymchng/taskflow/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jymchng/taskflow/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/jymchng/taskflow/releases"><img alt="Release" src="https://img.shields.io/github/v/release/jymchng/taskflow?include_prereleases&amp;sort=semver"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
+  <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&amp;logoColor=white"></a>
+  <a href="pyproject.toml"><img alt="Python 3.12 | 3.13" src="https://img.shields.io/badge/python-3.12%20%7C%203.13-3776AB?logo=python&amp;logoColor=white"></a>
+  <a href="docs/development/testing.md"><img alt="mypy strict" src="https://img.shields.io/badge/mypy-strict-blue"></a>
+  <a href="docs/development/testing.md"><img alt="Code style: ruff" src="https://img.shields.io/badge/code%20style-ruff-000000"></a>
+  <a href="docs/development/testing.md"><img alt="pytest" src="https://img.shields.io/badge/tests-pytest-0A9EDC?logo=pytest&amp;logoColor=white"></a>
+  <a href="docs/architecture/overview.md"><img alt="asyncio" src="https://img.shields.io/badge/built%20for-asyncio-3776AB"></a>
+  <a href="pyproject.toml"><img alt="Zero-dependency core" src="https://img.shields.io/badge/core-zero%20dependencies-2E8B57"></a>
+  <a href="docs/backends/"><img alt="Backends" src="https://img.shields.io/badge/backends-memory%20%7C%20sqlite%20%7C%20redis%20%7C%20postgres-4B8BBE"></a>
+  <a href="docs/guides/workflows.md"><img alt="Workflows" src="https://img.shields.io/badge/workflows-DAG%20%2B%20saga-8B5CF6"></a>
+  <a href="docs/guides/events.md"><img alt="Events" src="https://img.shields.io/badge/events-durable%20log-F59E0B"></a>
+  <a href="docs/deployment/docker.md"><img alt="Deploy" src="https://img.shields.io/badge/deploy-docker%20%7C%20k8s%20%7C%20systemd-2496ED"></a>
+  <a href="docs/"><img alt="Docs" src="https://img.shields.io/badge/docs-extensive-blue"></a>
+  <a href="https://github.com/jymchng/taskflow/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/jymchng/taskflow?style=flat&amp;logo=github"></a>
+  <a href="https://github.com/jymchng/taskflow/forks"><img alt="GitHub forks" src="https://img.shields.io/github/forks/jymchng/taskflow?style=flat&amp;logo=github"></a>
+  <a href="https://github.com/jymchng/taskflow/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/jymchng/taskflow?logo=github"></a>
+  <a href="https://github.com/jymchng/taskflow/pulls"><img alt="GitHub pull requests" src="https://img.shields.io/github/issues-pr/jymchng/taskflow?logo=github"></a>
+  <a href="https://github.com/jymchng/taskflow/graphs/contributors"><img alt="Contributors" src="https://img.shields.io/github/contributors/jymchng/taskflow?logo=github"></a>
+  <a href="https://github.com/jymchng/taskflow/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/jymchng/taskflow?logo=github"></a>
+  <a href="https://github.com/jymchng/taskflow/graphs/commit-activity"><img alt="Commit activity" src="https://img.shields.io/github/commit-activity/m/jymchng/taskflow"></a>
+  <a href="https://github.com/jymchng/taskflow"><img alt="Repo size" src="https://img.shields.io/github/repo-size/jymchng/taskflow"></a>
+</p>
 
 **taskflow** is a production-grade, backend-agnostic Python task scheduling and
 execution framework. Define tasks once, run them on in-process memory, SQLite,
