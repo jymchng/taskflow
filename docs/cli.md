@@ -1,0 +1,210 @@
+# taskflow CLI
+
+The `taskflow` command is a thin, dependency-free front end over the
+`Scheduler` and `AdminAPI` surfaces. It is implemented with `argparse`
+(see [ADR 0005](adr/0005-cli-on-argparse.md)) and ships with the core package.
+
+```bash
+taskflow --help
+taskflow version
+taskflow doctor
+```
+
+## Global options
+
+Global options go **before** the subcommand:
+
+| Option | Meaning |
+| --- | --- |
+| `--version` | Print `taskflow <version>` and exit. |
+| `--config PATH`, `-c PATH` | Load `taskflow.toml`, `.json` or `.yaml` configuration. |
+| `--json` | Emit machine-readable JSON. Also accepted by read-only/diagnostic subcommands. |
+| `--help`, `-h` | Show help, examples and exit codes. |
+
+```bash
+taskflow --config taskflow.toml task list --json
+taskflow version --json           # {"name": "taskflow", "version": ..., "python": ...}
+```
+
+Configuration precedence is the same as the library: explicit `--config`
+file first, defaults otherwise. `--config` must precede the subcommand.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (or a healthy `doctor`). |
+| `1` | Operational error: bad config, unreachable backend, unknown id, failed check. |
+| `2` | Usage error: bad arguments, unknown command, destructive command without `--yes`. |
+| `130` | Interrupted with Ctrl+C. |
+
+Expected errors print a single `error:` line and, when a next step is known, a
+`hint:` line to stderr. No traceback is shown for user errors. Set
+`TASKFLOW_DEBUG=1` to see the full traceback when reporting a bug.
+
+```text
+$ taskflow task list --status bogus
+error: 'bogus' is not a valid TaskState
+hint: invalid value; see `taskflow <command> --help` for accepted values
+```
+
+## Commands
+
+Every command group requires an action (`taskflow task --help` lists them).
+
+### `version`, `doctor`
+
+- `taskflow version [--json]` prints the package version.
+- `taskflow doctor [--json] [--config PATH]` checks the local install and
+  exits `0` when the core is healthy, `1` on hard failures.
+
+`doctor` checks:
+
+| Check | Kind | Hint when it fails |
+| --- | --- | --- |
+| Python >= 3.12 | hard failure | Upgrade the interpreter. |
+| taskflow version | information | — |
+| `croniter` | optional | `pip install 'taskflow[cron]'` |
+| `redis` | optional | `pip install 'taskflow[redis]'` |
+| `psycopg` | optional | `pip install 'taskflow[postgres]'` |
+| `pydantic` | optional | `pip install 'taskflow[pydantic]'` |
+| `yaml` (PyYAML) | optional | `pip install 'taskflow[yaml]'` |
+| `prometheus_client` | optional | `pip install 'taskflow[metrics]'` |
+| Config file (when `--config` is given) | hard failure | Fix the file, then `taskflow --config PATH config show`. |
+
+Missing optional integrations never fail the command; the summary lists them.
+It checks only what the package actually exposes (imports and configuration),
+not remote services.
+
+```bash
+taskflow doctor
+taskflow doctor --config taskflow.toml --json
+```
+
+### `worker start`
+
+```bash
+taskflow worker start --app myapp.tasks --queues default,reports --concurrency 8
+```
+
+- `--app MODULE` imports a module with `@task()` definitions (must be
+  importable from the working directory or `PYTHONPATH`).
+- `--queues` is a comma-separated list (default `default`).
+- `--concurrency` overrides the configured worker concurrency.
+
+### `scheduler start`
+
+```bash
+taskflow scheduler start --app myapp.tasks
+```
+
+Runs the scheduler until Ctrl+C, then drains with a grace period.
+
+### `task`
+
+| Command | Purpose |
+| --- | --- |
+| `task list [--status S] [--name N] [--queue Q] [--limit N]` | List invocations. |
+| `task inspect TASK_ID` | Show one invocation and its execution count. |
+| `task cancel TASK_ID` | Cancel an invocation. |
+| `task retry TASK_ID` | Re-enqueue a failed invocation. |
+| `task history TASK_ID [--limit N]` | Show attempts. |
+
+```bash
+taskflow task list --status failed --json
+taskflow task inspect 0b0f...c1
+```
+
+### `queue`
+
+```bash
+taskflow queue list
+taskflow queue inspect default --json
+taskflow queue purge default
+```
+
+### `schedule`
+
+| Command | Purpose |
+| --- | --- |
+| `schedule list [--status S]` | List schedules. |
+| `schedule pause ID` / `schedule resume ID` | Pause or resume. |
+| `schedule disable ID` / `schedule enable ID` | Same, modelled as disable/enable. |
+| `schedule delete ID --yes` | Delete (requires `--yes`). |
+| `schedule preview ID [--occurrences N]` | Show upcoming fire times without dispatching. |
+| `schedule clone ID` | Duplicate a schedule. |
+| `schedule recalc ID` | Recompute the next run time. |
+
+### `workflow`
+
+```bash
+taskflow workflow list --status running
+taskflow workflow inspect WORKFLOW_ID
+taskflow workflow graph WORKFLOW_ID          # ASCII DAG; --json for the raw document
+taskflow workflow cancel WORKFLOW_ID
+taskflow workflow retry WORKFLOW_ID
+```
+
+### `dead-letter`
+
+```bash
+taskflow dead-letter list --limit 50
+taskflow dead-letter inspect DEAD_LETTER_ID
+taskflow dead-letter retry DEAD_LETTER_ID
+taskflow dead-letter archive DEAD_LETTER_ID
+taskflow dead-letter discard DEAD_LETTER_ID --yes
+taskflow dead-letter export --json
+```
+
+### `diagnose`
+
+Read-only report of stalled tasks, expired leases, unpublished outbox
+records, unhealthy workers and queue backlogs.
+
+```bash
+taskflow diagnose
+taskflow diagnose --json
+```
+
+### `audit`, `events`
+
+```bash
+taskflow audit list --action-filter task.retry --limit 50
+taskflow events list --type task.failed --dead
+taskflow events replay --type task.failed --dry-run
+```
+
+### `config`
+
+```bash
+taskflow config show --json
+taskflow config validate --json      # {"valid": true}
+taskflow --config taskflow.toml config validate
+```
+
+### `backend`
+
+```bash
+taskflow backend health --json       # exit 1 when unhealthy
+taskflow backend capabilities --json
+```
+
+### `plugins`
+
+```bash
+taskflow plugins --json
+```
+
+Lists extensions installed under the `taskflow.plugins` entry-point group
+(see [extensions](../src/taskflow/extensions.py)).
+
+## Machine-readable output
+
+`--json` prints one JSON document to stdout (`default=str` for dates and
+enums), so it can be piped into `jq` or consumed by scripts. Errors still go
+to stderr, keeping stdout valid JSON:
+
+```bash
+taskflow task list --json | jq '.[].status'
+taskflow doctor --json | jq '.healthy'
+```

@@ -1,0 +1,142 @@
+"""Ergonomics of the ``taskflow`` CLI: version, doctor, --json, errors and help."""
+
+from __future__ import annotations
+
+import importlib
+import json
+
+import pytest
+
+from taskflow import __version__
+
+# Import the module itself (``taskflow.cli`` re-exports the ``main`` function).
+cli_module = importlib.import_module("taskflow.cli.main")
+cli_main = cli_module.main
+
+
+def _run(capsys, *argv):
+    code = cli_main(list(argv))
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_version_command_plain(capsys):
+    code, out, err = _run(capsys, "version")
+    assert code == 0
+    assert out.strip() == f"taskflow {__version__}"
+    assert err == ""
+
+
+def test_version_command_json(capsys):
+    code, out, _ = _run(capsys, "version", "--json")
+    assert code == 0
+    payload = json.loads(out)
+    assert payload["name"] == "taskflow"
+    assert payload["version"] == __version__
+    assert "python" in payload
+
+
+def test_version_flag(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main(["--version"])
+    assert excinfo.value.code == 0
+    assert capsys.readouterr().out.strip() == f"taskflow {__version__}"
+
+
+def test_help_has_examples_and_exit_codes(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main(["--help"])
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "examples:" in out
+    assert "taskflow doctor" in out
+    assert "exit codes:" in out
+    assert "TASKFLOW_DEBUG" in out
+
+
+def test_doctor_reports_python_and_taskflow(capsys, monkeypatch):
+    monkeypatch.setattr(cli_module, "_probe_module", lambda name: True)
+    code, out, err = _run(capsys, "doctor")
+    assert code == 0
+    assert "python" in out
+    assert __version__ in out
+    assert "core is healthy" in out
+    assert err == ""
+
+
+def test_doctor_json_shape(capsys, monkeypatch):
+    monkeypatch.setattr(cli_module, "_probe_module", lambda name: True)
+    code, out, _ = _run(capsys, "doctor", "--json")
+    assert code == 0
+    payload = json.loads(out)
+    assert payload["healthy"] is True
+    assert payload["checks"]["python"]["status"] == "ok"
+    assert payload["checks"]["taskflow"]["detail"] == __version__
+    assert payload["hints"] == []
+
+
+def test_doctor_missing_integrations_are_not_fatal(capsys, monkeypatch):
+    monkeypatch.setattr(cli_module, "_probe_module", lambda name: False)
+    code, out, _ = _run(capsys, "doctor")
+    assert code == 0
+    assert "optional integrations missing" in out
+    assert "pip install" in out
+
+
+def test_doctor_fails_on_unsupported_python(capsys, monkeypatch):
+    monkeypatch.setattr(cli_module, "_REQUIRED_PYTHON", (99, 0))
+    code, out, err = _run(capsys, "doctor")
+    assert code == 1
+    assert "python" in out
+    assert "fail" in out
+    assert "unhealthy" in err
+
+
+def test_doctor_reports_invalid_config(tmp_path, capsys):
+    config = tmp_path / "bad.toml"
+    config.write_text("[taskflow]\ntimezone = 'Not/AZone'\n", encoding="utf-8")
+    code, out, err = _run(capsys, "--config", str(config), "doctor")
+    assert code == 1
+    assert "config" in out
+    assert str(config) in out
+    assert "unhealthy" in err
+
+
+def test_invalid_status_is_friendly(capsys):
+    code, out, err = _run(capsys, "task", "list", "--status", "bogus")
+    assert code == 1
+    assert out == ""
+    assert err.startswith("error:")
+    assert "bogus" in err
+    assert "hint:" in err
+    assert "Traceback" not in err
+
+
+def test_missing_task_is_friendly(capsys):
+    code, out, err = _run(capsys, "task", "inspect", "no-such-id")
+    assert code == 1
+    assert out == ""
+    assert err.startswith("error:")
+    assert "not found" in err
+    assert "Traceback" not in err
+
+
+def test_destructive_schedule_delete_needs_yes(capsys):
+    code, out, err = _run(capsys, "schedule", "delete", "no-such-id")
+    assert code == 2
+    assert out == ""
+    assert "--yes" in err
+
+
+def test_json_diagnose_is_machine_readable(capsys):
+    code, out, _ = _run(capsys, "diagnose", "--json")
+    assert code == 0
+    payload = json.loads(out)
+    assert isinstance(payload, dict)
+    assert "generated_at" in payload
+
+
+def test_config_validate_json(capsys):
+    code, out, _ = _run(capsys, "config", "validate", "--json")
+    assert code == 0
+    assert json.loads(out) == {"valid": True}
