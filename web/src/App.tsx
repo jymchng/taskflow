@@ -1,14 +1,42 @@
+import { lazy } from "react";
 import { Route, Routes } from "react-router-dom";
 
 import { AppShell } from "@/components/layout/AppShell";
 import { DashboardPage } from "@/pages/DashboardPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
-import { RunDetailPage } from "@/pages/RunDetailPage";
-import { RunsPage } from "@/pages/RunsPage";
-import { ScheduleDetailPage } from "@/pages/ScheduleDetailPage";
-import { ScheduleNewPage } from "@/pages/ScheduleNewPage";
-import { SchedulesPage } from "@/pages/SchedulesPage";
-import { SettingsPage } from "@/pages/SettingsPage";
+
+// Route-level code splitting: the dashboard is the landing route and stays in
+// the entry chunk so the first paint has no extra round trip. Every other page
+// is a separate chunk fetched on navigation; the shell's <Suspense> boundary
+// keeps the frame visible while it loads.
+const SchedulesPage = lazy(() =>
+  import("@/pages/SchedulesPage").then((module) => ({
+    default: module.SchedulesPage,
+  })),
+);
+const ScheduleNewPage = lazy(() =>
+  import("@/pages/ScheduleNewPage").then((module) => ({
+    default: module.ScheduleNewPage,
+  })),
+);
+const ScheduleDetailPage = lazy(() =>
+  import("@/pages/ScheduleDetailPage").then((module) => ({
+    default: module.ScheduleDetailPage,
+  })),
+);
+const RunsPage = lazy(() =>
+  import("@/pages/RunsPage").then((module) => ({ default: module.RunsPage })),
+);
+const RunDetailPage = lazy(() =>
+  import("@/pages/RunDetailPage").then((module) => ({
+    default: module.RunDetailPage,
+  })),
+);
+const SettingsPage = lazy(() =>
+  import("@/pages/SettingsPage").then((module) => ({
+    default: module.SettingsPage,
+  })),
+);
 
 export function App() {
   return (

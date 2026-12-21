@@ -99,12 +99,12 @@ export function CountersPanel() {
             <CounterBlock title="Schedules" total={data.schedules.total}>
               <Metric
                 label="Active"
-                value={data.schedules.by_status.active}
+                value={data.schedules.by_status?.active}
                 tone="success"
               />
               <Metric
                 label="Paused"
-                value={data.schedules.by_status.paused}
+                value={data.schedules.by_status?.paused}
                 tone="warning"
               />
             </CounterBlock>
@@ -112,17 +112,17 @@ export function CountersPanel() {
             <CounterBlock title="Runs" total={data.runs.total}>
               <Metric
                 label="Running"
-                value={data.runs.by_status.running}
+                value={data.runs.by_status?.running}
                 tone="info"
               />
               <Metric
                 label="Succeeded"
-                value={data.runs.by_status.succeeded}
+                value={data.runs.by_status?.succeeded}
                 tone="success"
               />
               <Metric
                 label="Failed"
-                value={data.runs.by_status.failed}
+                value={data.runs.by_status?.failed}
                 tone="danger"
               />
             </CounterBlock>

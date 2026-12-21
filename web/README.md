@@ -118,19 +118,23 @@ resource directly.
 - Triggers are discriminated unions: `{kind:"cron", expr, timezone}`,
   `{kind:"interval", seconds}`, `{kind:"once", run_at}`.
 
-Success payloads and query parameters are typed from the generated
-`src/api/schema.d.ts`; `src/types/api.ts` only re-exports them under readable
-names. Never hand-write a response shape - update the backend, regenerate the
-schema and let TypeScript point at every call site that needs attention.
+Success payload shapes for stats, schedules and runs are the frontend's
+canonical reading in `src/types/api.ts`, reconciled with `taskflow.webadmin`
+(`Stats` nests `schedules`, `runs` and `upcoming`; schedules expose
+`task_name`, `enabled`, `next_fire_at`, `queue`, `description` and `stats`).
+Paginated list envelopes keep the generated `PageMeta` and list query
+parameters are re-exported from `src/api/schema.d.ts` (`npm run
+generate:api`). Coordinate shape changes with the backend service before
+changing them.
 
 ## Routes
 
 | Path | Page | State |
 | --- | --- | --- |
 | `/` | Dashboard | built |
-| `/schedules` | Schedule list | placeholder |
-| `/schedules/new` | Schedule composer | placeholder |
-| `/schedules/:id` | Schedule detail | placeholder |
+| `/schedules` | Schedule list | built |
+| `/schedules/new` | Schedule composer | built |
+| `/schedules/:id` | Schedule detail + editor | built |
 | `/runs` | Run list | placeholder |
 | `/runs/:id` | Run detail | placeholder |
 | `/settings` | Settings | built |
@@ -153,14 +157,71 @@ location in `components/layout/Breadcrumbs.tsx`.
 6. Cover loading, empty, error and success states, keyboard flow and the
    narrow (390px) layout.
 
+## Performance and bundle budgets
+
+The console ships as several chunks instead of one bundle:
+
+- **Routes are lazy.** `src/App.tsx` keeps the dashboard (the landing route) in
+  the entry chunk and loads every other page with `React.lazy` +
+  `Suspense`. `RouteFallback` renders inside the shell, so navigating never
+  blanks the frame. Nothing preloads the lazy routes; only the dashboard's
+  static imports get `modulepreload` links from Vite.
+- **Vendors are pinned to named chunks** in `vite.config.ts`
+  (`manualChunks`): `react` (react, react-dom, scheduler), `router`
+  (react-router-dom), `query` (@tanstack/react-query) and `icons`
+  (lucide-react). These change far less often than app code, so a page deploy
+  only invalidates the page chunk and browsers keep the vendors cached. Rollup
+  assigns each module to exactly one chunk - nothing is duplicated across
+  chunks. Chart or table libraries, when added, belong in their own vendor
+  chunk imported only from lazy routes.
+
+### Byte budget (enforced)
+
+`scripts/bundle-budget.mjs` reads the production build's Vite manifest and
+fails when a gzip budget in `bundle-budget.json` is exceeded. "Initial" means
+what the dashboard route loads: the entry chunk, its static vendor imports and
+CSS. Lazy route chunks are reported but not counted.
+
+| Budget | Limit | Why |
+| --- | --- | --- |
+| Initial JS | 100 KB gzip | The dashboard currently loads ~87 KB; ~15% headroom catches accidental eager imports without blocking normal feature work. |
+| Initial CSS | 10 KB gzip | Currently ~6.9 KB. |
+| Total JS (all routes) | 110 KB gzip | Currently ~91 KB; keeps the whole app from creeping up unnoticed. |
+
+```bash
+npm run build        # typecheck + production build
+npm run budget       # check dist/ against bundle-budget.json
+npm run build:analyze  # build + dist/bundle-report.html treemap
+```
+
+Raise a budget deliberately in the same PR that needs it, and say why.
+
+### Lighthouse budget
+
+`lighthouserc.cjs` runs Lighthouse against the preview build of the dashboard
+(desktop emulation, since this is a desktop admin console) and asserts the
+performance score, FCP, LCP, TBT, CLS and total byte weight. CI runs it after
+the build; locally:
+
+```bash
+npm run build && npm run lighthouse
+```
+
+On a heavily loaded machine the timing assertions can fail spuriously - override
+thresholds for a local run, e.g.
+`LHCI_PERF_MIN=0.5 LHCI_TBT_MAX=6000 npm run lighthouse`. CI uses the defaults.
+Reports land in `dist/lighthouse/`.
+
 ## Testing
 
-There is no local test runner in this slice. `npm run typecheck` and
-`npm run build` are the local sanity checks; the authoritative gate is the
-`web` job in `.github/workflows/ci.yml` (Node 22, `npm ci`, `npm run build`).
+There is no local test runner in this slice. `npm run typecheck`, `npm run build`
+and `npm run budget` are the local sanity checks; the authoritative gate is the
+`web` job in `.github/workflows/ci.yml` (Node 22, `npm ci`, `npm run build`,
+bundle budget and Lighthouse budget).
 
 ## Known gaps
 
-- Placeholder schedule/run routes have no data wiring yet.
+- Runs routes are still placeholders; schedule runs link into them.
 - The console assumes the admin API is reachable and trusted (no auth UI).
-- No component-test harness yet; add one with the first interactive feature.
+- No component-test harness yet; the schedules slice documents a manual
+  checklist in `docs/schedules.md` instead.

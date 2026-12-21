@@ -1,0 +1,78 @@
+import { useCallback, useEffect } from "react";
+
+/**
+ * Guard for unsaved form state. Covers:
+ * - full page unloads (reload, close tab) through `beforeunload`;
+ * - in-app link navigation through a capture-phase click listener, which
+ *   stops the router's link handler when the user keeps editing.
+ *
+ * Browser back/forward inside the SPA is not intercepted - callers should also
+ * confirm from their own Cancel button via `confirmDiscard`.
+ */
+export function useDirtyGuard(dirty: boolean): {
+  confirmDiscard: () => boolean;
+} {
+  useEffect(() => {
+    if (!dirty) return;
+
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+
+    const onClick = (event: MouseEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const anchor = target.closest<HTMLAnchorElement>("a[href]");
+      if (!anchor) return;
+      if (anchor.target === "_blank" || anchor.hasAttribute("download")) return;
+
+      let url: URL;
+      try {
+        url = new URL(anchor.href, window.location.href);
+      } catch {
+        return;
+      }
+      if (url.origin !== window.location.origin) return;
+      if (
+        url.pathname === window.location.pathname &&
+        url.search === window.location.search
+      ) {
+        return;
+      }
+
+      if (
+        !window.confirm(
+          "You have unsaved changes. Leave this page and discard them?",
+        )
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    window.addEventListener("beforeunload", onBeforeUnload);
+    document.addEventListener("click", onClick, true);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      document.removeEventListener("click", onClick, true);
+    };
+  }, [dirty]);
+
+  return {
+    confirmDiscard: useCallback(() => {
+      if (!dirty) return true;
+      return window.confirm("Discard unsaved changes?");
+    }, [dirty]),
+  };
+}

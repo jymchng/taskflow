@@ -89,7 +89,9 @@ export function RecentActivity() {
                     </span>
                     {run.error && (
                       <span className="truncate text-xs text-danger">
-                        {run.error}
+                        {typeof run.error === "string"
+                          ? run.error
+                          : run.error.message}
                       </span>
                     )}
                   </span>
