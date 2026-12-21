@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -112,9 +113,28 @@ class TaskContext:
         """Seconds left before the deadline, or ``None`` without a deadline."""
         if self.deadline is None or self.started_time is None:
             return None
-        import time
-
         return max(0.0, self.deadline.timestamp() - time.time())
+
+    @property
+    def has_deadline(self) -> bool:
+        """``True`` when this attempt has a deadline."""
+        return self.deadline is not None
+
+    @property
+    def deadline_exceeded(self) -> bool:
+        """``True`` when the deadline is already in the past."""
+        return self.deadline is not None and self.deadline.timestamp() <= time.time()
+
+    @property
+    def is_retry(self) -> bool:
+        """``True`` when this is not the first attempt (``attempt`` is 1-based)."""
+        return self.attempt > 1
+
+    def elapsed(self) -> float | None:
+        """Seconds since the attempt started, or ``None`` when unknown."""
+        if self.started_time is None:
+            return None
+        return max(0.0, time.time() - self.started_time.timestamp())
 
     def request_cancellation(self) -> None:
         """Mark the context cancelled (called by workers on cancel/timeout)."""
@@ -152,6 +172,61 @@ class TaskContext:
                     await cb
             except Exception:  # pragma: no cover - progress never breaks tasks
                 pass
+
+    # Structured logging ------------------------------------------------
+    def log_fields(self) -> dict[str, Any]:
+        """Identity fields attached to structured log records.
+
+        Always includes the attempt identity; optional fields are included
+        only when set.
+        """
+        fields: dict[str, Any] = {
+            "task_name": self.task_name,
+            "task_id": self.task_id,
+            "invocation_id": self.invocation_id,
+            "execution_id": self.execution_id,
+            "attempt": self.attempt,
+            "queue": self.queue,
+            "worker_id": self.worker_id,
+        }
+        for name in ("correlation_id", "parent_task_id", "workflow_id", "tenant"):
+            value = getattr(self, name)
+            if value is not None:
+                fields[name] = value
+        return fields
+
+    def log(self, level: int, message: str, /, **fields: Any) -> None:
+        """Log *message* with this context attached as ``record.taskflow``.
+
+        Works with plain loggers and the ``LoggerAdapter`` installed by the
+        worker. Keyword *fields* are merged into the structured payload::
+
+            context.info("rows imported", count=42)
+        """
+        payload = {**self.log_fields(), **fields}
+        extra: dict[str, Any] = {}
+        adapter_extra = getattr(self.logger, "extra", None)
+        if adapter_extra:
+            extra.update(adapter_extra)
+        extra["taskflow"] = payload
+        target = getattr(self.logger, "logger", self.logger)
+        target.log(level, message, extra=extra)
+
+    def debug(self, message: str, /, **fields: Any) -> None:
+        """``log(logging.DEBUG, ...)`` with context fields attached."""
+        self.log(logging.DEBUG, message, **fields)
+
+    def info(self, message: str, /, **fields: Any) -> None:
+        """``log(logging.INFO, ...)`` with context fields attached."""
+        self.log(logging.INFO, message, **fields)
+
+    def warning(self, message: str, /, **fields: Any) -> None:
+        """``log(logging.WARNING, ...)`` with context fields attached."""
+        self.log(logging.WARNING, message, **fields)
+
+    def error(self, message: str, /, **fields: Any) -> None:
+        """``log(logging.ERROR, ...)`` with context fields attached."""
+        self.log(logging.ERROR, message, **fields)
 
 
 def set_current_context(ctx: TaskContext) -> contextvars.Token[TaskContext | None]:
