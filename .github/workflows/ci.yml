@@ -78,3 +78,9 @@ jobs:
       - name: Build (typecheck + Vite)
         working-directory: web
         run: npm run build
+      - name: Bundle budget
+        working-directory: web
+        run: npm run budget
+      - name: Lighthouse budget (dashboard)
+        working-directory: web
+        run: npm run lighthouse
