@@ -58,6 +58,7 @@ examples:
   taskflow remote submit reports.nightly --url http://127.0.0.1:8000 --arg hello --kwargs-json '{"day": "today"}'
   taskflow remote status <submission-id> --url http://127.0.0.1:8000
   taskflow remote list --url http://127.0.0.1:8000 --status failed
+  taskflow remote cancel <submission-id> --url http://127.0.0.1:8000
   taskflow diagnose --json
   taskflow backend health --json
 
@@ -262,6 +263,10 @@ def _build_parser() -> argparse.ArgumentParser:
     remote_list.add_argument("--status", default=None, help="filter by invocation status")
     remote_list.add_argument("--task", default=None, help="filter by task name")
     remote_list.add_argument("--limit", type=int, default=50, help="maximum rows (1-500)")
+    remote_cancel = remote_sub.add_parser(
+        "cancel", help="cancel a pending submission", parents=[common, remote_common]
+    )
+    remote_cancel.add_argument("submission_id")
 
     # backend / misc
     backend_parser = sub.add_parser("backend", help="backend operations")
@@ -562,6 +567,8 @@ def _run_remote(args: argparse.Namespace) -> int:
             submissions = client.list(status=args.status, task=args.task, limit=args.limit)
             _emit(args, [item.as_dict() for item in submissions])
             return 0
+        elif args.action == "cancel":
+            submission = client.cancel(args.submission_id)
         else:  # pragma: no cover - argparse rejects unknown actions
             return _fail(f"unknown remote action: {args.action}", code=2)
     except RemoteError as exc:

@@ -202,11 +202,15 @@ taskflow remote submit reports.nightly --url http://127.0.0.1:8000 \
 
 taskflow remote status inv_123 --url http://127.0.0.1:8000
 taskflow remote list --url http://127.0.0.1:8000 --status failed --task reports.nightly --json
+taskflow remote cancel inv_123 --url http://127.0.0.1:8000
 ```
 
 Each `--arg` is parsed as JSON when valid (numbers, booleans, objects) and
-kept as a string otherwise. Exit code `1` covers HTTP errors (unknown task,
-bad arguments, unreachable service), `2` covers usage errors.
+kept as a string otherwise. `remote cancel` prints the updated submission
+(status `cancelled`); cancelling a submission that already started or finished
+exits `1` with the service's hint. Exit code `1` covers HTTP errors (unknown
+task, bad arguments, unreachable service, not cancellable), `2` covers usage
+errors.
 
 ### `plugins`
 

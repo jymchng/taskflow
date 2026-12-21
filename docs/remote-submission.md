@@ -204,14 +204,17 @@ taskflow remote submit reports.nightly \
   --arg 2026-12-21 --kwargs-json '{"format": "pdf"}' \
   --queue reports --priority 5 --idempotency-key nightly-2026-12-21
 
-# inspect and list
+# inspect, list and cancel
 taskflow remote status inv_123 --url http://127.0.0.1:8000
 taskflow remote list --url http://127.0.0.1:8000 --status failed --task reports.nightly --limit 20 --json
+taskflow remote cancel inv_123 --url http://127.0.0.1:8000
 ```
 
 `--url` and `--token` default to `TASKFLOW_REMOTE_URL` and
 `TASKFLOW_REMOTE_TOKEN`. The global `--json` flag prints machine-readable
-output for every remote command.
+output for every remote command. `remote cancel` prints the updated submission
+and exits `1` with the service hint when the submission is no longer
+cancellable (already running or terminal); usage errors exit `2`.
 
 ## Topologies
 
