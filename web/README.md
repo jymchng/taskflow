@@ -42,6 +42,7 @@ web/
       dashboard/             health strip, counters, upcoming runs,
                              recent activity, backend panel
       common/                ErrorState
+    features/                per-feature UI + hooks (runs: history, detail)
     pages/                   one component per route
     lib/
       api.ts                 typed fetch client + error normalization
@@ -121,8 +122,8 @@ backend service before changing them.
 | `/schedules` | Schedule list | built |
 | `/schedules/new` | Schedule composer | built |
 | `/schedules/:id` | Schedule detail + editor | built |
-| `/runs` | Run list | placeholder |
-| `/runs/:id` | Run detail | placeholder |
+| `/runs` | Run list | built (`features/runs`) |
+| `/runs/:id` | Run detail | built (`features/runs`) |
 | `/settings` | Settings | built |
 | `*` | 404 | built |
 

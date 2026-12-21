@@ -65,11 +65,21 @@ export interface ScheduleUpdate {
   enabled?: boolean;
 }
 
+/**
+ * Invocation states from the scheduler (`taskflow.core.states.TaskState`).
+ * The API returns the raw value, so `Run.status` stays open to unknown states
+ * from a newer backend.
+ */
 export type RunStatus =
+  | "pending"
+  | "scheduled"
   | "queued"
+  | "claimed"
   | "running"
+  | "retrying"
   | "succeeded"
   | "failed"
+  | "timed_out"
   | "cancelled";
 
 export interface RunError {
@@ -87,6 +97,11 @@ export interface Run {
   started_at?: string | null;
   finished_at?: string | null;
   duration_ms?: number | null;
+  /**
+   * The API returns the last error as a formatted string (taskflow includes
+   * the traceback when it has one); structured errors are kept for
+   * compatibility with older payloads.
+   */
   error?: RunError | string | null;
   queue?: string;
   attempts?: number;
