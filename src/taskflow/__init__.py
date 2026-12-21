@@ -98,6 +98,7 @@ from taskflow.scheduler.event_trigger import EventTrigger
 from taskflow.scheduler.scheduler import Scheduler
 from taskflow.scheduler.schedules import Schedule, ScheduleSpec
 from taskflow.secrets import SecretRef
+from taskflow.shortcuts import as_completed, gather, managed, run_task, wait_all
 from taskflow.worker.worker import Worker
 from taskflow.workflow.workflow import ParallelGroup, Step, Workflow, WorkflowHandle
 
@@ -156,12 +157,17 @@ __all__ = [
     "WorkerState",
     "Workflow",
     "WorkflowHandle",
+    "as_completed",
     "event_handler",
+    "gather",
     "get_current_context",
+    "managed",
     "middleware",
     "on_event",
+    "run_task",
     "schedule",
     "task",
+    "wait_all",
     "worker",
 ]
 

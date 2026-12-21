@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -13,6 +14,11 @@ if TYPE_CHECKING:
     from datetime import datetime
 
 __all__ = ["HandleOperations", "TaskHandle"]
+
+#: States ``wait`` returns from: no further progress is expected.
+_SETTLED = frozenset(
+    {TaskState.SUCCEEDED, TaskState.FAILED, TaskState.CANCELLED, TaskState.TIMED_OUT}
+)
 
 
 class HandleOperations(Protocol):
@@ -42,6 +48,14 @@ class TaskHandle:
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
         return f"TaskHandle(id={self.id!r})"
+
+    def __await__(self) -> Generator[Any, None, Any]:
+        """Awaiting a handle returns its result: ``value = await handle``.
+
+        Equivalent to ``await handle.result()``; failures re-raise exactly as
+        ``result()`` does.
+        """
+        return self.result().__await__()
 
     async def status(self) -> TaskState:
         """Current lifecycle state of the invocation."""
@@ -91,6 +105,23 @@ class TaskHandle:
         return await self._ops.handle_cancel(self.id)
 
     # Convenience -------------------------------------------------------
+    async def done(self) -> bool:
+        """``True`` once the invocation is settled (no further progress).
+
+        Settled means succeeded, failed, timed out or cancelled - the same
+        states :meth:`wait` returns from.
+        """
+        return (await self.status()) in _SETTLED
+
+    async def map(self, fn: Callable[[Any], Any]) -> Any:
+        """Await the result and return ``fn(result)``.
+
+        One-line post-processing without a temporary variable::
+
+            row_count = await handle.map(len)
+        """
+        return fn(await self.result())
+
     async def succeeded(self) -> bool:
         return (await self.status()) is TaskState.SUCCEEDED
 
