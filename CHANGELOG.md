@@ -8,6 +8,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- CLI: `taskflow remote cancel <submission-id>` cancels a pending submission
+  against a running webadmin service (wrapping `RemoteClient.cancel`), prints
+  the updated submission and supports `--json`. Not-cancellable submissions
+  exit `1` with the service hint. See `docs/cli.md` and
+  `docs/remote-submission.md`.
 - Scheduler engine introspection: per-tick timing and dispatch counters (due
   schedules, dispatched runs, skipped/late by reason) through
   `Scheduler.get_engine_stats()`, `Scheduler.health()` and the web console's
