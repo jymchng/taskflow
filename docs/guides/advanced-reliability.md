@@ -58,6 +58,38 @@ The threshold is per task (`poison_threshold=`) or global
 messages) reset the run length, so transient failures still use the full
 retry policy.
 
+### Custom failure signatures
+
+By default the signature is the exception type plus a hash of its message.
+When that is too coarse or too fine, pass `poison_signature=` to decide what
+"identical" means for a task. The callable receives the exception and returns
+the signature string:
+
+```python
+def strict_signature(exc: BaseException) -> str:
+    """Only the exact payload counts as the same failure."""
+    cause = type(exc.__cause__).__name__ if exc.__cause__ else "none"
+    return f"{type(exc).__name__}:{exc.args!r}:{cause}"
+
+
+def lenient_signature(exc: BaseException) -> str:
+    """Group flaky upstream errors by type only."""
+    return type(exc).__name__
+
+
+@task(retries=20, poison_threshold=3, poison_signature=strict_signature)
+async def parse(payload: str) -> dict: ...
+```
+
+A stricter signature is useful when distinct transient errors serialize
+identically (for example a shared `str(exc)`); a looser one when an upstream
+appends a changing request id to every message and the run length never
+accumulates. The return value may be any object: non-strings are coerced with
+`str` and long values are hashed, so the marker stored in message headers
+stays bounded. A signature that raises falls back to the default. The option
+can also be set scheduler-wide with
+`SchedulerConfig(poison_signature_default=...)`; a task-level signature wins.
+
 ## Dead-letter management (PRD 8.4)
 
 Dead letters now carry a classification (`exhausted`, `poison`,
