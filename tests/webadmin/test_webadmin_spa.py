@@ -47,3 +47,28 @@ def test_missing_dist_returns_error_envelope(tmp_path: Path) -> None:
         response = client.get("/dashboard")
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "not_found"
+
+
+def test_cache_headers_for_shell_and_hashed_assets(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        web_dist_dir=_dist(tmp_path),
+        scheduler_enabled=False,
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        asset = client.get("/assets/app.js")
+        assert asset.status_code == 200
+        assert asset.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+        # The shell is revalidated on every load: a deploy changes index.html
+        # under a stable URL, so it must never be served heuristically from cache.
+        for path in ("/", "/schedules/abc", "/index.html"):
+            shell = client.get(path)
+            assert shell.status_code == 200, path
+            assert shell.headers["cache-control"] == "no-cache", path
+
+        # no-cache still allows cheap 304 revalidation through the ETag.
+        etag = client.get("/").headers["etag"]
+        revalidated = client.get("/", headers={"if-none-match": etag})
+        assert revalidated.status_code == 304
