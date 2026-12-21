@@ -40,12 +40,14 @@ class Sandbox:
         concurrency: int = 8,
         lease_seconds: float = 5.0,
         worker: bool = True,
+        adaptive: Any = None,
     ) -> None:
         self.scheduler = scheduler or Scheduler(config=fast_config(builtin_worker=False))
         self._queues = queues
         self._concurrency = concurrency
         self._lease = lease_seconds
         self._with_worker = worker
+        self._adaptive = adaptive
         self.worker: Worker | None = None
 
     async def __aenter__(self) -> Sandbox:
@@ -55,6 +57,7 @@ class Sandbox:
                 scheduler=self.scheduler,
                 queues=self._queues,
                 concurrency=self._concurrency,
+                adaptive=self._adaptive,
                 lease_seconds=self._lease,
                 heartbeat_interval=1.0,
                 poll_timeout=0.02,

@@ -89,3 +89,46 @@ def test_worker_config_validation():
     with pytest.raises(ConfigurationError):
         WorkerConfig(concurrency=0).validate()
     assert WorkerConfig.from_dict({"queues": "a,b"}) == WorkerConfig(queues=("a", "b"))
+
+
+def test_adaptive_concurrency_config_validation():
+    config = SchedulerConfig(
+        worker_adaptive_concurrency=True,
+        worker_min_concurrency=2,
+        worker_max_concurrency=8,
+        worker_target_latency=0.5,
+    )
+    config.validate()
+    adaptive = config.worker_adaptive_config()
+    assert adaptive.enabled is True
+    assert (adaptive.min_concurrency, adaptive.max_concurrency) == (2, 8)
+
+    with pytest.raises(ConfigurationError):
+        SchedulerConfig(worker_min_concurrency=0).validate()
+    with pytest.raises(ConfigurationError):
+        SchedulerConfig(worker_min_concurrency=5, worker_max_concurrency=4).validate()
+    with pytest.raises(ConfigurationError):
+        SchedulerConfig(worker_target_latency=0).validate()
+
+    worker = WorkerConfig(
+        queues=("default",),
+        adaptive_concurrency=True,
+        min_concurrency=2,
+        max_concurrency=8,
+    )
+    worker.validate()
+    assert worker.adaptive_config().enabled is True
+    with pytest.raises(ConfigurationError):
+        WorkerConfig(max_concurrency=0).validate()
+
+
+def test_adaptive_concurrency_env_overrides(monkeypatch):
+    monkeypatch.setenv("TASKFLOW_WORKER_ADAPTIVE_CONCURRENCY", "true")
+    monkeypatch.setenv("TASKFLOW_WORKER_MIN_CONCURRENCY", "2")
+    monkeypatch.setenv("TASKFLOW_WORKER_MAX_CONCURRENCY", "9")
+    monkeypatch.setenv("TASKFLOW_WORKER_TARGET_LATENCY", "0.75")
+    config = SchedulerConfig.from_env()
+    assert config.worker_adaptive_concurrency is True
+    assert config.worker_min_concurrency == 2
+    assert config.worker_max_concurrency == 9
+    assert config.worker_target_latency == pytest.approx(0.75)

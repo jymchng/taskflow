@@ -36,6 +36,7 @@ from typing import Any
 
 from taskflow._utils import new_id, utcnow
 from taskflow.checkpoints import CheckpointManager
+from taskflow.config.settings import AdaptiveConcurrencyConfig
 from taskflow.core.context import CheckpointAccessor, TaskContext
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import ClaimedMessage, Headers, TaskMessage
@@ -60,6 +61,7 @@ from taskflow.execution.executor import ExecutionOutcome
 from taskflow.persistence.models import DeadLetterRecord, ExecutionRecord, WorkerRecord
 from taskflow.results.protocols import ResultRecord
 from taskflow.retry.policies import RetryPolicy
+from taskflow.worker.adaptive import AdaptiveConcurrencyController, ResizableSemaphore
 from taskflow.worker.heartbeat import HeartbeatManager
 
 logger = logging.getLogger("taskflow.worker")
@@ -80,7 +82,11 @@ class Worker:
     Args:
         scheduler: A configured (and started) :class:`taskflow.Scheduler`.
         queues: Queue names to consume.
-        concurrency: Maximum simultaneously executing tasks.
+        concurrency: Maximum simultaneously executing tasks (the starting
+            limit when adaptive concurrency is enabled).
+        adaptive: Optional adaptive-concurrency settings. When enabled the
+            pool grows/shrinks between the configured hard bounds based on
+            p95 task latency; when omitted the concurrency stays fixed.
         lease_seconds: Queue visibility lease per claimed message.
         heartbeat_interval: Seconds between heartbeats / lease renewals.
         poll_timeout: Dequeue wait per loop iteration.
@@ -94,6 +100,7 @@ class Worker:
         scheduler: Any,
         queues: list[str] | tuple[str, ...] = ("default",),
         concurrency: int = 10,
+        adaptive: AdaptiveConcurrencyConfig | None = None,
         lease_seconds: float = 300.0,
         heartbeat_interval: float = 30.0,
         poll_timeout: float = 1.0,
@@ -112,7 +119,13 @@ class Worker:
             raise ValueError("lease_seconds must be positive")
         self._scheduler = scheduler
         self._queues = tuple(queues)
-        self._concurrency = concurrency
+        # One controller always exists: even with adaptation disabled it keeps
+        # the latency window that pool metrics report. The gate is the single
+        # source of truth for the current limit.
+        self._adaptive = AdaptiveConcurrencyController(
+            adaptive or AdaptiveConcurrencyConfig(), initial=concurrency
+        )
+        self._capacity = ResizableSemaphore(self._adaptive.limit)
         self._lease_seconds = lease_seconds
         self._poll_timeout = poll_timeout
         self._drain_grace = drain_grace
@@ -122,8 +135,8 @@ class Worker:
         self._worker_id = name or f"wrk_{socket.gethostname()}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
         self._process_task_name = f"taskflow-worker-{self._worker_id}"
         self._state = WorkerState.INITIALIZING
-        self._semaphore = asyncio.Semaphore(concurrency)
         self._active: set[asyncio.Task[None]] = set()
+        self._task_started: dict[asyncio.Task[None], float] = {}
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_requested = asyncio.Event()
         self._heartbeat = HeartbeatManager(
@@ -160,7 +173,8 @@ class Worker:
 
     @property
     def concurrency(self) -> int:
-        return self._concurrency
+        """The current concurrency limit (adapts between the configured bounds)."""
+        return self._capacity.limit
 
     @property
     def active_count(self) -> int:
@@ -171,9 +185,43 @@ class Worker:
             "worker_id": self._worker_id,
             "state": self._state.value,
             "queues": list(self._queues),
-            "concurrency": self._concurrency,
+            "concurrency": self.concurrency,
             "active": self.active_count,
             "counts": dict(self.counts),
+            "adaptive": self._adaptive.snapshot(),
+        }
+
+    async def pool_metrics(self) -> dict[str, Any]:
+        """Live pool metrics: concurrency, counters, queue depth and p95.
+
+        Queue depth is read from the queue backend (best effort: a backend
+        failure leaves it empty rather than breaking the admin endpoint).
+        """
+        depths: dict[str, int] = {}
+        try:
+            raw_depths = await self._scheduler.queue.depths(self._queues)
+            depths = {str(k): int(v) for k, v in raw_depths.items()}
+        except Exception:
+            logger.debug("could not read queue depths for pool metrics", exc_info=True)
+        counts = dict(self.counts)
+        # Attempts that reached a terminal local outcome: success, retry,
+        # cancellation or failure (a timed-out attempt is already in failed).
+        executed = counts["succeeded"] + counts["failed"] + counts["cancelled"] + counts["retried"]
+        adaptive = self._adaptive.snapshot()
+        return {
+            "worker_id": self._worker_id,
+            "state": self._state.value,
+            "queues": list(self._queues),
+            "concurrency": self.concurrency,
+            "active": self.active_count,
+            "claimed": counts["claimed"],
+            "executed": executed,
+            "failed": counts["failed"],
+            "queue_depth": sum(depths.values()),
+            "queue_depths": depths,
+            "p95_latency_ms": adaptive["p95_latency_ms"],
+            "counts": counts,
+            "adaptive": adaptive,
         }
 
     async def start(self) -> None:
@@ -187,7 +235,7 @@ class Worker:
                 hostname=socket.gethostname(),
                 pid=os.getpid(),
                 status="running",
-                concurrency=self._concurrency,
+                concurrency=self.concurrency,
                 queues=self._queues,
                 started_at=utcnow(),
                 last_heartbeat=utcnow(),
@@ -203,7 +251,7 @@ class Worker:
         self._state = WorkerState.RUNNING
         self._stop_requested.clear()
         self._emit(
-            WorkerStarted(worker_id=self._worker_id, queues=self._queues, concurrency=self._concurrency)
+            WorkerStarted(worker_id=self._worker_id, queues=self._queues, concurrency=self.concurrency)
         )
         self._loop_task = asyncio.create_task(
             self._loop(), name=self._process_task_name
@@ -252,6 +300,13 @@ class Worker:
     async def _loop(self) -> None:
         try:
             while self._state is WorkerState.RUNNING and not self._stop_requested.is_set():
+                # Reserve capacity *before* claiming: a message is never held
+                # (lease ticking) while waiting for a free slot, and a lowered
+                # limit stops new claims immediately (graceful scale-down).
+                await self._capacity.acquire()
+                if self._state is not WorkerState.RUNNING or self._stop_requested.is_set():
+                    self._capacity.release()
+                    break
                 try:
                     claimed = await self._scheduler.queue.dequeue(
                         queues=self._queues,
@@ -259,13 +314,29 @@ class Worker:
                         lease_seconds=self._lease_seconds,
                     )
                 except Exception as exc:
+                    self._capacity.release()
                     logger.warning("dequeue failed (%r); retrying after backoff", exc)
+                    self._apply_adaptive_limit(self._adaptive.record_error("dequeue_error"))
                     await asyncio.sleep(min(2.0, self._poll_timeout))
                     continue
                 if claimed is None:
+                    self._capacity.release()
                     continue
-                await self._semaphore.acquire()
+                if self._stop_requested.is_set() or self._state is not WorkerState.RUNNING:
+                    # Draining: hand the claim back instead of starting work
+                    # that shutdown is not waiting for.
+                    try:
+                        await self._scheduler.queue.reject(
+                            claimed.message.id, queue=claimed.message.queue, requeue=True
+                        )
+                    except Exception:
+                        logger.warning(
+                            "could not requeue claimed message while draining", exc_info=True
+                        )
+                    self._capacity.release()
+                    break
                 task = asyncio.create_task(self._process(claimed), name=self._process_task_name)
+                self._task_started[task] = time.perf_counter()
                 self._active.add(task)
                 task.add_done_callback(self._on_task_done)
         except asyncio.CancelledError:
@@ -276,12 +347,38 @@ class Worker:
 
     def _on_task_done(self, task: asyncio.Task[None]) -> None:
         self._active.discard(task)
-        self._semaphore.release()
-        if task.cancelled():
+        started = self._task_started.pop(task, None)
+        latency = (time.perf_counter() - started) if started is not None else 0.0
+        failed = False
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None and not isinstance(exc, asyncio.CancelledError):
+                failed = True
+                logger.error("task processing crashed: %r", exc, exc_info=exc)
+        # Release first: a growth decision can then wake waiters immediately.
+        self._capacity.release()
+        if not task.cancelled():
+            self._apply_adaptive_limit(self._adaptive.observe(latency, failed=failed))
+
+    def _apply_adaptive_limit(self, limit: int) -> None:
+        """Apply a (controller or operator) limit to the capacity gate."""
+        previous = self._capacity.limit
+        if limit == previous:
             return
-        exc = task.exception()
-        if exc is not None and not isinstance(exc, asyncio.CancelledError):
-            logger.error("task processing crashed: %r", exc, exc_info=exc)
+        self._capacity.set_limit(limit)
+        logger.info("worker %s concurrency %d -> %d", self._worker_id, previous, limit)
+
+    def set_concurrency_limit(self, limit: int) -> None:
+        """Retarget the pool size manually (operator override).
+
+        Lowering the limit is graceful: no new claim starts until in-flight
+        tasks bring the pool under the new limit, and nothing is cancelled.
+        With adaptive concurrency enabled the controller may adapt again from
+        this value on the next observations.
+        """
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        self._apply_adaptive_limit(self._adaptive.set_limit(limit))
 
     # ------------------------------------------------------------------ #
     # Per-message processing

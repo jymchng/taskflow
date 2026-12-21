@@ -23,9 +23,71 @@ from typing import Any
 from taskflow.config.validation import one_of, positive, valid_queue, valid_timezone
 from taskflow.exceptions import ConfigurationError
 
-__all__ = ["SchedulerConfig", "WorkerConfig", "load_config_file"]
+__all__ = [
+    "AdaptiveConcurrencyConfig",
+    "SchedulerConfig",
+    "WorkerConfig",
+    "load_config_file",
+]
 
 _ENV_PREFIX = "TASKFLOW_"
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptiveConcurrencyConfig:
+    """Bounds and target for the adaptive worker concurrency controller.
+
+    The controller is an AIMD loop: it grows the pool while the p95 task
+    latency stays at or below ``target_latency`` and backs off when it does
+    not (or when a task/queue operation fails). ``min_concurrency`` and
+    ``max_concurrency`` are hard bounds; the worker's configured concurrency
+    is the starting point, clamped into them.
+
+    Disabled by default, so a worker without this config keeps its fixed
+    concurrency exactly as before.
+    """
+
+    enabled: bool = False
+    min_concurrency: int = 1
+    max_concurrency: int = 64
+    target_latency: float = 0.25
+    increase_step: int = 1
+    decrease_factor: float = 0.5
+    sample_window: int = 50
+
+    def validate(self) -> None:
+        if self.min_concurrency < 1:
+            raise ConfigurationError(
+                "adaptive concurrency min_concurrency must be >= 1 "
+                f"(got {self.min_concurrency!r})",
+                hint="use 1 or more",
+                context={"field": "min_concurrency", "value": self.min_concurrency},
+            )
+        if self.max_concurrency < self.min_concurrency:
+            raise ConfigurationError(
+                "adaptive concurrency max_concurrency must be >= min_concurrency "
+                f"(got max={self.max_concurrency!r}, min={self.min_concurrency!r})",
+                hint="raise max_concurrency or lower min_concurrency",
+                context={
+                    "field": "max_concurrency",
+                    "value": self.max_concurrency,
+                    "min_concurrency": self.min_concurrency,
+                },
+            )
+        positive(self, "target_latency", self.target_latency)
+        if self.increase_step < 1:
+            raise ConfigurationError(
+                f"adaptive concurrency increase_step must be >= 1 (got {self.increase_step!r})"
+            )
+        if not 0.0 < self.decrease_factor < 1.0:
+            raise ConfigurationError(
+                "adaptive concurrency decrease_factor must be in (0, 1) "
+                f"(got {self.decrease_factor!r})"
+            )
+        if self.sample_window < 2:
+            raise ConfigurationError(
+                f"adaptive concurrency sample_window must be >= 2 (got {self.sample_window!r})"
+            )
 
 
 @dataclass(slots=True)
@@ -37,6 +99,12 @@ class SchedulerConfig:
     default_timeout: float | None = None
     default_retries: int = 0
     worker_concurrency: int = 10
+    # Adaptive worker concurrency (AIMD). worker_concurrency is the starting
+    # limit, clamped into [worker_min_concurrency, worker_max_concurrency].
+    worker_adaptive_concurrency: bool = False
+    worker_min_concurrency: int = 1
+    worker_max_concurrency: int = 64
+    worker_target_latency: float = 0.25
     # Engine
     engine_enabled: bool = True
     tick_interval: float = 1.0
@@ -85,6 +153,7 @@ class SchedulerConfig:
         positive(self, "cleanup_interval", self.cleanup_interval)
         positive(self, "worker_heartbeat_timeout", self.worker_heartbeat_timeout)
         positive(self, "worker_concurrency", float(self.worker_concurrency))
+        self.worker_adaptive_config().validate()
         positive(self, "payload_max_bytes", float(self.payload_max_bytes))
         positive(self, "result_poll_interval", self.result_poll_interval)
         positive(self, "rate_wait_timeout", self.rate_wait_timeout)
@@ -139,6 +208,15 @@ class SchedulerConfig:
                 data[key] = value
         return SchedulerConfig.from_dict(data)
 
+    def worker_adaptive_config(self) -> AdaptiveConcurrencyConfig:
+        """Adaptive settings for the built-in worker (validated on use)."""
+        return AdaptiveConcurrencyConfig(
+            enabled=self.worker_adaptive_concurrency,
+            min_concurrency=self.worker_min_concurrency,
+            max_concurrency=self.worker_max_concurrency,
+            target_latency=self.worker_target_latency,
+        )
+
 
 @dataclass(slots=True)
 class WorkerConfig:
@@ -151,6 +229,11 @@ class WorkerConfig:
     poll_timeout: float = 1.0
     drain_grace: float = 30.0
     name: str | None = None
+    # Adaptive concurrency (AIMD); ``concurrency`` is the starting limit.
+    adaptive_concurrency: bool = False
+    min_concurrency: int = 1
+    max_concurrency: int = 64
+    target_latency: float = 0.25
 
     def validate(self) -> None:
         positive(self, "concurrency", float(self.concurrency))
@@ -158,8 +241,18 @@ class WorkerConfig:
         positive(self, "heartbeat_interval", self.heartbeat_interval)
         positive(self, "poll_timeout", self.poll_timeout)
         positive(self, "drain_grace", self.drain_grace)
+        self.adaptive_config().validate()
         if not self.queues:
             raise ConfigurationError("worker needs at least one queue")
+
+    def adaptive_config(self) -> AdaptiveConcurrencyConfig:
+        """Build the adaptive controller settings for this worker config."""
+        return AdaptiveConcurrencyConfig(
+            enabled=self.adaptive_concurrency,
+            min_concurrency=self.min_concurrency,
+            max_concurrency=self.max_concurrency,
+            target_latency=self.target_latency,
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkerConfig:

@@ -482,6 +482,7 @@ async def _run_command(args: argparse.Namespace) -> int:
             scheduler=scheduler,
             queues=worker_cfg.queues,
             concurrency=worker_cfg.concurrency,
+            adaptive=worker_cfg.adaptive_config(),
             heartbeat_interval=config.worker_heartbeat_timeout / 4,
         )
         try:
