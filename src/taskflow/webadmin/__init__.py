@@ -16,6 +16,7 @@ The web stack is an optional extra: ``pip install "taskflow[web]"``.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -27,7 +28,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
+from starlette.types import Scope
 
 from taskflow import __version__
 from taskflow.exceptions import ScheduleNotFoundError, TaskNotFoundError
@@ -53,6 +56,28 @@ _HTTP_ERROR_CODES = {
     422: "validation_error",
     429: "rate_limited",
 }
+
+# The SPA shell must be revalidated on every load so a deploy is picked up
+# immediately; the ETag still turns an unchanged shell into a 304.
+_NO_CACHE = "no-cache"
+# Vite emits content-hashed names under /assets, so a URL's bytes never change:
+# cache it for a year and skip revalidation entirely.
+_IMMUTABLE = "public, max-age=31536000, immutable"
+
+
+class _ImmutableAssets(StaticFiles):
+    """StaticFiles for content-hashed assets, cached immutably by browsers."""
+
+    def file_response(
+        self,
+        full_path: os.PathLike[str] | str,
+        stat_result: os.stat_result,
+        scope: Scope,
+        status_code: int = 200,
+    ) -> Response:
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        response.headers["Cache-Control"] = _IMMUTABLE
+        return response
 
 
 def _error_response(
@@ -109,16 +134,32 @@ def _install_error_handlers(app: FastAPI) -> None:
         return _error_response(500, "internal_error", "Internal server error")
 
 
+def _file_response(path: Path, request: Request, cache_control: str | None = None) -> Response:
+    """Serve a built file with a cache policy and cheap ETag revalidation."""
+    headers = {"Cache-Control": cache_control} if cache_control else None
+    response = FileResponse(path, stat_result=path.stat(), headers=headers)
+    etag = response.headers.get("etag")
+    if_none_match = request.headers.get("if-none-match")
+    if etag and if_none_match:
+        tags = {tag.strip().removeprefix("W/") for tag in if_none_match.split(",")}
+        if "*" in tags or etag in tags:
+            not_modified = {"ETag": etag}
+            if cache_control:
+                not_modified["Cache-Control"] = cache_control
+            return Response(status_code=304, headers=not_modified)
+    return response
+
+
 def _install_spa(app: FastAPI, dist_dir: Path | None) -> None:
     """Serve the built SPA (StaticFiles for assets + index.html fallback)."""
     dist = dist_dir
     if dist is not None:
         assets = dist / "assets"
         if assets.is_dir():
-            app.mount("/assets", StaticFiles(directory=assets), name="assets")
+            app.mount("/assets", _ImmutableAssets(directory=assets), name="assets")
 
     @app.get("/{full_path:path}", include_in_schema=False)
-    async def spa_fallback(full_path: str) -> Response:
+    async def spa_fallback(full_path: str, request: Request) -> Response:
         if full_path == "api" or full_path.startswith("api/"):
             return _error_response(
                 404,
@@ -131,10 +172,11 @@ def _install_spa(app: FastAPI, dist_dir: Path | None) -> None:
             if full_path:
                 candidate = (dist / full_path).resolve()
                 if candidate.is_file() and root in candidate.parents:
-                    return FileResponse(candidate)
+                    cache_control = _NO_CACHE if candidate.name == "index.html" else None
+                    return _file_response(candidate, request, cache_control)
             index = dist / "index.html"
             if index.is_file():
-                return FileResponse(index)
+                return _file_response(index, request, _NO_CACHE)
         return _error_response(
             404,
             "not_found",
@@ -187,6 +229,9 @@ def create_app(
             allow_methods=["*"],
             allow_headers=["*"],
         )
+
+    # Compress JSON and text assets on the wire; tiny responses stay as-is.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     app.include_router(router)
     _install_error_handlers(app)

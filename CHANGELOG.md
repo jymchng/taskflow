@@ -32,6 +32,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 - The #13 scheduler tick benchmark is reused as a regression test with a
   documented 250 ms CPU-median ceiling (see `docs/benchmarks.md`).
+- Web console: content-hashed `/assets/*` files are cached immutably
+  (`Cache-Control: public, max-age=31536000, immutable`), the SPA shell is
+  `no-cache` so deploys are picked up immediately, and responses of 1 KiB or
+  more are gzipped when the client supports it.
 
 ## [0.3.0] - 2026-12-21
 

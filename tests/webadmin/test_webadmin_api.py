@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -391,3 +392,30 @@ def test_settings_read_engine_knobs_from_env(monkeypatch, tmp_path: Path) -> Non
     settings = Settings.from_env()
     assert settings.tick_interval == 0.5
     assert settings.dispatch_batch_size == 7
+
+
+# --------------------------------------------------------------------------- #
+# Transport: gzip compression
+# --------------------------------------------------------------------------- #
+def test_large_json_responses_are_gzipped_when_requested(client: TestClient) -> None:
+    plain = client.get("/api/openapi.json", headers={"accept-encoding": "identity"})
+    assert plain.status_code == 200
+    assert "content-encoding" not in plain.headers
+
+    # Read the raw wire bytes: httpx transparently decodes gzip on .content.
+    with client.stream(
+        "GET", "/api/openapi.json", headers={"accept-encoding": "gzip"}
+    ) as compressed:
+        assert compressed.status_code == 200
+        assert compressed.headers["content-encoding"] == "gzip"
+        assert compressed.headers["vary"] == "Accept-Encoding"
+        raw = b"".join(compressed.iter_raw())
+
+    assert len(raw) < len(plain.content)
+    assert gzip.decompress(raw) == plain.content
+
+
+def test_small_responses_are_not_gzipped(client: TestClient) -> None:
+    response = client.get("/api/health", headers={"accept-encoding": "gzip"})
+    assert response.status_code == 200
+    assert "content-encoding" not in response.headers

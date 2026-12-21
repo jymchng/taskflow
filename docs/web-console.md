@@ -451,3 +451,24 @@ dev-only, so they do not change the production bundle.
 - Set CORS origins only when the frontend is served from another origin.
 - Back up the SQLite file like any other database; all console state
   (schedules and runs) lives there.
+
+### Caching and compression
+
+The console sets explicit cache policies so a deploy is picked up at once
+without re-downloading bundles that did not change:
+
+- `/assets/*` files are content-hashed by Vite, so they are served with
+  `Cache-Control: public, max-age=31536000, immutable`. A rebuild changes the
+  filename, so a URL's bytes never change and browsers skip revalidation.
+- `index.html` (served at `/` and as the SPA fallback for deep routes) uses
+  `Cache-Control: no-cache`: browsers may keep it but must revalidate every
+  load. The `ETag` makes an unchanged shell a cheap `304`, while a rebuilt one
+  is fetched immediately.
+- Responses of 1 KiB or more are gzipped when the client sends
+  `Accept-Encoding: gzip` (Starlette's `GZipMiddleware`), covering API JSON and
+  text assets. If a reverse proxy in front also compresses, disable one side to
+  avoid doing the work twice.
+
+Static files other than `index.html` served through the SPA fallback keep
+Starlette's default (revalidating) behaviour; only hashed `/assets` files get
+the immutable policy.
