@@ -20,7 +20,8 @@ module.exports = {
   ci: {
     collect: {
       startServerCommand: "npm run preview -- --port 4173 --strictPort",
-      startServerReadyPattern: "Local:",
+      // Vite colours its banner, so match the uncoloured part of the URL line.
+      startServerReadyPattern: "http://localhost",
       startServerReadyTimeout: 30000,
       url: ["http://localhost:4173/"],
       numberOfRuns: 1,
