@@ -60,6 +60,8 @@ from taskflow.webadmin.schemas import (
     TickTiming,
     TriggerIn,
     UpcomingRun,
+    WorkerAdaptiveInfo,
+    WorkerPoolInfo,
 )
 from taskflow.webadmin.settings import Settings
 from taskflow.webadmin.tasks import DEMO_TASKS
@@ -176,6 +178,29 @@ class WebAdminService:
                 description=definition.description,
             )
             for definition in definitions
+        ]
+
+    async def list_workers(self) -> list[WorkerPoolInfo]:
+        """Live pool metrics for the scheduler's built-in worker (if any)."""
+        worker = self.scheduler.builtin_worker
+        if worker is None:
+            return []
+        metrics = await worker.pool_metrics()
+        return [
+            WorkerPoolInfo(
+                worker_id=metrics["worker_id"],
+                state=metrics["state"],
+                queues=list(metrics["queues"]),
+                concurrency=metrics["concurrency"],
+                active=metrics["active"],
+                claimed=metrics["claimed"],
+                executed=metrics["executed"],
+                failed=metrics["failed"],
+                queue_depth=metrics["queue_depth"],
+                queue_depths=metrics["queue_depths"],
+                p95_latency_ms=metrics["p95_latency_ms"],
+                adaptive=WorkerAdaptiveInfo(**metrics["adaptive"]),
+            )
         ]
 
     # ------------------------------------------------------------------ #

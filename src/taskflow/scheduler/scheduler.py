@@ -196,6 +196,7 @@ class Scheduler:
                     scheduler=self,
                     queues=tuple(queue_names),
                     concurrency=self.config.worker_concurrency,
+                    adaptive=self.config.worker_adaptive_config(),
                     heartbeat_interval=max(1.0, self.config.worker_heartbeat_timeout / 4),
                     poll_timeout=0.05,
                 )
@@ -271,6 +272,11 @@ class Scheduler:
                 "tick_timing_ms": self._engine.snapshot()["tick_timing_ms"],
             }
         return report
+
+    @property
+    def builtin_worker(self) -> Any | None:
+        """The in-process worker when ``builtin_worker`` is enabled and started."""
+        return self._builtin_worker
 
     # ------------------------------------------------------------------ #
     # Registration

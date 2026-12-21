@@ -46,7 +46,11 @@ workers (at-least-once).
 
 | Option | Default | Meaning |
 |---|---|---|
-| `concurrency` | 10 | max simultaneous executions per worker |
+| `concurrency` | 10 | max simultaneous executions per worker (starting limit when adaptive) |
+| `adaptive_concurrency` | false | enable the AIMD concurrency controller |
+| `min_concurrency` | 1 | hard lower bound for the adaptive pool |
+| `max_concurrency` | 64 | hard upper bound for the adaptive pool |
+| `target_latency` | 0.25 | p95 latency target in seconds |
 | `lease_seconds` | 300 | visibility lease per claimed message |
 | `heartbeat_interval` | 30 | heartbeat + lease renewal cadence |
 | `poll_timeout` | 1.0 | dequeue wait per loop |
@@ -54,8 +58,54 @@ workers (at-least-once).
 
 Lease renewal keeps long tasks claimed; renewal failure cancels the local
 execution (the worker no longer owns the message). Global per-worker
-concurrency is the semaphore; *task-level* (`max_concurrency`) and *queue
+concurrency is the capacity gate; *task-level* (`max_concurrency`) and *queue
 level* limits are enforced separately by the limits subsystem.
+
+### Adaptive concurrency
+
+Fixed concurrency wastes capacity when tasks are fast and overwhelms the
+backend when they are slow. The optional AIMD controller lets the pool find its
+own size between hard bounds:
+
+```python
+from taskflow.config import AdaptiveConcurrencyConfig
+
+worker = Worker(
+    scheduler=scheduler,
+    concurrency=10,                  # starting limit (clamped into the bounds)
+    adaptive=AdaptiveConcurrencyConfig(
+        enabled=True,
+        min_concurrency=2,           # hard floor
+        max_concurrency=32,          # hard ceiling
+        target_latency=0.25,         # p95 target, seconds
+    ),
+)
+```
+
+or from `taskflow.toml`:
+
+```toml
+[taskflow.worker]
+adaptive_concurrency = true
+min_concurrency = 2
+max_concurrency = 32
+target_latency = 0.25
+```
+
+Every completed task reports its latency into a sliding window. While the
+window p95 stays at or below `target_latency` the limit grows by
+`increase_step` (default 1); when p95 exceeds the target, or a task/queue
+operation raises, the limit is multiplied by `decrease_factor` (default 0.5).
+The limit is always clamped to `[min_concurrency, max_concurrency]`, and the
+initial `concurrency` is clamped too, so misconfiguration cannot escape the
+bounds (invalid bounds raise `ConfigurationError` at construction).
+
+Scale-down is graceful: the worker stops claiming first and lets in-flight
+tasks finish (nothing is cancelled and no claim is lost), then claims again
+once the pool is under the new limit. `worker.pool_metrics()` reports the
+current limit, active count, claimed/executed/failed counters, queue depth and
+p95 latency; the web console exposes the same data on `GET /api/workers`
+(see `docs/web-console.md`).
 
 ## Multiple workers
 
@@ -71,7 +121,8 @@ marked `lost` by the engine and their claims are recovered.
 worker.health()
 # {"worker_id": "wrk_...","state": "running", "queues": [...],
 #  "concurrency": 10, "active": 3,
-#  "counts": {"claimed": 120, "succeeded": 117, "retried": 2, ...}}
+#  "counts": {"claimed": 120, "succeeded": 117, "retried": 2, ...},
+#  "adaptive": {"enabled": true, "limit": 10, "min_concurrency": 2, ...}}
 ```
 
 Wire this into your readiness probes via `scheduler.health()` or the

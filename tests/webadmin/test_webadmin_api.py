@@ -240,6 +240,35 @@ def test_runs_listing_and_filters(
     }
 
 
+def test_worker_pool_metrics(
+    client: TestClient, tmp_path: Path, wait_for: Callable[..., None]
+) -> None:
+    response = client.get("/api/workers")
+    assert response.status_code == 200
+    pools = response.json()
+    assert len(pools) == 1
+    pool = pools[0]
+    assert pool["concurrency"] == 10
+    assert pool["active"] == 0
+    assert pool["adaptive"]["enabled"] is False
+    assert pool["adaptive"]["min_concurrency"] == 1
+    assert pool["adaptive"]["max_concurrency"] == 64
+    assert pool["queue_depth"] >= 0
+
+    schedule_id = _create_interval(client, args=[str(tmp_path / "calls.log")])
+    client.post(f"/api/schedules/{schedule_id}/run-now").json()["id"]
+
+    def executed() -> bool:
+        return client.get("/api/workers").json()[0]["executed"] >= 1
+
+    wait_for(executed, message="worker to report the execution")
+
+    updated = client.get("/api/workers").json()[0]
+    assert updated["claimed"] >= 1
+    assert updated["failed"] == 0
+    assert updated["p95_latency_ms"] is not None
+
+
 def test_stats(client: TestClient, tmp_path: Path, wait_for: Callable[..., None]) -> None:
     schedule_id = _create_interval(client, args=[str(tmp_path / "calls.log")])
     run_id = client.post(f"/api/schedules/{schedule_id}/run-now").json()["id"]
