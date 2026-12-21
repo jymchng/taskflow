@@ -63,6 +63,13 @@ from taskflow.retry.policies import RetryPolicy
 from taskflow.worker.heartbeat import HeartbeatManager
 
 logger = logging.getLogger("taskflow.worker")
+_task_logger = logging.getLogger("taskflow.task")
+
+# Reused transition guards: allocating a frozenset per claim/finalize is pure
+# overhead on the hot path.
+_FROM_CLAIMABLE = frozenset({TaskState.QUEUED, TaskState.CLAIMED})
+_FROM_CLAIMED = frozenset({TaskState.CLAIMED})
+_FROM_EXECUTING = frozenset({TaskState.CLAIMED, TaskState.RUNNING})
 
 __all__ = ["Worker"]
 
@@ -113,6 +120,7 @@ class Worker:
         self._resources = {str(k): float(v) for k, v in (resources or {}).items()}
         self._mismatch_backoff = mismatch_backoff
         self._worker_id = name or f"wrk_{socket.gethostname()}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        self._process_task_name = f"taskflow-worker-{self._worker_id}"
         self._state = WorkerState.INITIALIZING
         self._semaphore = asyncio.Semaphore(concurrency)
         self._active: set[asyncio.Task[None]] = set()
@@ -198,7 +206,7 @@ class Worker:
             WorkerStarted(worker_id=self._worker_id, queues=self._queues, concurrency=self._concurrency)
         )
         self._loop_task = asyncio.create_task(
-            self._loop(), name=f"taskflow-worker-{self._worker_id}"
+            self._loop(), name=self._process_task_name
         )
 
     async def run(self) -> None:
@@ -257,7 +265,7 @@ class Worker:
                 if claimed is None:
                     continue
                 await self._semaphore.acquire()
-                task = asyncio.create_task(self._process(claimed))
+                task = asyncio.create_task(self._process(claimed), name=self._process_task_name)
                 self._active.add(task)
                 task.add_done_callback(self._on_task_done)
         except asyncio.CancelledError:
@@ -315,7 +323,7 @@ class Worker:
         updated = await persistence.transition_invocation(
             message.invocation_id,
             to_status=TaskState.CLAIMED,
-            expected_from=frozenset({TaskState.QUEUED, TaskState.CLAIMED}),
+            expected_from=_FROM_CLAIMABLE,
             worker_id=self._worker_id,
             attempts=message.attempt + 1,
         )
@@ -353,11 +361,12 @@ class Worker:
                 await scheduler.limits.acquire_task_slot(definition, execution_id)
                 slots_acquired = True
                 # Critical middleware: a raised exception fails the attempt.
-                await scheduler.middlewares.run_before_execution(context, definition)
+                if len(scheduler.middlewares):
+                    await scheduler.middlewares.run_before_execution(context, definition)
                 await persistence.transition_invocation(
                     message.invocation_id,
                     to_status=TaskState.RUNNING,
-                    expected_from=frozenset({TaskState.CLAIMED}),
+                    expected_from=_FROM_CLAIMED,
                     started_at=started_at,
                 )
                 self._emit(
@@ -436,22 +445,23 @@ class Worker:
     ) -> None:
         scheduler = self._scheduler
         persistence = scheduler.persistence
+        finished_at = utcnow()
         updated = await persistence.transition_invocation(
             invocation.id,
             to_status=TaskState.SUCCEEDED,
-            expected_from=frozenset({TaskState.CLAIMED, TaskState.RUNNING}),
-            finished_at=utcnow(),
+            expected_from=_FROM_EXECUTING,
+            finished_at=finished_at,
         )
         if updated is None:
             raise LeaseLostError(f"invocation {invocation.id} was re-claimed elsewhere")
-        await self._save_result(invocation, "return", outcome.result, None)
+        await self._save_result(invocation, "return", outcome.result, None, definition=definition)
         await persistence.complete_execution(
             execution_id,
             fence=claimed.lease.fence,
             status=ExecutionStatus.SUCCEEDED,
             duration=outcome.duration,
             result_ref=invocation.id,
-            finished_at=utcnow(),
+            finished_at=finished_at,
         )
         await self._safe_ack(claimed)
         self.counts["succeeded"] += 1
@@ -465,7 +475,8 @@ class Worker:
             )
         )
         # Best-effort hooks run after the decisive steps.
-        await scheduler.middlewares.run_after_execution(context, definition, outcome.result)
+        if len(scheduler.middlewares):
+            await scheduler.middlewares.run_after_execution(context, definition, outcome.result)
         if invocation.workflow_id:
             await scheduler._advance_workflow(invocation.workflow_id)
 
@@ -480,16 +491,17 @@ class Worker:
     ) -> None:
         scheduler = self._scheduler
         persistence = scheduler.persistence
+        finished_at = utcnow()
         updated = await persistence.transition_invocation(
             invocation.id,
             to_status=TaskState.CANCELLED,
-            expected_from=frozenset({TaskState.CLAIMED, TaskState.RUNNING}),
-            finished_at=utcnow(),
+            expected_from=_FROM_EXECUTING,
+            finished_at=finished_at,
             last_error="cancelled",
         )
         if updated is None:
             raise LeaseLostError(f"invocation {invocation.id} was re-claimed elsewhere")
-        await self._save_result(invocation, "cancelled", None, outcome.exception)
+        await self._save_result(invocation, "cancelled", None, outcome.exception, definition=definition)
         await persistence.complete_execution(
             execution_id,
             fence=claimed.lease.fence,
@@ -497,14 +509,14 @@ class Worker:
             error="cancelled",
             exc_type=type(outcome.exception).__name__ if outcome.exception else "TaskCancelledError",
             duration=outcome.duration,
-            finished_at=utcnow(),
+            finished_at=finished_at,
         )
         await self._safe_ack(claimed)
         self.counts["cancelled"] += 1
         self._emit(
             TaskCancelled(invocation_id=invocation.id, task_name=invocation.task_name)
         )
-        if outcome.exception is not None:
+        if outcome.exception is not None and len(scheduler.middlewares):
             await scheduler.middlewares.run_on_failure(context, definition, outcome.exception)
         if invocation.workflow_id:
             await scheduler._advance_workflow(invocation.workflow_id)
@@ -534,7 +546,8 @@ class Worker:
                     worker_id=self._worker_id,
                 )
             )
-            await scheduler.middlewares.run_on_timeout(context, definition)
+            if len(scheduler.middlewares):
+                await scheduler.middlewares.run_on_timeout(context, definition)
 
         policy = _retry_policy(definition)
         will_retry = policy.should_retry(exc, attempt)
@@ -573,13 +586,12 @@ class Worker:
         updated = await persistence.transition_invocation(
             invocation.id,
             to_status=target,
-            expected_from=frozenset({TaskState.CLAIMED, TaskState.RUNNING}),
+            expected_from=_FROM_EXECUTING,
             last_error=f"{type(exc).__name__}: {exc}",
             finished_at=utcnow(),
         )
         if updated is None:
             raise LeaseLostError(f"invocation {invocation.id} was re-claimed elsewhere")
-
         if will_retry:
             # Carry poison-tracking markers on the record AND on the retry
             # submission (which re-saves the invocation) so consecutive
@@ -590,7 +602,8 @@ class Worker:
             updated = updated.copy_with(headers=headers)
             await persistence.save_invocation(updated)
 
-        await scheduler.middlewares.run_on_failure(context, definition, exc)
+        if len(scheduler.middlewares):
+            await scheduler.middlewares.run_on_failure(context, definition, exc)
         await persistence.complete_execution(
             execution_id,
             fence=claimed.lease.fence,
@@ -613,7 +626,8 @@ class Worker:
                     error=f"{type(exc).__name__}: {exc}",
                 )
             )
-            await scheduler.middlewares.run_on_retry(context, definition, exc, delay)
+            if len(scheduler.middlewares):
+                await scheduler.middlewares.run_on_retry(context, definition, exc, delay)
             retry_message = self._build_retry_message(claimed, delay)
             await scheduler._submit_retry(updated, retry_message)
             await self._safe_ack(claimed)
@@ -630,7 +644,9 @@ class Worker:
         )
         if final is None:
             raise LeaseLostError(f"invocation {invocation.id} was re-claimed elsewhere")
-        await self._save_result(invocation, "timeout" if timed_out else "exception", None, exc)
+        await self._save_result(
+            invocation, "timeout" if timed_out else "exception", None, exc, definition=definition
+        )
         await persistence.save_dead_letter(
             self._build_dead_letter(
                 invocation,
@@ -759,9 +775,12 @@ class Worker:
         result_type: str,
         result: Any,
         exception: BaseException | None,
+        *,
+        definition: Any | None = None,
     ) -> None:
         scheduler = self._scheduler
-        definition = scheduler.registry.get_or_none(invocation.task_name)
+        if definition is None:
+            definition = scheduler.registry.get_or_none(invocation.task_name)
         serializer = scheduler.serializers.get(definition.serializer if definition else None)
         payload_value: Any = result
         if exception is not None:
@@ -814,7 +833,7 @@ class Worker:
         timeout: float | None,
         definition: Any | None = None,
     ) -> TaskContext:
-        base_logger = logging.getLogger("taskflow.task")
+        base_logger = _task_logger
         adapter = logging.LoggerAdapter(
             base_logger,
             {
@@ -895,7 +914,7 @@ class Worker:
         updated = await self._scheduler.persistence.transition_invocation(
             invocation.id,
             to_status=TaskState.TIMED_OUT,
-            expected_from=frozenset({TaskState.QUEUED, TaskState.CLAIMED}),
+            expected_from=_FROM_CLAIMABLE,
             last_error=error,
             finished_at=utcnow(),
             worker_id=self._worker_id,

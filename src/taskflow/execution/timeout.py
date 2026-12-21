@@ -25,7 +25,6 @@ from typing import Any
 
 from taskflow.core.context import TaskContext
 from taskflow.exceptions import TaskCancelledError, TaskTimeoutError
-from taskflow.execution.base import measure
 from taskflow.execution.executor import ExecutionOutcome
 
 __all__ = ["run_callable_with_deadline"]
@@ -51,9 +50,9 @@ async def run_callable_with_deadline(
         try:
             if timeout is not None:
                 async with asyncio.timeout(timeout):
-                    outcome, duration = await measure(_await_result(runner))
+                    outcome, duration = await _run_async(runner)
             else:
-                outcome, duration = await measure(_await_result(runner))
+                outcome, duration = await _run_async(runner)
         except TimeoutError:
             return _timeout_outcome(context, timeout, time.monotonic() - start)
         except asyncio.CancelledError:
@@ -98,11 +97,22 @@ async def run_callable_with_deadline(
 
 
 # ---------------------------------------------------------------------- #
-async def _await_result(runner: Callable[[], Any]) -> Any:
-    result = runner()
-    if inspect.isawaitable(result):
-        result = await result
-    return result
+async def _run_async(runner: Callable[[], Any]) -> tuple[ExecutionOutcome, float]:
+    """Run an on-loop callable, classifying its result or exception.
+
+    Same semantics as ``measure(_await_result(runner))`` with one coroutine
+    frame and one ``isawaitable`` probe fewer on the hot path.
+    """
+    start = time.monotonic()
+    try:
+        result = runner()
+        if inspect.isawaitable(result):
+            result = await result
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
+        return ExecutionOutcome(status="failed", exception=exc), time.monotonic() - start
+    return ExecutionOutcome(status="succeeded", result=result), time.monotonic() - start
 
 
 def _sync_result(runner: Callable[[], Any]) -> tuple[ExecutionOutcome, float]:
