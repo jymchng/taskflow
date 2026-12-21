@@ -1,0 +1,272 @@
+"""API behaviour tests for the taskflow web console backend."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from taskflow.webadmin.settings import Settings
+
+
+def _create_interval(
+    client: TestClient,
+    *,
+    task_name: str = "record",
+    seconds: float = 3600,
+    args: list[object] | None = None,
+) -> str:
+    response = client.post(
+        "/api/schedules",
+        json={
+            "task_name": task_name,
+            "trigger": {"kind": "interval", "seconds": seconds},
+            "args": args or [],
+        },
+    )
+    assert response.status_code == 201, response.text
+    schedule_id: str = response.json()["id"]
+    return schedule_id
+
+
+def test_health(client: TestClient, settings: Settings) -> None:
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["scheduler_running"] is True
+    assert body["database"] == str(settings.database)
+    assert body["version"]
+
+
+def test_lists_registered_tasks(client: TestClient) -> None:
+    response = client.get("/api/tasks")
+    assert response.status_code == 200
+    body = response.json()
+    by_name = {item["name"]: item for item in body}
+    assert set(by_name) == {"record", "explode"}
+    assert by_name["record"]["queue"] == "default"
+    assert by_name["record"]["description"]
+
+
+def test_schedule_crud(client: TestClient) -> None:
+    created = client.post(
+        "/api/schedules",
+        json={
+            "task_name": "record",
+            "trigger": {"kind": "cron", "expr": "*/5 * * * *", "timezone": "UTC"},
+        },
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+    schedule_id = body["id"]
+    assert schedule_id.startswith("sch_")
+    assert body["task_name"] == "record"
+    assert body["trigger"] == {"kind": "cron", "expr": "*/5 * * * *", "timezone": "UTC"}
+    assert body["enabled"] is True
+    assert body["status"] == "active"
+    assert body["next_fire_at"] is not None
+    assert body["created_at"] is not None
+    assert body["stats"] == {"run_count": 0, "last_fire_at": None}
+
+    listed = client.get("/api/schedules")
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()] == [schedule_id]
+
+    fetched = client.get(f"/api/schedules/{schedule_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["id"] == schedule_id
+
+    patched = client.patch(
+        f"/api/schedules/{schedule_id}",
+        json={
+            "trigger": {"kind": "interval", "seconds": 120},
+            "description": "every two minutes",
+            "queue": "batch",
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    patched_body = patched.json()
+    assert patched_body["trigger"]["kind"] == "interval"
+    assert patched_body["trigger"]["seconds"] == 120
+    assert patched_body["description"] == "every two minutes"
+    assert patched_body["queue"] == "batch"
+
+    deleted = client.delete(f"/api/schedules/{schedule_id}")
+    assert deleted.status_code == 204
+    assert client.get(f"/api/schedules/{schedule_id}").status_code == 404
+
+
+def test_once_trigger(client: TestClient, tmp_path: Path) -> None:
+    run_at = datetime.now(UTC) + timedelta(hours=1)
+    response = client.post(
+        "/api/schedules",
+        json={
+            "task_name": "record",
+            "trigger": {"kind": "once", "run_at": run_at.isoformat()},
+            "args": [str(tmp_path / "calls.log")],
+        },
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["trigger"]["kind"] == "once"
+    assert body["next_fire_at"] is not None
+
+
+def test_pause_resume_and_enabled_patch(client: TestClient) -> None:
+    schedule_id = _create_interval(client)
+
+    paused = client.post(f"/api/schedules/{schedule_id}/pause")
+    assert paused.status_code == 200
+    assert paused.json()["enabled"] is False
+    assert paused.json()["status"] == "paused"
+    # Pausing twice is idempotent.
+    assert client.post(f"/api/schedules/{schedule_id}/pause").status_code == 200
+
+    resumed = client.post(f"/api/schedules/{schedule_id}/resume")
+    assert resumed.status_code == 200
+    assert resumed.json()["enabled"] is True
+    assert resumed.json()["status"] == "active"
+
+    disabled = client.patch(f"/api/schedules/{schedule_id}", json={"enabled": False})
+    assert disabled.status_code == 200
+    assert disabled.json()["enabled"] is False
+    enabled = client.patch(f"/api/schedules/{schedule_id}", json={"enabled": True})
+    assert enabled.status_code == 200
+    assert enabled.json()["enabled"] is True
+
+
+def test_validation_errors(client: TestClient) -> None:
+    cases: list[tuple[dict[str, object], str]] = [
+        ({"task_name": "nope", "trigger": {"kind": "interval", "seconds": 60}}, "unknown_task"),
+        (
+            {"task_name": "record", "trigger": {"kind": "interval", "seconds": 0}},
+            "validation_error",
+        ),
+        ({"task_name": "record", "trigger": {"kind": "cron", "expr": ""}}, "validation_error"),
+        (
+            {"task_name": "record", "trigger": {"kind": "once", "run_at": "not-a-date"}},
+            "validation_error",
+        ),
+        ({"task_name": "record"}, "validation_error"),
+        (
+            {"task_name": "record", "trigger": {"kind": "interval", "seconds": 60}, "bogus": 1},
+            "validation_error",
+        ),
+        (
+            {"task_name": "record", "trigger": {"kind": "cron", "expr": "not a cron"}},
+            "invalid_trigger",
+        ),
+    ]
+    for payload, code in cases:
+        response = client.post("/api/schedules", json=payload)
+        assert response.status_code == 422, (payload, response.text)
+        assert response.json()["error"]["code"] == code, (payload, response.json())
+
+
+def test_run_now_executes_task(
+    client: TestClient, tmp_path: Path, wait_for: Callable[..., None]
+) -> None:
+    log = tmp_path / "calls.log"
+    schedule_id = _create_interval(client, args=[str(log), "run-now"])
+
+    response = client.post(f"/api/schedules/{schedule_id}/run-now")
+    assert response.status_code == 202, response.text
+    run = response.json()
+    assert run["schedule_id"] == schedule_id
+    assert run["task_name"] == "record"
+
+    def completed() -> bool:
+        detail = client.get(f"/api/runs/{run['id']}")
+        return detail.status_code == 200 and detail.json()["status"] == "succeeded"
+
+    wait_for(completed, message="manual run to succeed")
+    assert "run-now" in log.read_text(encoding="utf-8")
+
+
+def test_failed_run_records_error(client: TestClient, wait_for: Callable[..., None]) -> None:
+    schedule_id = _create_interval(client, task_name="explode")
+    run = client.post(f"/api/schedules/{schedule_id}/run-now").json()
+
+    def failed() -> bool:
+        detail = client.get(f"/api/runs/{run['id']}")
+        return detail.status_code == 200 and detail.json()["status"] == "failed"
+
+    wait_for(failed, message="manual run to fail")
+    detail = client.get(f"/api/runs/{run['id']}").json()
+    assert detail["error"]
+    assert "boom" in detail["error"]
+
+
+def test_runs_listing_and_filters(client: TestClient, wait_for: Callable[..., None]) -> None:
+    schedule_id = _create_interval(client)
+    run_id = client.post(f"/api/schedules/{schedule_id}/run-now").json()["id"]
+
+    def completed() -> bool:
+        detail = client.get(f"/api/runs/{run_id}")
+        return detail.status_code == 200 and detail.json()["status"] == "succeeded"
+
+    wait_for(completed, message="run to succeed")
+
+    listing = client.get(
+        "/api/runs",
+        params={"schedule_id": schedule_id, "status": "succeeded", "limit": 5},
+    )
+    assert listing.status_code == 200
+    items = listing.json()
+    assert any(item["id"] == run_id for item in items)
+    assert all(item["schedule_id"] == schedule_id for item in items)
+
+    invalid = client.get("/api/runs", params={"status": "bogus"})
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["code"] == "invalid_status"
+
+    empty = client.get("/api/runs", params={"schedule_id": "sch_missing"})
+    assert empty.status_code == 200
+    assert empty.json() == []
+
+
+def test_stats(client: TestClient, wait_for: Callable[..., None]) -> None:
+    schedule_id = _create_interval(client)
+    run_id = client.post(f"/api/schedules/{schedule_id}/run-now").json()["id"]
+
+    def completed() -> bool:
+        detail = client.get(f"/api/runs/{run_id}")
+        return detail.status_code == 200 and detail.json()["status"] == "succeeded"
+
+    wait_for(completed, message="run to succeed")
+
+    response = client.get("/api/stats")
+    assert response.status_code == 200
+    stats = response.json()
+    assert stats["schedules"]["total"] == 1
+    assert stats["schedules"]["by_status"]["active"] == 1
+    assert stats["runs"]["total"] >= 1
+    assert stats["runs"]["by_status"]["succeeded"] >= 1
+    assert stats["upcoming"][0]["schedule_id"] == schedule_id
+
+
+def test_not_found_errors(client: TestClient) -> None:
+    missing = "sch_missing"
+    requests: list[tuple[str, str, dict[str, object] | None]] = [
+        ("GET", f"/api/schedules/{missing}", None),
+        ("PATCH", f"/api/schedules/{missing}", {"enabled": False}),
+        ("DELETE", f"/api/schedules/{missing}", None),
+        ("POST", f"/api/schedules/{missing}/pause", None),
+        ("POST", f"/api/schedules/{missing}/resume", None),
+        ("POST", f"/api/schedules/{missing}/run-now", None),
+    ]
+    for method, path, payload in requests:
+        response = client.request(method, path, json=payload)
+        assert response.status_code == 404, (method, path, response.text)
+        assert response.json()["error"]["code"] == "schedule_not_found", (method, path)
+
+    run = client.get("/api/runs/inv_missing")
+    assert run.status_code == 404
+    assert run.json()["error"]["code"] == "run_not_found"
+
+    unknown = client.get("/api/does-not-exist")
+    assert unknown.status_code == 404
+    assert unknown.json()["error"]["code"] == "not_found"
