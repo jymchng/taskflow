@@ -1,0 +1,122 @@
+# Changelog
+
+All notable changes to taskflow are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
+versions follow [Semantic Versioning](https://semver.org).
+
+## [0.2.0] - 2026-12-01
+
+Advanced Features and Platform Enhancement release (PRD phases 1–8 of the
+enhancement document; Phase 0 reconnaissance report in
+`docs/phase0-report.md`, acceptance matrix in `docs/acceptance.md`).
+Strictly additive over 0.1.0; the full 0.1.0 suite passes unchanged.
+
+### Added
+
+**Scheduling reliability (PRD 4)**
+- Injectable `Clock` protocol (`taskflow.clock`) with `SystemClock` and
+  `FakeClock`; the engine honors an injected clock when provided (SCH-010).
+- `IntervalTrigger` gains `jitter` (bounded random dispatch offset) and
+  `align_to` (wall-clock aligned grids) (SCH fixed-rate/delay extensions).
+- `CompositeTrigger` with documented AND/OR semantics and optional exclusion
+  list; jittered members are rejected in AND combinations.
+- `EventTrigger`: schedules fired by application events; never time-claimed.
+- Schedule **revision numbers** on every mutation; the engine validates the
+  revision it claimed before releasing; stale advancements are discarded
+  (SCH-005). SQLite schema migrates additively (v1 → v2).
+- Schedule **overlap policies**: `allow` (default), `forbid` (skip while
+  busy), `queue` (defer the due fire), `coalesce` (merge into the active
+  execution), `replace` (cancel the active run, then dispatch) (SCH-008).
+- Schedule lifecycle: `disable_schedule`, `enable_schedule`,
+  `clone_schedule`, `expire_schedule`, `recalculate_schedule` (PRD 4.7).
+- `preview_schedule` / `preview_trigger`: upcoming fire times without
+  dispatching (SCH-009).
+- Outbox dispatcher leases: batch claiming with `claimed_by`/lease expiry,
+  failure recording with attempt counts, expired-claim recovery
+  (`recover_expired_outbox`) and a backlog gauge (REL-002/REL-004).
+
+**Advanced execution (PRD 5)**
+- Execution profiles (`execution_profile=`) and resource requirements
+  (`resources={...}`) on tasks; workers advertise `profiles=` / `resources=`;
+  mismatched messages are requeued, never claimed (EXE-001/EXE-005).
+- Queue-wait deadlines (`queue_wait_timeout=`): over-aged invocations become
+  `TIMED_OUT` without executing (new `QUEUED → TIMED_OUT` transition).
+- Soft timeouts (`soft_timeout=`): warning-only, emits `TaskSoftTimedOut`.
+- Opt-in execution checkpoints (`checkpointing=True`) with
+  `context.checkpoint.save/load` persisted through the backends; versioned
+  payloads; atomic upserts (EXE-004).
+- Worker capability registry: profiles/resources recorded on `WorkerRecord`;
+  `autoscaling_snapshot()` exposes queue depth, pending/active counts and
+  worker capacity to any autoscaler (PRD 10.3).
+
+**Reliability (PRD 8)**
+- Circuit breakers (`taskflow.reliability.circuit`): CLOSED/OPEN/HALF_OPEN
+  with thresholds, recovery timeout, shared registry, declarative per-task
+  config via `circuit_breaker=`; open circuits fail fast (PRD 8.3).
+- Poison-message detection: consecutive identical error signatures stop
+  retries regardless of policy; threshold configurable per task
+  (`poison_threshold=`) or globally (`poison_threshold_default`) (REL-007).
+- Dead-letter management: classification (exhausted/poison/queue-wait/
+  unknown-task), payload snapshots, archive/discard/retry-with-modified-args,
+  bulk retry and JSON export (PRD 8.4).
+- Append-only audit log across all four persistence backends; every manual
+  intervention (retry, cancel, schedule mutation, dead-letter ops, workflow
+  ops, replay) is recorded with actor/target/details (REL-008, SEC-005).
+
+**Workflow engine (PRD 6)**
+- Saga orchestration: `compensation=` on steps; compensations persist and run
+  strictly in reverse completion order; compensation outcomes are recorded
+  (`compensated` / `compensation_failed`) (WF-007).
+- Suspension: `wait_for_event=` steps persist the workflow in `suspended`
+  state (no worker occupied); emitting the awaited event (or a manual
+  `resume_workflow`) resumes it (WF-006).
+- Node retry: `retry_workflow` (and `handle.retry()`) resets failed/skipped
+  nodes without re-executing succeeded ones (WF-004).
+- Map fan-out/fan-in: `map_over=[...]` runs one invocation per item and joins
+  the ordered results (PRD 6.2).
+- Workflow `version=` recorded on every execution document (WF-008).
+- `workflow_graph()` serializable DAG view + CLI ASCII rendering (PRD 16.4).
+
+**Event engine (PRD 7)**
+- Application event layer (`taskflow.app_events`): durable event log on every
+  backend, `@event_handler(...)` decorator (parentheses mandatory), routing
+  by exact/`prefix.*`/glob, at-least-once delivery with retries,
+  dead-lettered events, exactly-once consumer bookkeeping (`dedup=True`) and
+  audited replay with dry-run and isolated destinations (EVT-001..006).
+- `scheduler.emit_event(...)` bridges events to handlers, event-triggered
+  schedules and suspended workflows.
+
+**Administration & security (PRD 15 / 17)**
+- RBAC (`taskflow.authz`): roles (administrator/operator/developer/viewer/
+  tenant-administrator/tenant-operator), permission matrix, custom roles,
+  tenant scoping; anonymous access denied by default (SEC-001/SEC-002).
+- `AdminAPI` facade: every management operation declares its permission,
+  audits its outcome and redacts declared sensitive kwargs (SEC-004).
+- Payload redaction: `sensitive_args=` on tasks; `redact_mapping` honors
+  declared keys in addition to heuristics and `SecretRef`.
+- Diagnostics: `scheduler.diagnostics()` finds stalled invocations,
+  unpublished outbox rows, unhealthy workers, queue backlogs and open
+  circuit breakers (PRD 14.5).
+
+**CLI (PRD 20)**
+- New commands: `workflow list/inspect/graph/cancel/retry`,
+  `dead-letter list/inspect/retry/discard/archive/export`, `diagnose`,
+  `audit list`, `events list/replay`, `config show/validate`,
+  `backend capabilities`, `plugins`, `task history`,
+  `schedule preview/clone/disable/enable/recalc`.
+- Destructive commands require `--yes` (PRD 20); exit codes preserved.
+
+**Ecosystem**
+- Extension discovery over the `taskflow.plugins` entry-point group with
+  explicit, observable loading (`taskflow.extensions`, PRD 13.4).
+
+### Changed
+- `IntervalTrigger.next_fire_time` now guarantees a strictly-future fire even
+  when `after` lands exactly on the grid (documented contract).
+- Poison tracking uses message headers `x-taskflow-poison-signature/-count`.
+- Schedule records gain `revision`, `overlap_policy`, `tenant`; invocations
+  gain `schedule_id`/`scheduled_fire_time`; outbox records gain lease fields;
+  dead letters gain classification/snapshot fields (all additive; SQLite
+  migrates on open).
+
+## [0.1.0] - 2026-11-30

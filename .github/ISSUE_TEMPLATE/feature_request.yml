@@ -1,0 +1,64 @@
+name: Feature request
+description: Propose a capability or an improvement to taskflow.
+title: "feature: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Please check
+        [docs/ROADMAP.md](https://github.com/jymchng/taskflow/blob/main/docs/ROADMAP.md)
+        and existing issues first: the feature may already be delivered,
+        planned or deliberately out of scope.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / motivation
+      description: What are you trying to do, and what blocks you today? Describe the use case, not only the API you imagine.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: The behavior or API you would like, with a small usage sketch if helpful.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you tried, other designs, or existing features that almost fit.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Scheduling
+        - Execution / workers
+        - Reliability (retries, leases, dead letters)
+        - Workflows
+        - Application events
+        - Administration / security
+        - Backends
+        - CLI / configuration
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility considerations
+      description: Would this change public API, persisted schemas, backend protocols or delivery semantics?
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues, ADRs and the documentation.
+          required: true
+        - label: I am willing to contribute a pull request for this (not required).

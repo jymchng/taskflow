@@ -1,0 +1,230 @@
+"""Strongly typed configuration.
+
+Precedence (highest wins), documented and deterministic:
+
+1. explicit keyword arguments to ``Scheduler(...)`` / ``Worker(...)``;
+2. environment variables (``TASKFLOW_*`` prefix, scalar fields only);
+3. configuration file (TOML by default; JSON; YAML when PyYAML installed);
+4. built-in defaults.
+
+Validation runs eagerly — invalid configuration raises
+``ConfigurationError`` at construction time, never at first use.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tomllib
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+from taskflow.config.validation import one_of, positive, valid_queue, valid_timezone
+from taskflow.exceptions import ConfigurationError
+
+__all__ = ["SchedulerConfig", "WorkerConfig", "load_config_file"]
+
+_ENV_PREFIX = "TASKFLOW_"
+
+
+@dataclass(slots=True)
+class SchedulerConfig:
+    """All scheduler-level settings."""
+
+    timezone: str = "UTC"
+    default_queue: str = "default"
+    default_timeout: float | None = None
+    default_retries: int = 0
+    worker_concurrency: int = 10
+    # Engine
+    engine_enabled: bool = True
+    tick_interval: float = 1.0
+    misfire_grace_seconds: float = 60.0
+    misfire_catchup_limit: int = 50
+    default_misfire_policy: str = "fire_once"
+    scheduler_lease_seconds: float = 60.0
+    scheduler_leader_lock: bool = False
+    queue_recovery_interval: float = 5.0
+    cleanup_interval: float = 60.0
+    worker_heartbeat_timeout: float = 120.0
+    # Results and serialization
+    result_retention: float | None = None
+    result_poll_interval: float = 0.05
+    payload_max_bytes: int = 1_000_000
+    serialization_allowed_imports: list[str] = field(default_factory=list)
+    serialization_allow_all: bool = False
+    # Limits
+    queue_limits: dict[str, int] = field(default_factory=dict)
+    global_concurrency: int | None = None
+    rate_wait_timeout: float = 60.0
+    # Routing
+    routing_rules: dict[str, str] = field(default_factory=dict)
+    # Poison-message detection default (PRD 8.5): consecutive identical
+    # failures before retries stop regardless of the retry policy.
+    poison_threshold_default: int = 5
+    # Misc
+    metrics_enabled: bool = True
+    scheduler_id: str | None = None
+    # Built-in worker: when True (default), Scheduler.start() runs a worker
+    # loop for the configured queues so local/in-process usage executes tasks
+    # without a separate worker process (PRD 21.1). Distributed deployments
+    # set this to False on the application side and run `taskflow worker`.
+    builtin_worker: bool = True
+
+    def validate(self) -> None:
+        valid_timezone(self, "timezone", self.timezone)
+        valid_queue(self, "default_queue", self.default_queue)
+        positive(self, "tick_interval", self.tick_interval)
+        positive(self, "misfire_grace_seconds", self.misfire_grace_seconds)
+        positive(self, "misfire_catchup_limit", float(self.misfire_catchup_limit))
+        positive(self, "scheduler_lease_seconds", self.scheduler_lease_seconds)
+        positive(self, "queue_recovery_interval", self.queue_recovery_interval)
+        positive(self, "cleanup_interval", self.cleanup_interval)
+        positive(self, "worker_heartbeat_timeout", self.worker_heartbeat_timeout)
+        positive(self, "worker_concurrency", float(self.worker_concurrency))
+        positive(self, "payload_max_bytes", float(self.payload_max_bytes))
+        positive(self, "result_poll_interval", self.result_poll_interval)
+        positive(self, "rate_wait_timeout", self.rate_wait_timeout)
+        if self.default_timeout is not None:
+            positive(self, "default_timeout", self.default_timeout)
+        if self.default_retries < 0:
+            raise ConfigurationError("default_retries must be >= 0")
+        one_of(
+            self,
+            "default_misfire_policy",
+            self.default_misfire_policy,
+            ("skip", "fire_once", "fire_latest", "fire_all"),
+        )
+        for name, limit in self.queue_limits.items():
+            if limit < 1:
+                raise ConfigurationError(f"queue limit for {name!r} must be >= 1")
+        if self.global_concurrency is not None and self.global_concurrency < 1:
+            raise ConfigurationError("global_concurrency must be >= 1")
+
+    # ------------------------------------------------------------------ #
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SchedulerConfig:
+        known = {f.name for f in fields(cls)}
+        # Nested sections for other components are allowed in config files.
+        nested_sections = {"worker", "backend", "sqlite", "redis", "postgres", "sqlite_path", "redis_url", "postgres_dsn"}
+        unknown = sorted(set(data) - known - nested_sections)
+        if unknown:
+            raise ConfigurationError(f"unknown SchedulerConfig fields: {unknown}")
+        filtered = {k: v for k, v in data.items() if k in known}
+        return cls(**filtered)
+
+    @classmethod
+    def from_env(cls, prefix: str = _ENV_PREFIX) -> SchedulerConfig:
+        """Build config from TASKFLOW_* environment variables (scalar fields)."""
+        data: dict[str, Any] = {}
+        for f in fields(cls):
+            env_name = prefix + f.name.upper()
+            raw = os.environ.get(env_name)
+            if raw is None or raw == "":
+                continue
+            data[f.name] = _coerce(f.type if isinstance(f.type, str) else str(f.type), raw, f.name)
+        return cls.from_dict(data)
+
+    def merged(self, **overrides: Any) -> SchedulerConfig:
+        """Return a copy with explicit overrides applied (precedence top)."""
+        data = self.to_dict()
+        for key, value in overrides.items():
+            if key in data and value is not None:
+                data[key] = value
+        return SchedulerConfig.from_dict(data)
+
+
+@dataclass(slots=True)
+class WorkerConfig:
+    """Worker-level settings."""
+
+    queues: tuple[str, ...] = ("default",)
+    concurrency: int = 10
+    lease_seconds: float = 300.0
+    heartbeat_interval: float = 30.0
+    poll_timeout: float = 1.0
+    drain_grace: float = 30.0
+    name: str | None = None
+
+    def validate(self) -> None:
+        positive(self, "concurrency", float(self.concurrency))
+        positive(self, "lease_seconds", self.lease_seconds)
+        positive(self, "heartbeat_interval", self.heartbeat_interval)
+        positive(self, "poll_timeout", self.poll_timeout)
+        positive(self, "drain_grace", self.drain_grace)
+        if not self.queues:
+            raise ConfigurationError("worker needs at least one queue")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WorkerConfig:
+        known = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in known}
+        if isinstance(filtered.get("queues"), str):
+            filtered["queues"] = tuple(q.strip() for q in filtered["queues"].split(",") if q.strip())
+        if isinstance(filtered.get("queues"), list):
+            filtered["queues"] = tuple(filtered["queues"])
+        return cls(**filtered)
+
+
+def load_config_file(path: str | Path) -> dict[str, Any]:
+    """Load a TOML / JSON / (optional) YAML configuration file.
+
+    The ``[taskflow]`` table (TOML) or top-level object maps to
+    ``SchedulerConfig`` fields; ``[taskflow.worker]`` maps to ``WorkerConfig``.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise ConfigurationError(f"config file not found: {path}")
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".toml":
+            raw = tomllib.loads(path.read_text(encoding="utf-8"))
+            data = raw.get("taskflow", raw)
+        elif suffix == ".json":
+            data = json.loads(path.read_text(encoding="utf-8"))
+        elif suffix in (".yaml", ".yml"):
+            try:
+                import yaml
+            except ImportError as exc:
+                raise ConfigurationError(
+                    "YAML configuration requires the optional PyYAML dependency (taskflow[yaml])"
+                ) from exc
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            data = raw.get("taskflow", raw)
+        else:
+            raise ConfigurationError(f"unsupported config format: {suffix}")
+    except ConfigurationError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ConfigurationError(f"failed to load config {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigurationError(f"config root must be a mapping, got {type(data).__name__}")
+    return data
+
+
+def _coerce(type_string: str, raw: str, field_name: str) -> Any:
+    target = type_string
+    if "bool" in target:
+        return raw.lower() in ("1", "true", "yes", "on")
+    if "int" in target and "list" not in target:
+        try:
+            return int(raw)
+        except ValueError:
+            raise ConfigurationError(f"environment value for {field_name} must be an integer") from None
+    if "float" in target:
+        try:
+            return float(raw)
+        except ValueError:
+            raise ConfigurationError(f"environment value for {field_name} must be a number") from None
+    if "list" in target or "tuple" in target:
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    if "dict" in target:
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise ConfigurationError(f"environment value for {field_name} must be JSON") from None
+    return raw

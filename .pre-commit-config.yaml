@@ -1,0 +1,25 @@
+# Compatible with both pre-commit and prek (https://github.com/j178/prek).
+# Install with: prek install   (or: pre-commit install)
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.4
+    hooks:
+      - id: ruff
+        args: ["check", "src", "tests"]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      - id: mypy
+        name: mypy
+        entry: mypy src/taskflow
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: taskflow-tests
+        name: taskflow unit tests
+        entry: pytest tests/unit -q
+        language: system
+        types: [python]
+        pass_filenames: false

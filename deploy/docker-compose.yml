@@ -1,0 +1,75 @@
+# Reference deployment: Redis (transport) + PostgreSQL (persistence/results)
+# + a scheduler deployment and horizontally scalable workers.
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.yml up --build
+#   docker compose -f deploy/docker-compose.yml up --scale worker=4
+#
+# The demo app module (examples.distributed.tasks) is used for CMDs; replace
+# with your own application image/module for real deployments.
+
+name: taskflow
+
+x-common-environment: &common-environment
+  TASKFLOW_DEFAULT_QUEUE: default
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--noeviction", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports:
+      - "6379:6379"
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: taskflow
+      POSTGRES_PASSWORD: taskflow
+      POSTGRES_DB: taskflow
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskflow -d taskflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports:
+      - "5432:5432"
+
+  build-base: &build-base
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *common-environment
+    restart: unless-stopped
+
+  scheduler:
+    <<: *build-base
+    command: >
+      taskflow --config /app/examples/distributed/taskflow.toml
+      scheduler start --app examples.distributed.tasks
+    stop_grace_period: 20s
+
+  worker:
+    <<: *build-base
+    command: >
+      taskflow --config /app/examples/distributed/taskflow.toml
+      worker start --app examples.distributed.tasks
+      --queues default,reports --concurrency 8
+    stop_grace_period: 40s
+    deploy:
+      replicas: 2
+
+volumes:
+  pgdata: {}

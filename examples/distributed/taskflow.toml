@@ -1,0 +1,8 @@
+[taskflow]
+backend = "sqlite"
+sqlite_path = "examples/distributed/distributed.sqlite3"
+default_queue = "default"
+tick_interval = 0.2
+
+[taskflow.worker]
+concurrency = 4

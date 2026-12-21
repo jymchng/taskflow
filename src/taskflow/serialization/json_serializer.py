@@ -1,0 +1,280 @@
+"""Default JSON serializer with explicit, versioned type tags.
+
+Design rules (see docs/architecture/serialization.md):
+
+* Plain JSON types pass through unchanged.
+* Non-JSON-native values are tagged ``{"__tf": "<tag>", ...}`` so decoding is
+  unambiguous and round-trips are lossless for supported types.
+* Class reconstruction (enums, dataclasses, pydantic models) requires the
+  defining module to be allow-listed; this prevents arbitrary imports from
+  untrusted payloads.
+* Unknown tags, oversized nesting and malformed payloads raise
+  ``DeserializationError`` instead of failing silently.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import dataclasses
+import fnmatch
+import importlib
+import json
+import math
+from collections.abc import Sequence
+from datetime import date, datetime
+from datetime import time as dt_time
+from decimal import Decimal, DecimalException
+from enum import Enum
+from typing import Any
+from uuid import UUID
+
+from taskflow.exceptions import DeserializationError, SerializationError
+from taskflow.secrets import SecretRef
+
+__all__ = ["JSONSerializer"]
+
+_TAG = "__tf"
+
+
+class JSONSerializer:
+    """Interoperable default serializer.
+
+    Args:
+        allowed_imports: Glob patterns for modules whose classes may be
+            reconstructed during deserialization (e.g. ``["myapp.models.*"]``).
+            ``None`` denies all cross-module reconstruction.
+        allow_all: Trust every module (for trusted single-tenant deployments
+            only). Overrides ``allowed_imports``.
+        max_depth: Maximum nesting depth of encoded structures.
+    """
+
+    def __init__(
+        self,
+        *,
+        allowed_imports: Sequence[str] | None = None,
+        allow_all: bool = False,
+        max_depth: int = 32,
+    ) -> None:
+        self._allowed = tuple(allowed_imports) if allowed_imports is not None else ()
+        self._allow_all = allow_all
+        self._max_depth = max_depth
+
+    @property
+    def name(self) -> str:
+        return "json"
+
+    # ------------------------------------------------------------------ #
+    def serialize(self, value: Any) -> bytes:
+        encoded = _encode(value, depth=0, max_depth=self._max_depth)
+        try:
+            text = json.dumps(encoded, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise SerializationError(f"value is not JSON-serializable: {exc}") from exc
+        return text.encode("utf-8")
+
+    # ------------------------------------------------------------------ #
+    def _resolve_class(self, path: str, tag: str) -> type:
+        """Import a class referenced by a payload tag, enforcing the allow-list."""
+        if not path or len(path) > 300:
+            raise DeserializationError(f"invalid class path in {tag} tag")
+        if not self._allow_all:
+            module = path.rsplit(".", 1)[0]
+            if not any(
+                fnmatch.fnmatch(module, pattern) or fnmatch.fnmatch(path, pattern)
+                for pattern in self._allowed
+            ):
+                raise DeserializationError(
+                    f"reconstructing {tag} class {path!r} is not allowed; "
+                    "add its module to JSONSerializer(allowed_imports=...)"
+                )
+        try:
+            module_path, _, attr_chain = path.rpartition(".")
+            obj: Any = importlib.import_module(module_path)
+            for attr in attr_chain.split("."):
+                obj = getattr(obj, attr)
+        except (ImportError, AttributeError, ValueError) as exc:
+            raise DeserializationError(f"cannot import {path!r} for {tag} tag: {exc}") from exc
+        return obj  # type: ignore[return-value]
+
+    def deserialize(self, payload: bytes) -> Any:
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        if not isinstance(payload, (bytes, bytearray)):
+            raise DeserializationError(f"expected bytes payload, got {type(payload).__name__}")
+        try:
+            raw = json.loads(bytes(payload))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise DeserializationError(f"invalid JSON payload: {exc}") from exc
+        return _decode(raw, self)
+
+
+# ---------------------------------------------------------------------- #
+# Encoding
+# ---------------------------------------------------------------------- #
+def _encode(value: Any, *, depth: int, max_depth: int) -> Any:
+    if depth > max_depth:
+        raise SerializationError(f"structure exceeds maximum nesting depth ({max_depth})")
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return {_TAG: "float", "v": "nan"}
+        if math.isinf(value):
+            return {_TAG: "float", "v": "inf" if value > 0 else "-inf"}
+        return value
+    if isinstance(value, (list,)):
+        return [_encode(item, depth=depth + 1, max_depth=max_depth) for item in value]
+    if isinstance(value, dict):
+        encoded: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise SerializationError(
+                    f"dict keys must be strings for JSON serialization, got {type(key).__name__}"
+                )
+            encoded[key] = _encode(item, depth=depth + 1, max_depth=max_depth)
+        return encoded
+    if isinstance(value, tuple):
+        return {_TAG: "tuple", "v": [_encode(i, depth=depth + 1, max_depth=max_depth) for i in value]}
+    if isinstance(value, (set, frozenset)):
+        tag = "frozenset" if isinstance(value, frozenset) else "set"
+        return {_TAG: tag, "v": [_encode(i, depth=depth + 1, max_depth=max_depth) for i in value]}
+    if isinstance(value, bytes):
+        return {_TAG: "bytes", "v": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, bytearray):
+        return {_TAG: "bytearray", "v": base64.b64encode(bytes(value)).decode("ascii")}
+    if isinstance(value, datetime):
+        return {_TAG: "datetime", "v": value.isoformat()}
+    if isinstance(value, date):
+        return {_TAG: "date", "v": value.isoformat()}
+    if isinstance(value, dt_time):
+        return {_TAG: "time", "v": value.isoformat()}
+    if isinstance(value, Decimal):
+        return {_TAG: "decimal", "v": str(value)}
+    if isinstance(value, UUID):
+        return {_TAG: "uuid", "v": str(value)}
+    if isinstance(value, SecretRef):
+        return {_TAG: "secret", "v": value.reference}
+    if isinstance(value, Enum):
+        return {
+            _TAG: "enum",
+            "cls": _class_path(type(value)),
+            "v": _encode(value.value, depth=depth + 1, max_depth=max_depth),
+        }
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        fields = {f.name: _encode(getattr(value, f.name), depth=depth + 1, max_depth=max_depth) for f in dataclasses.fields(value)}
+        return {_TAG: "dataclass", "cls": _class_path(type(value)), "v": fields}
+    if _looks_like_pydantic(value):
+        return {
+            _TAG: "pydantic",
+            "cls": _class_path(type(value)),
+            "v": value.model_dump(mode="json"),
+        }
+    raise SerializationError(
+        f"type {type(value).__module__}.{type(value).__qualname__} is not JSON-serializable; "
+        "register a custom Serializer for it"
+    )
+
+
+def _looks_like_pydantic(value: Any) -> bool:
+    cls = type(value)
+    return hasattr(value, "model_dump") and hasattr(cls, "model_validate") and dataclasses.is_dataclass(cls) is False
+
+
+def _class_path(cls: type) -> str:
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+# ---------------------------------------------------------------------- #
+# Decoding
+# ---------------------------------------------------------------------- #
+def _decode(value: Any, serializer: JSONSerializer, *, depth: int = 0) -> Any:
+    if depth > serializer._max_depth:
+        raise DeserializationError(f"payload exceeds maximum nesting depth ({serializer._max_depth})")
+    if isinstance(value, list):
+        return [_decode(item, serializer, depth=depth + 1) for item in value]
+    if isinstance(value, dict):
+        tag = value.get(_TAG)
+        if tag is None:
+            return {key: _decode(item, serializer, depth=depth + 1) for key, item in value.items()}
+        return _decode_tagged(str(tag), value, serializer, depth=depth + 1)
+    return value
+
+
+def _decode_tagged(tag: str, value: dict[str, Any], serializer: JSONSerializer, *, depth: int) -> Any:
+    if tag == "tuple":
+        return tuple(_decode(item, serializer, depth=depth) for item in value["v"])
+    if tag == "set":
+        return {_decode(item, serializer, depth=depth) for item in value["v"]}
+    if tag == "frozenset":
+        return frozenset(_decode(item, serializer, depth=depth) for item in value["v"])
+    if tag == "bytes":
+        try:
+            return base64.b64decode(value["v"], validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise DeserializationError(f"invalid base64 in bytes tag: {exc}") from exc
+    if tag == "bytearray":
+        try:
+            return bytearray(base64.b64decode(value["v"], validate=True))
+        except (binascii.Error, ValueError) as exc:
+            raise DeserializationError(f"invalid base64 in bytearray tag: {exc}") from exc
+    if tag == "float":
+        text = value["v"]
+        try:
+            return {"nan": math.nan, "inf": math.inf, "-inf": -math.inf}[text]
+        except KeyError:
+            raise DeserializationError(f"invalid float tag value {text!r}") from None
+    if tag == "datetime":
+        try:
+            return datetime.fromisoformat(str(value["v"]))
+        except ValueError as exc:
+            raise DeserializationError(f"invalid datetime tag: {exc}") from exc
+    if tag == "date":
+        try:
+            return date.fromisoformat(str(value["v"]))
+        except ValueError as exc:
+            raise DeserializationError(f"invalid date tag: {exc}") from exc
+    if tag == "time":
+        try:
+            return dt_time.fromisoformat(str(value["v"]))
+        except ValueError as exc:
+            raise DeserializationError(f"invalid time tag: {exc}") from exc
+    if tag == "decimal":
+        try:
+            return Decimal(str(value["v"]))
+        except DecimalException as exc:
+            raise DeserializationError(f"invalid decimal tag: {exc}") from exc
+    if tag == "uuid":
+        try:
+            return UUID(str(value["v"]))
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise DeserializationError(f"invalid uuid tag: {exc}") from exc
+    if tag == "secret":
+        return SecretRef(str(value["v"]))
+    if tag == "enum":
+        cls = serializer._resolve_class(str(value.get("cls", "")), tag)
+        raw = _decode(value.get("v"), serializer, depth=depth)
+        try:
+            return cls(raw)
+        except ValueError as exc:
+            raise DeserializationError(f"value {raw!r} is not a member of {cls.__name__}") from exc
+    if tag == "dataclass":
+        cls = serializer._resolve_class(str(value.get("cls", "")), tag)
+        fields = value.get("v", {})
+        if not isinstance(fields, dict):
+            raise DeserializationError("dataclass tag payload must be an object")
+        decoded = {key: _decode(item, serializer, depth=depth) for key, item in fields.items()}
+        try:
+            return cls(**decoded)
+        except TypeError as exc:
+            raise DeserializationError(f"cannot reconstruct {cls.__name__}: {exc}") from exc
+    if tag == "pydantic":
+        cls = serializer._resolve_class(str(value.get("cls", "")), tag)
+        raw = value.get("v")
+        if not isinstance(raw, dict):
+            raise DeserializationError("pydantic tag payload must be an object")
+        try:
+            return cls.model_validate(raw)  # type: ignore[attr-defined]
+        except Exception as exc:  # pydantic raises its own ValidationError hierarchy
+            raise DeserializationError(f"cannot validate pydantic model {cls.__name__}: {exc}") from exc
+    raise DeserializationError(f"unknown type tag {tag!r}; the payload may be corrupt or from a newer version")

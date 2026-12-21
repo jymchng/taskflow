@@ -1,0 +1,28 @@
+# /etc/systemd/system/taskflow-worker@.service
+# Enable two workers:  systemctl enable --now taskflow-worker@1 taskflow-worker@2
+[Unit]
+Description=taskflow worker (%i)
+Documentation=file:///opt/taskflow/docs/deployment/systemd.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=taskflow
+Group=taskflow
+WorkingDirectory=/opt/myapp
+ExecStart=/opt/myapp/.venv/bin/taskflow --config /etc/myapp/taskflow.toml worker start --app myapp.tasks --queues default,reports --concurrency 10
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

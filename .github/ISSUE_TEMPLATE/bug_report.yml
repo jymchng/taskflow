@@ -1,0 +1,93 @@
+name: Bug report
+description: Report a reproducible defect in taskflow.
+title: "bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please search existing
+        issues first and reduce the problem to a minimal reproduction.
+
+        **Security issues must not be reported here** — read
+        [SECURITY.md](https://github.com/jymchng/taskflow/blob/main/SECURITY.md)
+        and report privately through GitHub Security Advisories.
+
+  - type: input
+    id: version
+    attributes:
+      label: taskflow version
+      description: Output of `taskflow version` (or `python -c "import taskflow; print(taskflow.__version__)"`).
+      placeholder: "0.2.0"
+    validations:
+      required: true
+
+  - type: input
+    id: python
+    attributes:
+      label: Python version and platform
+      description: Output of `python --version` and your operating system.
+      placeholder: "Python 3.12.16 on Linux x86_64"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend(s) in use
+      multiple: true
+      options:
+        - Memory
+        - SQLite
+        - Redis
+        - PostgreSQL
+        - Custom / third-party
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the actual behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Task definitions, scheduler/worker setup and the command or code that triggers the bug. Runnable code is best.
+      render: python
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected instead, and why (docs, API contract, intuition).
+
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Traceback and logs
+      description: The full traceback and relevant logs, with secrets and connection strings removed.
+      render: shell
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and configuration
+      description: Relevant `taskflow.toml` / environment variables (redacted), process topology (in-process, separate workers, scheduler), and whether it survives a restart.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and the documentation.
+          required: true
+        - label: This is not a security vulnerability (those go through SECURITY.md).
+          required: true
+        - label: I can reproduce this on the latest 0.2.x release.

@@ -1,0 +1,86 @@
+# Guides: custom backends
+
+Every backend family is a Protocol plus a conformance suite. A third-party
+backend is first-class: implement the protocol, pass the suite, ship it.
+
+## Which protocol?
+
+| You want to add... | Implement | Suite |
+|---|---|---|
+| a message transport | `QueueBackend` (`taskflow/queue/protocols.py`) | `tests/contract/test_contract_queue.py` |
+| durable records on a new store | `PersistenceBackend` (`persistence/protocols.py`) | `tests/contract/test_contract_persistence.py` |
+| a result store | `ResultStore` (`results/protocols.py`) | same persistence suite |
+| coordination on a new system | `CoordinationBackend` (`backends/base.py`) | same persistence suite |
+| a new execution environment | `Executor` (`execution/executor.py`) | `tests/unit/test_executors.py` patterns |
+| a serialization format | `Serializer` (`serialization/protocols.py`) | round-trip + security tests |
+| a trigger type | `build_trigger` registration | `tests/unit/test_cron.py` patterns |
+
+## Recipe (queue example)
+
+1. **Implement the protocol** — subclass nothing; just satisfy the interface.
+   Respect the documented contract: atomic claims with leases, priority order,
+   lease recovery, idempotent connect/close, backend clock in `now()`.
+
+   ```python
+   class NATSQueue:
+       def __init__(self, url: str): ...
+       async def connect(self) -> None: ...
+       async def close(self) -> None: ...
+       async def now(self) -> datetime: ...
+       def capabilities(self) -> QueueCapabilities:
+           return QueueCapabilities(delayed_delivery=True, priority=False, ...)
+       async def enqueue(self, message: TaskMessage) -> None: ...
+       async def dequeue(self, *, queues, timeout, lease_seconds) -> ClaimedMessage | None: ...
+       async def renew_lease(self, claimed, *, lease_seconds) -> datetime: ...
+       async def acknowledge(self, message_id, *, queue) -> None: ...
+       async def reject(self, message_id, *, queue, requeue=False, delay=None) -> None: ...
+       async def recover_expired(self) -> int: ...
+       async def purge(self, queue) -> int: ...
+       async def pause(self, queue) -> None: ...
+       async def resume(self, queue) -> None: ...
+       async def stats(self, queue) -> QueueStats: ...
+       async def depths(self, queues) -> dict[str, int]: ...
+       async def health(self) -> dict[str, Any]: ...
+   ```
+
+2. **Declare capabilities honestly.** If the transport cannot do priority,
+   say so — taskflow will route without priority rather than silently
+   misbehave. Validation raises `UnsupportedCapabilityError` for missing
+   critical features.
+
+3. **Run the conformance suite** against your implementation:
+
+   ```python
+   # tests/contract/test_contract_queue.py — add your fixture branch:
+   if param == "nats":
+       from nats_queue import NATSQueue
+       q = NATSQueue("nats://localhost:4222")
+   ```
+
+   All queue tests must pass. For persistence/coordination backends the
+   equivalent suite is `test_contract_persistence.py` (CAS transitions,
+   schedule claim exclusivity, fences, idempotency, outbox, dead letters,
+   locks/counters/lease sets).
+
+4. **Document** configuration, capabilities, limitations, deployment
+   requirements, failure behaviour and performance notes
+   (see docs/backends/redis.md for the expected shape).
+
+## Points that commonly bite implementers
+
+- **Atomicity**: claims and CAS transitions must be atomic under concurrency —
+  transactions (`FOR UPDATE SKIP LOCKED`), Lua scripts, or single-threaded
+  primitives. Application-level check-then-write is not acceptable.
+- **Clock**: use the backend clock in claim predicates where available
+  (`now()`), so multi-host deployments tolerate drift.
+- **Leases**: expiry-based recovery is what makes worker crashes safe; a
+  transport without visibility timeouts must emulate them or declare the
+  capability false (and lose crash-recovery guarantees — say so in docs).
+- **Fencing**: monotonic per-claim counters; persisted across releases of the
+  lock/message so tokens never repeat.
+
+## Shipping
+
+Add an extras group in `pyproject.toml` (e.g. `nats = ["nats-py"]`), export
+the class lazily from `taskflow/backends/__init__.py`, and add a
+`docs/backends/<name>.md` page.

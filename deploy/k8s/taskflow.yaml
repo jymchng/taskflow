@@ -1,0 +1,99 @@
+# Kubernetes manifests (reference): ConfigMap, scheduler Deployment (2
+# replicas — atomic claims make multiple schedulers safe), worker Deployment
+# with HPA-friendly shape, and a metrics Service stub.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: taskflow-config
+data:
+  taskflow.toml: |
+    [taskflow]
+    default_queue = "default"
+    tick_interval = 1.0
+    builtin_worker = false
+
+    [taskflow.worker]
+    concurrency = 10
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taskflow-scheduler
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: taskflow-scheduler }
+  template:
+    metadata:
+      labels: { app: taskflow-scheduler }
+    spec:
+      terminationGracePeriodSeconds: 25
+      containers:
+        - name: scheduler
+          image: registry.example.com/myapp:latest
+          command:
+            - taskflow
+            - --config
+            - /etc/taskflow/taskflow.toml
+            - scheduler
+            - start
+            - --app
+            - myapp.tasks
+          volumeMounts:
+            - { name: config, mountPath: /etc/taskflow, readOnly: true }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+      volumes:
+        - name: config
+          configMap: { name: taskflow-config }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taskflow-worker
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: taskflow-worker }
+  template:
+    metadata:
+      labels: { app: taskflow-worker }
+    spec:
+      terminationGracePeriodSeconds: 45   # >= WorkerConfig.drain_grace
+      containers:
+        - name: worker
+          image: registry.example.com/myapp:latest
+          command:
+            - taskflow
+            - --config
+            - /etc/taskflow/taskflow.toml
+            - worker
+            - start
+            - --app
+            - myapp.tasks
+            - --queues
+            - default,reports
+            - --concurrency
+            - "10"
+          volumeMounts:
+            - { name: config, mountPath: /etc/taskflow, readOnly: true }
+          readinessProbe:
+            exec:
+              command: ["taskflow", "--config", "/etc/taskflow/taskflow.toml", "backend", "health"]
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["taskflow", "--config", "/etc/taskflow/taskflow.toml", "backend", "health"]
+            initialDelaySeconds: 30
+            periodSeconds: 60
+            timeoutSeconds: 10
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: "2", memory: 1Gi }
+      volumes:
+        - name: config
+          configMap: { name: taskflow-config }

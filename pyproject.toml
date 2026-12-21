@@ -1,0 +1,151 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "taskflow"
+version = "0.2.0"
+description = "Backend-agnostic, async-first Python task scheduling and execution framework."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Taskflow Contributors" }]
+keywords = [
+    "tasks",
+    "scheduling",
+    "cron",
+    "queue",
+    "workers",
+    "asyncio",
+    "background-jobs",
+    "distributed",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Framework :: AsyncIO",
+    "Typing :: Typed",
+]
+# Zero-dependency core. Every integration is opt-in.
+dependencies = []
+
+[project.optional-dependencies]
+cron = ["croniter>=2.0"]
+redis = ["redis>=5.0"]
+postgres = ["psycopg[binary,pool]>=3.1"]
+sqlite = []  # provided by the Python standard library
+yaml = ["PyYAML>=6.0"]
+pydantic = ["pydantic>=2.0"]
+metrics = ["prometheus-client>=0.20"]
+tracing = ["opentelemetry-api>=1.25"]
+all = [
+    "croniter>=2.0",
+    "redis>=5.0",
+    "psycopg[binary,pool]>=3.1",
+    "PyYAML>=6.0",
+    "pydantic>=2.0",
+    "prometheus-client>=0.20",
+    "opentelemetry-api>=1.25",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "pytest-cov>=5.0",
+    "ruff>=0.5",
+    "mypy>=1.10",
+    "croniter>=2.0",
+    "redis>=5.0",
+    "fakeredis>=2.23",
+    "psycopg[binary,pool]>=3.1",
+    "pydantic>=2.0",
+]
+
+[project.scripts]
+taskflow = "taskflow.cli.main:main"
+
+[project.urls]
+Homepage = "https://github.com/taskflow/taskflow"
+Documentation = "https://github.com/taskflow/taskflow/tree/main/docs"
+Changelog = "https://github.com/taskflow/taskflow/blob/main/CHANGELOG.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+taskflow = ["py.typed"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "integration: end-to-end tests across subsystems",
+    "reliability: failure-injection and recovery tests",
+    "perf: benchmarks that record (not assert) throughput numbers",
+    "redis: requires a Redis server (live or fakeredis)",
+    "postgres: requires a live PostgreSQL server",
+]
+
+[tool.coverage.run]
+source = ["src/taskflow"]
+omit = ["src/taskflow/cli/*"]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@overload",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+# E501 is tracked separately (SQL strings and long docstrings); the codebase
+# targets ~100 columns but does not fail CI on it.
+ignore = ["SIM108", "B008", "E501", "UP042", "SIM102", "SIM103", "SIM105", "RUF005", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011", "SIM117"]
+"examples/*" = ["SIM115"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+packages = ["taskflow"]
+explicit_package_bases = true
+warn_unused_ignores = false
+check_untyped_defs = true
+disallow_incomplete_defs = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+# Rows from sqlite3/psycopg/redis are typed Any; explicit casts everywhere would
+# add noise without safety, so Any-returns through backend mappers are tolerated.
+warn_return_any = false
+disallow_any_explicit = false
+
+[[tool.mypy.overrides]]
+module = [
+    "psycopg_pool.*",
+    "redis.*",
+    "fakeredis.*",
+    "psycopg.*",
+    "psycopg_pool.*",
+    "croniter.*",
+    "yaml.*",
+    "prometheus_client.*",
+    "opentelemetry.*",
+]
+ignore_missing_imports = true

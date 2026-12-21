@@ -1,0 +1,210 @@
+"""Execution control: concurrency slots and rate limits.
+
+Layered controls (PRD 14):
+
+* **Task concurrency** — ``max_concurrency`` on a task definition. Enforced
+  locally per worker via semaphores, and *across* workers via lease-set
+  primitives when a distributed coordination backend is configured.
+* **Queue concurrency** — per-queue limits from ``WorkerConfig.queue_limits``.
+* **Global concurrency** — one shared lease set across workers.
+* **Rate limiting** — fixed-window, sliding-window and token-bucket
+  algorithms over the coordination primitives (atomic on every backend).
+
+Consistency guarantees are those of the underlying backend: process-local
+atomic for memory/SQLite coordination, distributed atomic for Redis/
+PostgreSQL. Local (in-process) limiters never synchronize between workers —
+this is always documented, never hidden.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from taskflow.core.task import RateLimitSpec, TaskDefinition
+from taskflow.limits.rate_limit import RateLimitExceededError
+
+logger = logging.getLogger("taskflow.limits")
+
+__all__ = ["LimitsEnforcer", "RateLimitExceededError", "SlotNotAcquiredError"]
+
+
+class SlotNotAcquiredError(RuntimeError):
+    """A concurrency slot could not be acquired within the wait budget."""
+
+
+@dataclass(slots=True)
+class _LimitSpec:
+    key: str
+    limit: int
+
+
+class LimitsEnforcer:
+    """Acquires task/queue/global concurrency slots and rate-limit tokens."""
+
+    def __init__(
+        self,
+        *,
+        coordination: Any | None = None,
+        distributed: bool = False,
+        queue_limits: dict[str, int] | None = None,
+        global_limit: int | None = None,
+        rate_wait_timeout: float = 60.0,
+        poll_interval: float = 0.1,
+    ) -> None:
+        self._coordination = coordination
+        self._distributed = distributed and coordination is not None
+        self._queue_limits = {q: _normalize_limit(v) for q, v in (queue_limits or {}).items()}
+        self._global_limit = _normalize_limit(global_limit) if global_limit else None
+        self._rate_wait_timeout = rate_wait_timeout
+        self._poll = poll_interval
+        self._local_semaphores: dict[str, asyncio.Semaphore] = {}
+
+    # ------------------------------------------------------------------ #
+    def _semaphore(self, key: str, limit: int) -> asyncio.Semaphore:
+        semaphore = self._local_semaphores.get(key)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(limit)
+            self._local_semaphores[key] = semaphore
+        return semaphore
+
+    async def acquire_task_slot(self, definition: TaskDefinition, execution_id: str) -> None:
+        """Wait until a task-level concurrency slot is available."""
+        limit = definition.max_concurrency
+        if limit is None:
+            return
+        # Local semaphore first: never oversubscribe this worker.
+        semaphore = self._semaphore(f"task:{definition.name}", limit)
+        if not self._distributed or self._coordination is None:
+            await semaphore.acquire()
+            return
+        # Distributed: lease set + local guard combined.
+        key = f"taskflow:conc:task:{definition.name}"
+        await self._wait_for_lease_set(key, limit, execution_id)
+        await semaphore.acquire()
+
+    async def release_task_slot(self, definition: TaskDefinition, execution_id: str) -> None:
+        limit = definition.max_concurrency
+        if limit is None:
+            return
+        if self._distributed and self._coordination is not None:
+            await self._coordination.lease_set_remove(f"taskflow:conc:task:{definition.name}", execution_id)
+        semaphore = self._local_semaphores.get(f"task:{definition.name}")
+        if semaphore is not None:
+            semaphore.release()
+
+    async def acquire_queue_slot(self, queue: str, execution_id: str) -> None:
+        limit = self._queue_limits.get(queue)
+        if limit is None:
+            return
+        key = f"taskflow:conc:queue:{queue}"
+        if self._distributed and self._coordination is not None:
+            await self._wait_for_lease_set(key, limit, execution_id)
+        else:
+            await self._semaphore(key, limit).acquire()
+
+    async def release_queue_slot(self, queue: str, execution_id: str) -> None:
+        limit = self._queue_limits.get(queue)
+        if limit is None:
+            return
+        key = f"taskflow:conc:queue:{queue}"
+        if self._distributed and self._coordination is not None:
+            await self._coordination.lease_set_remove(key, execution_id)
+        else:
+            semaphore = self._local_semaphores.get(key)
+            if semaphore is not None:
+                semaphore.release()
+
+    async def acquire_global_slot(self, execution_id: str) -> None:
+        if self._global_limit is None:
+            return
+        key = "taskflow:conc:global"
+        if self._distributed and self._coordination is not None:
+            await self._wait_for_lease_set(key, self._global_limit, execution_id)
+        else:
+            await self._semaphore(key, self._global_limit).acquire()
+
+    async def release_global_slot(self, execution_id: str) -> None:
+        if self._global_limit is None:
+            return
+        key = "taskflow:conc:global"
+        if self._distributed and self._coordination is not None:
+            await self._coordination.lease_set_remove(key, execution_id)
+        else:
+            semaphore = self._local_semaphores.get(key)
+            if semaphore is not None:
+                semaphore.release()
+
+    # ------------------------------------------------------------------ #
+    async def acquire_rate_token(self, definition: TaskDefinition, *, grouping_key: str | None = None) -> None:
+        """Wait until the task's rate limit allows execution.
+
+        Raises ``RateLimitExceededError`` when the configured wait budget
+        expires first (the attempt then fails and follows retry policy).
+        """
+        spec = definition.rate_limit
+        if spec is None:
+            return
+        key = spec.key or f"taskflow:rate:{definition.name}"
+        if grouping_key:
+            key = f"{key}:{grouping_key}"
+        deadline = time.monotonic() + self._rate_wait_timeout
+        while True:
+            allowed = await self._rate_try(key, spec)
+            if allowed:
+                return
+            if time.monotonic() >= deadline:
+                raise RateLimitExceededError(
+                    f"rate limit for {definition.name} ({spec.limit} per {spec.window}s) "
+                    f"not satisfied within {self._rate_wait_timeout}s"
+                )
+            await asyncio.sleep(self._poll)
+
+    async def _rate_try(self, key: str, spec: RateLimitSpec) -> bool:
+        if self._coordination is None:
+            return True  # no coordination configured: rate limiting is disabled
+        now = await self._coordination_now()
+        if spec.algorithm == "fixed_window":
+            count = await self._coordination.incr_window_counter(key, window=spec.window, now=now)
+            return count <= spec.limit
+        if spec.algorithm == "sliding_window":
+            count = await self._coordination.record_and_count(key, window=spec.window, now=now)
+            return count <= spec.limit
+        if spec.algorithm == "token_bucket":
+            rate = spec.limit / spec.window
+            capacity = spec.burst or spec.limit
+            allowed, _wait = await self._coordination.token_bucket_take(
+                key, capacity=capacity, refill_rate=rate, now=now
+            )
+            return allowed
+        raise ValueError(f"unknown rate limit algorithm: {spec.algorithm!r}")
+
+    async def _coordination_now(self) -> Any:
+        now_method = getattr(self._coordination, "now", None)
+        if now_method is not None:
+            return await now_method()
+        from taskflow._utils import utcnow
+
+        return utcnow()
+
+    async def _wait_for_lease_set(self, key: str, limit: int, execution_id: str) -> None:
+        assert self._coordination is not None
+        now = await self._coordination_now()
+        while True:
+            added = await self._coordination.lease_set_add(key, execution_id, ttl=300.0, now=now)
+            if added:
+                count = await self._coordination.lease_set_count(key, now=now)
+                if count <= limit:
+                    return
+                await self._coordination.lease_set_remove(key, execution_id)
+            await asyncio.sleep(self._poll)
+            now = await self._coordination_now()
+
+
+def _normalize_limit(value: int) -> int:
+    if value < 1:
+        raise ValueError("concurrency limits must be >= 1")
+    return int(value)

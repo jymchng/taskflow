@@ -1,0 +1,183 @@
+"""Contract test suite for QueueBackend implementations.
+
+Every queue backend must pass these tests; third-party backends can reuse the
+suite directly (see docs/development/custom_backend.md).
+"""
+
+import asyncio
+from datetime import timedelta
+
+import pytest
+
+from taskflow.core.messages import TaskMessage
+
+
+def make_message(message_id: str, queue: str = "q", priority: int = 0, delay: float | None = None) -> TaskMessage:
+    from taskflow._utils import utcnow
+
+    return TaskMessage(
+        id=message_id,
+        invocation_id=f"inv-{message_id}",
+        task_name="demo",
+        queue=queue,
+        priority=priority,
+        payload=message_id.encode(),
+        ready_at=utcnow() + timedelta(seconds=delay) if delay else None,
+        created_at=utcnow(),
+    )
+
+
+@pytest.fixture
+async def queue(request):
+    param = request.param
+    if param == "memory":
+        from taskflow.backends.memory import MemoryQueue
+
+        q = MemoryQueue()
+    elif param == "sqlite":
+        from taskflow.backends.sqlite import SQLiteQueue
+
+        q = SQLiteQueue(":memory:")
+    elif param == "redis":
+        fakeredis = pytest.importorskip("fakeredis")
+        from taskflow.backends.redis import RedisQueue
+
+        server = fakeredis.FakeServer()
+        client = fakeredis.FakeAsyncRedis(server=server, decode_responses=True)
+        q = RedisQueue(client=client)
+    else:
+        raise ValueError(f"unknown queue backend {param}")
+    await q.connect()
+    yield q
+    await q.close()
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_fifo_within_same_priority(queue):
+    for i in range(5):
+        await queue.enqueue(make_message(f"m{i}"))
+    seen = []
+    for _ in range(5):
+        claimed = await queue.dequeue(queues=["q"], timeout=1.0)
+        assert claimed is not None
+        seen.append(claimed.message.id)
+        await queue.acknowledge(claimed.message.id, queue="q")
+    assert seen == ["m0", "m1", "m2", "m3", "m4"]
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_priority_ordering(queue):
+    await queue.enqueue(make_message("low", priority=1))
+    await queue.enqueue(make_message("high", priority=9))
+    await queue.enqueue(make_message("mid", priority=5))
+    claimed = await queue.dequeue(queues=["q"], timeout=1.0)
+    assert claimed.message.id == "high"
+    await queue.acknowledge("high", queue="q")
+    claimed = await queue.dequeue(queues=["q"], timeout=1.0)
+    assert claimed.message.id == "mid"
+    await queue.acknowledge("mid", queue="q")
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_delayed_delivery(queue):
+    await queue.enqueue(make_message("later", delay=0.3))
+    early = await queue.dequeue(queues=["q"], timeout=0.1)
+    assert early is None
+    await asyncio.sleep(0.35)
+    claimed = await queue.dequeue(queues=["q"], timeout=1.0)
+    assert claimed is not None and claimed.message.id == "later"
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_lease_expiry_recovers_for_redelivery(queue):
+    await queue.enqueue(make_message("leased-2"))
+    claimed = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=0.2)
+    assert claimed is not None
+    await asyncio.sleep(0.3)  # let the lease lapse without acking (simulated crash)
+    recovered = await queue.recover_expired()
+    assert recovered >= 1
+    redelivered = await queue.dequeue(queues=["q"], timeout=1.0)
+    assert redelivered is not None and redelivered.message.id == "leased-2"
+    assert redelivered.message.delivery_count >= 1
+    await queue.acknowledge("leased-2", queue="q")
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_lease_renewal_extends_visibility(queue):
+    await queue.enqueue(make_message("renew"))
+    claimed = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=0.4)
+    assert claimed is not None
+    await queue.renew_lease(claimed, lease_seconds=5.0)
+    await asyncio.sleep(0.5)
+    recovered = await queue.recover_expired()
+    assert recovered == 0  # renewed lease must NOT be recovered
+    # cleanup
+    await queue.acknowledge("renew", queue="q")
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_reject_requeues(queue):
+    await queue.enqueue(make_message("rejected"))
+    claimed = await queue.dequeue(queues=["q"], timeout=1.0)
+    await queue.reject(claimed.message.id, queue="q", requeue=True)
+    again = await queue.dequeue(queues=["q"], timeout=1.0)
+    assert again is not None and again.message.id == "rejected"
+    await queue.reject(again.message.id, queue="q", requeue=False)
+    assert await queue.dequeue(queues=["q"], timeout=0.1) is None
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_unknown_message_ack_raises(queue):
+    from taskflow.exceptions import MessageNotFoundError
+
+    with pytest.raises(MessageNotFoundError):
+        await queue.acknowledge("does-not-exist", queue="q")
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_pause_skips_and_resume_restores(queue):
+    await queue.enqueue(make_message("paused-msg"))
+    await queue.pause("q")
+    assert await queue.dequeue(queues=["q"], timeout=0.15) is None
+    await queue.resume("q")
+    claimed = await queue.dequeue(queues=["q"], timeout=1.0)
+    assert claimed is not None
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_purge_drops_everything(queue):
+    await queue.enqueue(make_message("p1"))
+    await queue.enqueue(make_message("p2", delay=5))
+    count = await queue.purge("q")
+    assert count >= 2
+    assert await queue.dequeue(queues=["q"], timeout=0.1) is None
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_stats_and_depths(queue):
+    await queue.enqueue(make_message("s1"))
+    await queue.enqueue(make_message("s2", delay=5))
+    stats = await queue.stats("q")
+    assert stats.ready + stats.delayed + stats.in_flight == 2
+    depths = await queue.depths(["q"])
+    assert depths["q"] == 2
+
+
+@pytest.mark.parametrize("queue", ["memory", "sqlite", "redis"], indirect=True)
+async def test_concurrent_claim_no_duplicates(queue):
+    """Two concurrent consumers must claim different messages."""
+    for i in range(6):
+        await queue.enqueue(make_message(f"c{i}"))
+    claimed_ids: list[str] = []
+
+    async def consumer():
+        while True:
+            claimed = await queue.dequeue(queues=["q"], timeout=0.15)
+            if claimed is None:
+                return
+            claimed_ids.append(claimed.message.id)
+            await queue.acknowledge(claimed.message.id, queue="q")
+
+    await asyncio.gather(consumer(), consumer())
+    assert len(claimed_ids) == 6
+    assert len(set(claimed_ids)) == 6

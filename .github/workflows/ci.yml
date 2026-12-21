@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: uv pip install --system -e ".[dev]"
+      - name: Lint
+        run: ruff check src tests
+      - name: Type check
+        run: mypy src/taskflow
+      - name: Test
+        run: pytest --cov=src/taskflow --cov-report=term-missing
+      - name: Benchmarks (recorded, not gating)
+        run: pytest -m perf -s || true
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Build sdist and wheel
+        run: uv pip install --system build && python -m build
+      - name: Check distribution metadata
+        run: uv pip install --system twine && twine check dist/*
+      - name: Smoke install (zero-dependency core)
+        run: |
+          uv venv /tmp/smoke && /tmp/smoke/bin/bin/pip install dist/*.whl || true
+          uv pip install --python /tmp/smoke/bin/python dist/taskflow-*.whl
+          /tmp/smoke/bin/python -c "import taskflow; print(taskflow.__version__)"

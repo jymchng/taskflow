@@ -1,0 +1,129 @@
+# Execution guarantees and delivery semantics
+
+This document states precisely what taskflow guarantees — and what it does
+**not**. Nothing here is marketing: each statement has a corresponding test in
+`tests/reliability/`.
+
+## Delivery semantics
+
+**taskflow delivers at-least-once.** The default acknowledgement strategy
+acks a message only after:
+
+1. the invocation record reached a terminal (or `RETRYING`) state via an
+   atomic compare-and-set, **and**
+2. the result record is durably persisted, **and**
+3. the execution record is finalized (fence-checked).
+
+Crash windows and their consequences:
+
+| Crash between | Consequence | Recovery |
+|---|---|---|
+| claim and record-CAS | message stays in-flight | queue lease expiry → redelivery |
+| record-CAS and result persist | result missing, record terminal | redelivery claim finds terminal record → acked without executing |
+| result persist and ack | result persisted, message redelivered | same as above; no re-execution |
+
+**Exactly-once is not provided and not claimed.** The window between terminal
+CAS and ack means a crash can redeliver a finished task; the duplicate is
+acked without re-running business logic, but the *business effect* of the
+first execution already happened once — combined with at-least-once redelivery
+of in-flight work, exactly-once cannot be claimed. Use
+`enqueue(..., idempotency_key=...)` for business-level deduplication: backends
+with unique constraints / `SET NX` (SQLite, PostgreSQL, Redis, memory) reject
+duplicate keys atomically within the configured retention window.
+
+## Stale worker ownership and fencing
+
+Every claim increments a per-message fence counter (SQLite/PostgreSQL) or
+per-queue INCR (Redis). Claim sequence:
+
+1. worker A claims (fence=5), starts executing;
+2. A stalls; queue lease expires; recovery requeues the message;
+3. worker B claims (fence=6);
+4. A finishes and attempts to finalize.
+
+A's finalization path does `transition_invocation(..., expected_from=
+{CLAIMED, RUNNING})` — but the record is now CLAIMED by B (or QUEUED) — the
+CAS fails, A raises `LeaseLostError` and **never acks or writes results**.
+Additionally `complete_execution` is rejected when the supplied fence does not
+match the attempt record's fence. Result: stale owners cannot corrupt state;
+B's result is authoritative.
+
+## Leases and heartbeats
+
+- Queue claims carry a visibility lease (`lease_seconds`, default 300s).
+- Workers renew leases of in-flight messages every `heartbeat_interval`
+  (default 30s) alongside worker heartbeats.
+- Lease renewal failure (lost connectivity, expired lease) marks the execution
+  context cancelled so the task stops committing work it no longer owns.
+- Recovery (`queue.recover_expired` + `persistence.requeue_expired_claims`)
+  runs on every engine tick (default every 5s).
+
+## Duplicate delivery
+
+Redelivery of a message whose invocation is already terminal is detected by
+the claim CAS (status no longer in `{QUEUED, CLAIMED}`) and acked without
+executing. Verified by `test_duplicate_delivery_is_executed_once`.
+
+## Concurrent scheduling
+
+Schedule claims are atomic per schedule: SQLite/PostgreSQL use
+transactions with row locking; Redis uses Lua read-check-write. Two engines
+evaluating the same due schedule produce exactly one dispatch per fire —
+verified by `test_two_schedulers_do_not_double_fire` (two schedulers, one
+SQLite file).
+
+## Clock drift
+
+Claim and misfire predicates compare against the **backend clock** where the
+backend provides one (SQLite `julianday('now')`, PostgreSQL `now()`, Redis
+`TIME`), so worker host drift cannot starve or double-claim work.
+
+## Retries
+
+Retry decisions are pure functions of `(exception, attempt)`:
+`retry_on` / `non_retryable_on` (non-retryable wins) / custom predicate /
+attempt budget. Delays: fixed, linear, exponential, ±25% jitter, custom
+strategy; clamped to `max_delay`. Retries re-enqueue the serialized payload
+with `attempt+1` — no uncontrolled duplicate executions: the RETRYING CAS
+happens before the original message is acked.
+
+## Timeouts and termination
+
+- **Async tasks**: enforced with `asyncio.timeout` — the coroutine itself is
+  cancelled at the deadline.
+- **Thread/process tasks**: the awaiting side stops waiting at the deadline
+  and the attempt is marked `TIMED_OUT`; the underlying thread/process is
+  *abandoned*, not killed. Python cannot safely terminate arbitrary sync code,
+  and taskflow does not pretend otherwise. Long tasks should poll
+  `context.is_cancelled()` for cooperative shutdown.
+
+## Cancellation
+
+- Pending/queued/retrying: CAS to `CANCELLED`; queued messages are acked
+  without executing at claim time.
+- Running: cooperative — the executor cancels the asyncio task (async kinds)
+  or signals the context (thread/process kinds).
+- Workflows: cancel cancels running steps and marks pending ones cancelled.
+
+## Transactional dispatch (outbox)
+
+On backends with real transactions (SQLite, PostgreSQL), saving an invocation
+and its dispatch intent commit in **one transaction**; the engine relays
+outbox rows to the queue afterwards. This prevents committing a task record
+with no dispatch intent. The relay itself is at-least-once: a crash between
+enqueue and mark-sent can duplicate a *delivery* (not an execution) — handled
+by duplicate-delivery protection. Redis uses an atomic list relay with the
+same documented caveat.
+
+## What is NOT guaranteed
+
+- Exactly-once execution (see above).
+- Durable workflow execution across scheduler crashes — workflow state is
+  persisted, but continuation depends on a running scheduler; a crash
+  mid-advance is recovered by the next completion event. **Planned**: durable
+  execution engines (ADR 0006).
+- Hard termination of running threads/processes on shutdown — after the
+  grace period, tasks are cancelled cooperatively; blocking code that ignores
+  the cancellation flag keeps its worker busy until the process exits.
+- FIFO ordering across priorities (priority first, FIFO within a priority —
+  on backends that declare `priority` capability).

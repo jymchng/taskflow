@@ -1,0 +1,119 @@
+# Guides: tasks, context and results
+
+## Defining tasks
+
+```python
+from taskflow import task
+from taskflow.core.context import TaskContext
+
+@task(
+    name="reports.generate",     # unique; defaults to module.qualname
+    queue="reports",             # pins a queue (routing may override)
+    retries=3,                   # total attempts = retries + 1
+    retry_backoff="exponential", # fixed | linear | exponential
+    retry_initial_delay=1.0,
+    retry_max_delay=300.0,
+    retry_jitter=True,
+    timeout=300,                 # seconds; None = unbounded
+    priority=10,                 # higher dispatches first (capability-gated)
+    max_concurrency=5,           # simultaneous executions of THIS task
+    tags=("billing",),
+    description="Generate a billing report",
+)
+async def generate_report(report_id: int, context: TaskContext) -> dict:
+    context.check_cancelled()            # cooperative cancellation
+    context.logger.info("generating %s", report_id)
+    return {"report_id": report_id}
+```
+
+All fields are optional. Every decorator **must be called** — `@task` alone
+raises `TypeError` (project convention, PRD 4).
+
+Supported callable kinds (classified deterministically — not just
+`inspect.iscoroutinefunction`): async functions, sync functions, callable
+objects with sync/async `__call__`, `functools.partial` of any of these, and
+functions returning awaitables. Generator functions are rejected at
+registration.
+
+## Registration
+
+```python
+scheduler.register(generate_report)               # explicit
+scheduler.register(other_fn, name="alias.name")   # rename at registration
+scheduler.register_module("myapp.tasks")          # every @task() in a module
+scheduler.register(fn, replace=True)              # redefine intentionally
+```
+
+Duplicate names raise `DuplicateTaskError` unless a replacement strategy is
+configured. Registration is synchronous and deterministic (module definition
+order).
+
+## Enqueueing
+
+```python
+handle = await scheduler.enqueue(generate_report, report_id=1)
+handle = await scheduler.enqueue("reports.generate", report_id=1)   # by name
+handle = await scheduler.enqueue(generate_report, report_id=1, delay=60)
+handle = await scheduler.enqueue(generate_report, report_id=1,
+                                 options={"priority": 10, "timeout": 120, "retries": 5})
+handle = await scheduler.enqueue(payment, order_id=1, idempotency_key="payment-1")
+handle = await scheduler.enqueue(job, correlation_id="order-42", tenant="acme")
+```
+
+Reserved option names (`delay`, `options`, `idempotency_key`, `queue`,
+`priority`, `timeout`, `retries`, ...) are taskflow's; pass colliding task
+arguments positionally or via `options`.
+
+## Handles
+
+```python
+await handle.wait(timeout=10)          # → TaskState (terminal)
+result = await handle.result(timeout=10)   # value; re-raises task exceptions
+status = await handle.status()
+await handle.cancel()                  # True when cancellation was applied
+info = await handle.info()             # dict snapshot for admin display
+```
+
+`handle.result()` re-raises the task's exception (wrapped as
+`TaskExecutionError` with original type name/traceback when it cannot be
+reconstructed across processes), `TaskCancelledError`, or `TimeoutError`.
+
+## TaskContext
+
+Declared via a parameter named `context` (or annotated `TaskContext`) —
+injected automatically; do not pass it yourself. Also available anywhere in
+the call chain via `taskflow.get_current_context()`.
+
+Fields: `task_id`, `task_name`, `invocation_id`, `execution_id`, `attempt`,
+`queue`, `worker_id`, `scheduled_time`, `started_time`, `deadline`,
+`remaining_time`, `correlation_id`, `parent_task_id`, `workflow_id`, `tenant`,
+`metadata`, `logger` (adapter with task fields pre-bound), and cooperative
+cancellation (`is_cancelled()`, `check_cancelled()`, `wait_cancelled()`).
+
+## Sync and CPU-bound tasks
+
+```python
+@task()                                  # sync → runs in a thread automatically
+def parse_file(path: str): ...
+
+@task(execution_mode="process")          # explicit CPU-bound mode
+def crunch(numbers: list[int]): ...
+```
+
+Blocking code never runs on the event loop. Process mode requires
+module-level, picklable tasks and does not support `TaskContext` injection.
+Timeouts for thread/process tasks mark the attempt `timed_out` but cannot
+kill the worker thread — see
+[architecture/guarantees.md](../architecture/guarantees.md#timeouts-and-termination).
+
+## Secrets
+
+```python
+from taskflow import SecretRef
+
+await scheduler.enqueue(send_report, api_key=SecretRef("env:REPORT_API_KEY"))
+```
+
+`SecretRef` persists only the reference string, renders `***` in logs/reprs,
+and offers `resolve()` for `env:` style references. Sensitive-looking keys are
+redacted by `taskflow.secrets.redact_mapping` for application logging.

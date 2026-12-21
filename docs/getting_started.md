@@ -1,0 +1,138 @@
+# Getting started
+
+## Requirements
+
+- Python 3.12+
+- Optional: Redis 6+ (`taskflow[redis]`), PostgreSQL 14+ (`taskflow[postgres]`)
+
+## Install
+
+```bash
+pip install taskflow                 # core: memory + SQLite, no dependencies
+pip install "taskflow[all]"          # every integration
+```
+
+## Your first task (in-process)
+
+```python
+import asyncio
+from taskflow import Scheduler, task
+
+@task()
+async def greet(name: str) -> str:
+    return f"Hello, {name}!"
+
+async def main() -> None:
+    scheduler = Scheduler()
+    await scheduler.start()
+
+    handle = await scheduler.enqueue(greet, name="world")
+    print(await handle.result())          # Hello, world!
+
+    await scheduler.stop()
+
+asyncio.run(main())
+```
+
+What happens:
+
+1. `@task()` attaches a `TaskDefinition` (name defaults to
+   `module.qualname`). Registration happens via `scheduler.register` — either
+   explicitly or through `register_module`.
+2. `enqueue` creates a persisted invocation, routes it (default queue), and
+   hands it to the queue backend.
+3. The built-in worker executes it on the event loop and stores the result.
+4. `handle.result()` waits for completion and re-raises task exceptions.
+
+> In-process execution is a development convenience. For production, run a
+> separate worker process (below) so crashes and deployments do not take your
+> app down.
+
+## Scheduling
+
+```python
+from datetime import datetime, timedelta
+from taskflow import schedule
+
+@schedule(every=60.0)
+async def heartbeat(): ...
+
+@schedule(cron="0 3 * * *", timezone="Asia/Singapore")
+async def nightly(): ...
+
+scheduler.register(heartbeat)     # explicit; schedules are created on start()
+scheduler.register(nightly)
+
+await scheduler.schedule_once(task_fn, run_at=datetime.now() + timedelta(hours=1), x=1)
+await scheduler.schedule_interval(task_fn, every=30.0, max_runs=5)
+```
+
+## Distributed execution (SQLite, no services)
+
+```bash
+# app.py — the application process
+```
+
+```python
+from taskflow import Scheduler
+from taskflow.backends.sqlite import (
+    SQLiteQueue, SQLitePersistence, SQLiteResultStore, SQLiteCoordination,
+)
+import myapp.tasks  # module with @task() definitions
+
+scheduler = Scheduler(
+    queue=SQLiteQueue("app.sqlite3"),
+    persistence=SQLitePersistence("app.sqlite3"),
+    results=SQLiteResultStore("app.sqlite3"),
+    coordination=SQLiteCoordination("app.sqlite3"),
+)
+scheduler.register_module("myapp.tasks")
+await scheduler.start()
+handle = await scheduler.enqueue("myapp.tasks.heavy_job", item_id=42)
+```
+
+```bash
+# a separate worker process, sharing the same SQLite file
+taskflow --config taskflow.toml worker start --app myapp.tasks --queues default
+```
+
+with `taskflow.toml`:
+
+```toml
+[taskflow]
+backend = "sqlite"
+sqlite_path = "app.sqlite3"
+```
+
+## Redis + PostgreSQL (production-style)
+
+```python
+from taskflow import Scheduler
+from taskflow.backends.redis import RedisQueue
+from taskflow.backends.postgres import PostgresPersistence, PostgresResultStore
+
+scheduler = Scheduler(
+    queue=RedisQueue("redis://localhost:6379/0"),
+    persistence=PostgresPersistence("postgresql://localhost/taskflow"),
+    results=PostgresResultStore("postgresql://localhost/taskflow"),
+)
+```
+
+## Local execution vs workers
+
+| Mode | How | Use when |
+|---|---|---|
+| In-process | `Scheduler()` default backends + built-in worker | scripts, tests, prototypes |
+| Separate worker | `taskflow worker start` + shared backends | production, scaling, isolation |
+
+The task code is identical in both modes — only the infrastructure wiring
+differs (that is the point of backend agnosticism).
+
+## Next steps
+
+- [Guides: tasks & context](guides/tasks.md)
+- [Guides: scheduling](guides/scheduling.md)
+- [Guides: workers](guides/workers.md)
+- [Guides: reliability](guides/reliability.md)
+- [Architecture: guarantees](architecture/guarantees.md) — read before relying
+  on delivery semantics in production.

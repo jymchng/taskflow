@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/jymchng/taskflow/tree/main/docs
+    about: Getting started, guides, architecture, backends, deployment and the FAQ.
+  - name: Questions and discussions
+    url: https://github.com/jymchng/taskflow/discussions
+    about: Ask usage questions and discuss ideas with the community.
+  - name: Report a security vulnerability
+    url: https://github.com/jymchng/taskflow/security/advisories/new
+    about: Report privately through GitHub Security Advisories. Never open a public issue for a security problem.

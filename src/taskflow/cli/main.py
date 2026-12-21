@@ -1,0 +1,654 @@
+"""Command-line interface.
+
+Implemented with the standard library's ``argparse`` so the core package
+keeps zero runtime dependencies (see docs/adr/0004-cli-tooling.md; Typer or
+Click can be adopted later without changing the command surface).
+
+Exit codes: ``0`` success, ``1`` operational error, ``2`` usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from typing import Any
+
+from taskflow import __version__
+from taskflow.config.settings import SchedulerConfig, WorkerConfig, load_config_file
+
+__all__ = ["main"]
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="taskflow",
+        description="taskflow CLI: run workers, schedulers and inspect system state",
+    )
+    parser.add_argument("--config", "-c", help="path to taskflow.toml/json config", default=None)
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # worker
+    worker_parser = sub.add_parser("worker", help="worker operations")
+    worker_sub = worker_parser.add_subparsers(dest="action", required=True)
+    worker_start = worker_sub.add_parser("start", help="start a worker process")
+    worker_start.add_argument("--app", help="module with @task() definitions to register", default=None)
+    worker_start.add_argument("--queues", default="default", help="comma-separated queue names")
+    worker_start.add_argument("--concurrency", type=int, default=None, help="max concurrent tasks")
+
+    # scheduler
+    scheduler_parser = sub.add_parser("scheduler", help="scheduler operations")
+    scheduler_sub = scheduler_parser.add_subparsers(dest="action", required=True)
+    scheduler_start = scheduler_sub.add_parser("start", help="start a scheduler process")
+    scheduler_start.add_argument("--app", help="module with tasks/schedules to register", default=None)
+
+    # task
+    task_parser = sub.add_parser("task", help="task operations")
+    task_sub = task_parser.add_subparsers(dest="action", required=True)
+    task_list = task_sub.add_parser("list", help="list task invocations", parents=[common])
+    task_list.add_argument("--status", default=None)
+    task_list.add_argument("--name", default=None, help="filter by task name")
+    task_list.add_argument("--queue", default=None)
+    task_list.add_argument("--limit", type=int, default=20)
+    task_inspect = task_sub.add_parser("inspect", help="inspect one invocation", parents=[common])
+    task_inspect.add_argument("task_id")
+    task_cancel = task_sub.add_parser("cancel", help="cancel an invocation")
+    task_cancel.add_argument("task_id")
+    task_retry = task_sub.add_parser("retry", help="retry a failed invocation")
+    task_retry.add_argument("task_id")
+    task_history = task_sub.add_parser("history", help="execution attempt history", parents=[common])
+    task_history.add_argument("task_id")
+    task_history.add_argument("--limit", type=int, default=20)
+
+    # queue
+    queue_parser = sub.add_parser("queue", help="queue operations")
+    queue_sub = queue_parser.add_subparsers(dest="action", required=True)
+    queue_sub.add_parser("list", help="list known queues", parents=[common])
+    queue_inspect = queue_sub.add_parser("inspect", help="queue statistics", parents=[common])
+    queue_inspect.add_argument("queue_name")
+    queue_purge = queue_sub.add_parser("purge", help="drop all messages on a queue")
+    queue_purge.add_argument("queue_name")
+
+    # schedule
+    schedule_parser = sub.add_parser("schedule", help="schedule operations")
+    schedule_sub = schedule_parser.add_subparsers(dest="action", required=True)
+    schedule_list = schedule_sub.add_parser("list", help="list schedules", parents=[common])
+    schedule_list.add_argument("--status", default=None)
+    schedule_pause = schedule_sub.add_parser("pause", help="pause a schedule")
+    schedule_pause.add_argument("schedule_id")
+    schedule_resume = schedule_sub.add_parser("resume", help="resume a schedule")
+    schedule_resume.add_argument("schedule_id")
+    schedule_delete = schedule_sub.add_parser("delete", help="delete a schedule")
+    schedule_delete.add_argument("schedule_id")
+    schedule_delete.add_argument("--yes", action="store_true", help="skip confirmation (non-interactive)")
+    schedule_preview = schedule_sub.add_parser("preview", help="preview upcoming fire times (no dispatch)", parents=[common])
+    schedule_preview.add_argument("schedule_id")
+    schedule_preview.add_argument("--occurrences", type=int, default=5)
+    schedule_clone = schedule_sub.add_parser("clone", help="clone a schedule")
+    schedule_clone.add_argument("schedule_id")
+    schedule_disable = schedule_sub.add_parser("disable", help="disable a schedule")
+    schedule_disable.add_argument("schedule_id")
+    schedule_enable = schedule_sub.add_parser("enable", help="re-enable a schedule")
+    schedule_enable.add_argument("schedule_id")
+    schedule_recalc = schedule_sub.add_parser("recalc", help="recalculate next run time", parents=[common])
+    schedule_recalc.add_argument("schedule_id")
+
+    # workflow
+    workflow_parser = sub.add_parser("workflow", help="workflow operations")
+    workflow_sub = workflow_parser.add_subparsers(dest="action", required=True)
+    workflow_list = workflow_sub.add_parser("list", help="list workflow executions", parents=[common])
+    workflow_list.add_argument("--status", default=None)
+    workflow_list.add_argument("--limit", type=int, default=20)
+    workflow_inspect = workflow_sub.add_parser("inspect", help="inspect one workflow execution", parents=[common])
+    workflow_inspect.add_argument("workflow_id")
+    workflow_graph = workflow_sub.add_parser("graph", help="render the workflow DAG", parents=[common])
+    workflow_graph.add_argument("workflow_id")
+    workflow_cancel = workflow_sub.add_parser("cancel", help="cancel a workflow")
+    workflow_cancel.add_argument("workflow_id")
+    workflow_retry = workflow_sub.add_parser("retry", help="retry failed workflow nodes")
+    workflow_retry.add_argument("workflow_id")
+
+    # dead-letter
+    dlq_parser = sub.add_parser("dead-letter", help="dead letter operations")
+    dlq_sub = dlq_parser.add_subparsers(dest="action", required=True)
+    dlq_list = dlq_sub.add_parser("list", help="list dead letters", parents=[common])
+    dlq_list.add_argument("--limit", type=int, default=20)
+    dlq_list.add_argument("--archived", action="store_true", help="list archived letters")
+    dlq_inspect = dlq_sub.add_parser("inspect", help="inspect one dead letter", parents=[common])
+    dlq_inspect.add_argument("dead_letter_id")
+    dlq_retry = dlq_sub.add_parser("retry", help="re-enqueue a dead-lettered task")
+    dlq_retry.add_argument("dead_letter_id")
+    dlq_discard = dlq_sub.add_parser("discard", help="permanently discard a dead letter")
+    dlq_discard.add_argument("dead_letter_id")
+    dlq_discard.add_argument("--yes", action="store_true", help="skip confirmation (non-interactive)")
+    dlq_archive = dlq_sub.add_parser("archive", help="archive a dead letter")
+    dlq_archive.add_argument("dead_letter_id")
+    dlq_sub.add_parser("export", help="export dead letters as JSON", parents=[common])
+
+    # diagnose / audit / events / config
+    sub.add_parser("diagnose", help="find stalled tasks, expired leases, unpublished outbox, backlogs", parents=[common])
+    audit_parser = sub.add_parser("audit", help="audit log operations")
+    audit_sub = audit_parser.add_subparsers(dest="action", required=True)
+    audit_list_cmd = audit_sub.add_parser("list", help="list audit records", parents=[common])
+    audit_list_cmd.add_argument("--action-filter", default=None, help="filter by action")
+    audit_list_cmd.add_argument("--limit", type=int, default=20)
+    events_parser = sub.add_parser("events", help="application event operations")
+    events_sub = events_parser.add_subparsers(dest="action", required=True)
+    events_list = events_sub.add_parser("list", help="list persisted events", parents=[common])
+    events_list.add_argument("--type", default=None)
+    events_list.add_argument("--dead", action="store_true", help="list dead-lettered events")
+    events_list.add_argument("--limit", type=int, default=20)
+    events_replay = events_sub.add_parser("replay", help="replay persisted events", parents=[common])
+    events_replay.add_argument("--type", default=None)
+    events_replay.add_argument("--dry-run", action="store_true")
+    config_parser = sub.add_parser("config", help="configuration operations")
+    config_sub = config_parser.add_subparsers(dest="action", required=True)
+    config_sub.add_parser("show", help="print effective configuration", parents=[common])
+    config_sub.add_parser("validate", help="validate configuration and exit")
+
+    # backend / misc
+    backend_parser = sub.add_parser("backend", help="backend operations")
+    backend_sub = backend_parser.add_subparsers(dest="action", required=True)
+    backend_sub.add_parser("health", help="check backend connectivity", parents=[common])
+    backend_sub.add_parser("capabilities", help="declared backend capabilities", parents=[common])
+    sub.add_parser("plugins", help="list discovered taskflow extensions", parents=[common])
+    sub.add_parser("version", help="print version")
+    return parser
+
+
+def _load_config(args: argparse.Namespace) -> SchedulerConfig:
+    if args.config:
+        data = load_config_file(args.config)
+        return SchedulerConfig.from_dict(data.get("scheduler", data))
+    return SchedulerConfig()
+
+
+def _import_app(app: str | None) -> Any:
+    if not app:
+        return None
+    import importlib
+    import sys
+
+    # The app module is expected in the working directory (or on PYTHONPATH).
+    if "" not in sys.path and "." not in sys.path:
+        sys.path.insert(0, "")
+    try:
+        return importlib.import_module(app)
+    except ImportError:
+        import os
+
+        sys.path.insert(0, os.getcwd())
+        return importlib.import_module(app)
+
+
+def _emit(args: argparse.Namespace, payload: Any) -> None:
+    if getattr(args, "json", False):
+        print(json.dumps(payload, default=str, indent=2))
+    else:
+        if isinstance(payload, list):
+            for item in payload:
+                print(_format_row(item))
+        elif isinstance(payload, dict):
+            print(_format_row(payload))
+        else:
+            print(payload)
+
+
+def _format_row(value: Any) -> str:
+    if isinstance(value, dict):
+        return "  ".join(f"{k}={v}" for k, v in value.items())
+    return str(value)
+
+
+async def _build_scheduler(args: argparse.Namespace) -> Any:
+    from taskflow.config.settings import load_config_file as _load
+    from taskflow.scheduler.scheduler import Scheduler
+
+    if args.config:
+        data = _load(args.config)
+        scheduler_data = data.get("scheduler", data)
+        backend = scheduler_data.get("backend", "memory")
+    else:
+        scheduler_data = {}
+        backend = "memory"
+
+    config = SchedulerConfig.from_dict(scheduler_data) if scheduler_data else SchedulerConfig()
+    config.builtin_worker = False  # CLI manages worker processes explicitly
+    scheduler = Scheduler(config=config)
+    if backend == "sqlite":
+        from taskflow.backends.sqlite import (
+            SQLiteCoordination,
+            SQLitePersistence,
+            SQLiteQueue,
+            SQLiteResultStore,
+        )
+
+        path = scheduler_data.get("sqlite_path", "taskflow.sqlite3")
+        scheduler.queue = SQLiteQueue(path)
+        scheduler.persistence = SQLitePersistence(path)
+        scheduler.results = SQLiteResultStore(path)
+        scheduler.coordination = SQLiteCoordination(path)
+        from taskflow.limits.concurrency import LimitsEnforcer
+
+        scheduler.limits = LimitsEnforcer(coordination=scheduler.coordination, distributed=True)
+    return scheduler
+
+
+async def _run_command(args: argparse.Namespace) -> int:
+    if args.command == "version":
+        print(f"taskflow {__version__}")
+        return 0
+
+    if args.command == "worker" and args.action == "start":
+        module = _import_app(args.app)
+        config = _load_config(args)
+        scheduler = await _build_scheduler(args)
+        if module is not None:
+            scheduler.register_module(module)
+        await scheduler.start()
+        worker_cfg = WorkerConfig(
+            queues=tuple(q.strip() for q in args.queues.split(",") if q.strip()),
+            concurrency=args.concurrency or config.worker_concurrency,
+        )
+        worker_cfg.validate()
+        from taskflow.worker.worker import Worker
+
+        worker = Worker(
+            scheduler=scheduler,
+            queues=worker_cfg.queues,
+            concurrency=worker_cfg.concurrency,
+            heartbeat_interval=config.worker_heartbeat_timeout / 4,
+        )
+        try:
+            await worker.run()
+        finally:
+            await scheduler.stop()
+        return 0
+
+    if args.command == "scheduler" and args.action == "start":
+        module = _import_app(args.app)
+        scheduler = await _build_scheduler(args)
+        if module is not None:
+            scheduler.register_module(module)
+        from taskflow.worker.shutdown import install_signal_handlers
+
+        stop = asyncio.Event()
+        install_signal_handlers(stop.set)
+        await scheduler.start()
+        print(f"scheduler {scheduler.scheduler_id} running; press Ctrl+C to stop")
+        await stop.wait()
+        await scheduler.stop(grace=10.0)
+        return 0
+
+    scheduler = await _build_scheduler(args)
+    app = _import_app(getattr(args, "app", None))
+    if app is not None:
+        scheduler.register_module(app)
+    await scheduler.start()
+    try:
+        return await _dispatch_admin(args, scheduler)
+    finally:
+        await scheduler.stop(grace=5.0)
+
+
+async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
+    if args.command == "task":
+        if args.action == "list":
+            from taskflow.core.states import TaskState
+
+            task_status: TaskState | None = TaskState(args.status) if args.status else None
+            page = await scheduler.list_tasks(status=task_status, task_name=args.name, queue=args.queue, limit=args.limit)
+            _emit(
+                args,
+                [
+                    {
+                        "id": inv.id,
+                        "task": inv.task_name,
+                        "queue": inv.queue,
+                        "status": inv.status.value,
+                        "attempts": inv.attempts,
+                    }
+                    for inv in page.items
+                ],
+            )
+            return 0
+        if args.action == "inspect":
+            try:
+                info = await scheduler.handle_info(args.task_id)
+            except Exception as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+            if info is None:
+                print(f"error: task {args.task_id} not found", file=sys.stderr)
+                return 1
+            history = await scheduler.get_execution_history(args.task_id, limit=10)
+            info["executions"] = len(history.items)
+            _emit(args, info)
+            return 0
+        if args.action == "cancel":
+            ok = await scheduler.handle_cancel(args.task_id)
+            _emit(args, {"task_id": args.task_id, "cancelled": ok})
+            return 0 if ok else 1
+        if args.action == "retry":
+            handle = await scheduler.retry_task(args.task_id)
+            _emit(args, {"task_id": handle.id, "requeued": True})
+            return 0
+        if args.action == "history":
+            page = await scheduler.get_execution_history(args.task_id, limit=args.limit)
+            _emit(
+                args,
+                [
+                    {
+                        "id": record.id,
+                        "attempt": record.attempt,
+                        "status": record.status.value,
+                        "worker": record.worker_id,
+                        "duration": record.duration,
+                        "error": record.error,
+                    }
+                    for record in page.items
+                ],
+            )
+            return 0
+
+    if args.command == "queue":
+        if args.action == "list":
+            names = await scheduler.list_queues()
+            _emit(args, [{"queue": name} for name in names])
+            return 0
+        if args.action == "inspect":
+            stats = await scheduler.get_queue_stats(args.queue_name)
+            _emit(
+                args,
+                {
+                    "queue": stats.name,
+                    "ready": stats.ready,
+                    "delayed": stats.delayed,
+                    "in_flight": stats.in_flight,
+                    "paused": stats.paused,
+                },
+            )
+            return 0
+        if args.action == "purge":
+            count = await scheduler.queue.purge(args.queue_name)
+            _emit(args, {"queue": args.queue_name, "purged": count})
+            return 0
+
+    if args.command == "schedule":
+        from taskflow.core.states import ScheduleStatus
+
+        if args.action == "list":
+            status = ScheduleStatus(args.status) if args.status else None
+            page = await scheduler.list_schedules(status=status)
+            _emit(
+                args,
+                [
+                    {
+                        "id": record.id,
+                        "task": record.task_name,
+                        "status": record.status.value,
+                        "next_run": record.next_run_at,
+                        "run_count": record.run_count,
+                        "overlap": record.overlap_policy,
+                        "revision": record.revision,
+                    }
+                    for record in page.items
+                ],
+            )
+            return 0
+        if args.action == "pause":
+            await scheduler.pause_schedule(args.schedule_id)
+            _emit(args, {"schedule": args.schedule_id, "status": "paused"})
+            return 0
+        if args.action == "resume":
+            await scheduler.resume_schedule(args.schedule_id)
+            _emit(args, {"schedule": args.schedule_id, "status": "active"})
+            return 0
+        if args.action == "delete":
+            if not getattr(args, "yes", False):
+                print("destructive command; pass --yes to confirm", file=sys.stderr)
+                return 2
+            await scheduler.delete_schedule(args.schedule_id)
+            _emit(args, {"schedule": args.schedule_id, "status": "deleted"})
+            return 0
+        if args.action == "preview":
+            times = await scheduler.preview_schedule(args.schedule_id, occurrences=args.occurrences)
+            _emit(args, [{"occurrence": t.isoformat()} for t in times])
+            return 0
+        if args.action == "clone":
+            cloned = await scheduler.clone_schedule(args.schedule_id)
+            _emit(args, {"cloned_to": cloned.id})
+            return 0
+        if args.action == "disable":
+            await scheduler.disable_schedule(args.schedule_id)
+            _emit(args, {"schedule": args.schedule_id, "status": "disabled"})
+            return 0
+        if args.action == "enable":
+            await scheduler.enable_schedule(args.schedule_id)
+            _emit(args, {"schedule": args.schedule_id, "status": "active"})
+            return 0
+        if args.action == "recalc":
+            next_run = await scheduler.recalculate_schedule(args.schedule_id)
+            _emit(args, {"schedule": args.schedule_id, "next_run": next_run})
+            return 0
+
+    if args.command == "workflow":
+        if args.action == "list":
+            page = await scheduler.list_workflows(status=args.status, limit=args.limit)
+            _emit(
+                args,
+                [
+                    {
+                        "id": doc.get("id", "?"),
+                        "name": doc.get("definition", {}).get("name"),
+                        "version": doc.get("definition", {}).get("version"),
+                        "status": doc.get("status"),
+                    }
+                    for doc in page.items
+                ],
+            )
+            return 0
+        if args.action == "inspect":
+            document = await scheduler.get_workflow(args.workflow_id)
+            if document is None:
+                print(f"error: workflow {args.workflow_id} not found", file=sys.stderr)
+                return 1
+            _emit(args, document)
+            return 0
+        if args.action == "graph":
+            graph = await scheduler.workflow_graph(args.workflow_id)
+            if graph is None:
+                print(f"error: workflow {args.workflow_id} not found", file=sys.stderr)
+                return 1
+            if getattr(args, "json", False):
+                _emit(args, graph)
+            else:
+                _print_workflow_graph(graph)
+            return 0
+        if args.action == "cancel":
+            ok = await scheduler.cancel_workflow(args.workflow_id)
+            _emit(args, {"workflow": args.workflow_id, "cancelled": ok})
+            return 0 if ok else 1
+        if args.action == "retry":
+            ok = await scheduler.retry_workflow(args.workflow_id)
+            _emit(args, {"workflow": args.workflow_id, "retried": ok})
+            return 0 if ok else 1
+
+    if args.command == "dead-letter":
+        if args.action == "list":
+            page = await scheduler.list_dead_letters(limit=args.limit, archived=bool(args.archived))
+            _emit(
+                args,
+                [
+                    {
+                        "id": record.id,
+                        "task": record.task_name,
+                        "error": record.error,
+                        "attempts": record.attempts,
+                        "classification": record.classification,
+                        "archived": record.archived,
+                    }
+                    for record in page.items
+                ],
+            )
+            return 0
+        if args.action == "inspect":
+            record = await scheduler.get_dead_letter(args.dead_letter_id)
+            if record is None:
+                print(f"error: dead letter {args.dead_letter_id} not found", file=sys.stderr)
+                return 1
+            import json as _json
+
+            _emit(
+                args,
+                {
+                    "id": record.id,
+                    "invocation_id": record.invocation_id,
+                    "task": record.task_name,
+                    "error": record.error,
+                    "exc_type": record.exc_type,
+                    "attempts": record.attempts,
+                    "classification": record.classification,
+                    "args": _json.loads(record.args_json) if record.args_json else None,
+                    "kwargs": _json.loads(record.kwargs_json) if record.kwargs_json else None,
+                },
+            )
+            return 0
+        if args.action == "retry":
+            handle = await scheduler.retry_dead_letter(args.dead_letter_id)
+            if handle is None:
+                print(f"error: dead letter {args.dead_letter_id} not found", file=sys.stderr)
+                return 1
+            _emit(args, {"dead_letter": args.dead_letter_id, "requeued": handle.id})
+            return 0
+        if args.action == "discard":
+            if not getattr(args, "yes", False):
+                print("destructive command; pass --yes to confirm", file=sys.stderr)
+                return 2
+            ok = await scheduler.discard_dead_letter(args.dead_letter_id)
+            _emit(args, {"dead_letter": args.dead_letter_id, "discarded": ok})
+            return 0 if ok else 1
+        if args.action == "archive":
+            ok = await scheduler.archive_dead_letter(args.dead_letter_id)
+            _emit(args, {"dead_letter": args.dead_letter_id, "archived": ok})
+            return 0 if ok else 1
+        if args.action == "export":
+            _emit(args, await scheduler.export_dead_letters())
+            return 0
+
+    if args.command == "diagnose":
+        report = await scheduler.diagnostics()
+        _emit(args, report)
+        return 0
+
+    if args.command == "audit" and args.action == "list":
+        page = await scheduler.list_audit(action=getattr(args, "action_filter", None), limit=args.limit)
+        _emit(
+            args,
+            [
+                {
+                    "id": record.id,
+                    "at": record.at,
+                    "actor": record.actor,
+                    "action": record.action,
+                    "target": f"{record.target_type}:{record.target_id}",
+                }
+                for record in page.items
+            ],
+        )
+        return 0
+
+    if args.command == "events":
+        if args.action == "list":
+            page = await scheduler.event_engine.list_events(
+                event_type=args.type, dead_letter=True if args.dead else None, limit=args.limit
+            )
+            _emit(
+                args,
+                [
+                    {
+                        "id": record.id,
+                        "type": record.event_type,
+                        "occurred_at": record.occurred_at,
+                        "dead": record.dead_letter,
+                    }
+                    for record in page.items
+                ],
+            )
+            return 0
+        if args.action == "replay":
+            result = await scheduler.event_engine.replay(event_type=args.type, dry_run=args.dry_run)
+            _emit(args, result)
+            return 0
+
+    if args.command == "config":
+        from dataclasses import asdict
+
+        if args.action == "show":
+            _emit(args, asdict(scheduler.config))
+            return 0
+        if args.action == "validate":
+            scheduler.config.validate()
+            _emit(args, {"valid": True})
+            return 0
+
+    if args.command == "backend":
+        if args.action == "health":
+            report = await scheduler.health()
+            _emit(args, report)
+            return 0 if report.get("healthy") else 1
+        if args.action == "capabilities":
+            report = {
+                "queue": scheduler.queue.capabilities().to_dict() if hasattr(scheduler.queue, "capabilities") else {},
+                "persistence": scheduler.persistence.capabilities().to_dict(),
+            }
+            _emit(args, report)
+            return 0
+
+    if args.command == "plugins":
+        from taskflow.extensions import discover_extensions
+
+        _emit(args, [info.to_dict() for info in discover_extensions()])
+        return 0
+
+    print(f"unknown command: {args.command} {getattr(args, 'action', '')}", file=sys.stderr)
+    return 2
+
+
+def _print_workflow_graph(graph: dict[str, Any]) -> None:
+    """Minimal ASCII DAG rendering for terminals (PRD 16.4 data, CLI view)."""
+    print(f"workflow {graph.get('name')} (v{graph.get('version')}) — status: {graph.get('status')}")
+    for node in graph.get("nodes", []):
+        status = node.get("status", "?")
+        line = f"  [{status:>9}] {node['name']}"
+        if node.get("task"):
+            line += f"  ({node['task']})"
+        if node.get("compensation"):
+            line += f"  compensate:{node['compensation']}={node.get('compensation_status')}"
+        if node.get("wait_for_event"):
+            line += f"  wait:{node['wait_for_event']}"
+        print(line)
+        for dep in node.get("depends_on", ()):
+            print(f"      ^-- depends on {dep}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return asyncio.run(_run_command(args))
+    except KeyboardInterrupt:  # pragma: no cover
+        print("\ninterrupted")
+        return 130
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

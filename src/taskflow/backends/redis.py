@@ -1,0 +1,1863 @@
+"""Redis backend: distributed queues, persistence, results and coordination.
+
+Scope (PRD 18.3): distributed task execution, high-throughput queueing,
+multi-worker deployments. All multi-step operations use **Lua scripts**
+(atomic server-side execution); Redis 5+ with Lua scripting is required.
+
+Data layout (prefix configurable, default ``taskflow``):
+
+* ready messages: ``{p}:q:{queue}:ready:{priority}`` lists (LPUSH/RPOP =>
+  FIFO within a priority; higher priority claimed first);
+* delayed messages: ``{p}:q:{queue}:delayed`` sorted set (score = ready time);
+* in-flight: ``{p}:q:{queue}:processing`` sorted set (score = lease expiry);
+* per-queue fences: monotonically increasing claim counters (fencing tokens).
+
+Limitations (documented, honest): Redis persistence stores records as hashes
+with secondary indexes; rich ad-hoc queries (multi-filter pagination) are
+better served by the PostgreSQL backend. Queue pause state and statistics are
+runtime-only.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import uuid
+from collections.abc import Sequence
+from datetime import datetime, timedelta
+from typing import Any
+
+from taskflow._utils import from_epoch, new_token, to_utc, utcnow
+from taskflow.core.invocation import TaskInvocation
+from taskflow.core.messages import ClaimedMessage, LeaseInfo, QueueStats, TaskMessage
+from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
+from taskflow.exceptions import BackendUnavailableError, MessageNotFoundError
+from taskflow.persistence.models import (
+    AuditRecord,
+    CheckpointRecord,
+    DeadLetterRecord,
+    EventRecord,
+    ExecutionRecord,
+    OutboxRecord,
+    ScheduleRecord,
+    WorkerRecord,
+)
+from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.queue.capabilities import QueueCapabilities
+from taskflow.results.protocols import ResultRecord
+from taskflow.serialization.json_serializer import JSONSerializer
+
+__all__ = [
+    "RedisCoordination",
+    "RedisPersistence",
+    "RedisQueue",
+    "RedisResultStore",
+]
+
+_LUA_CHECK = "return 1"
+
+
+def _default_client(url: str, **kwargs: Any) -> Any:
+    import redis.asyncio as aioredis
+
+    return aioredis.from_url(url, decode_responses=True, **kwargs)
+
+
+# ====================================================================== #
+# Lua scripts
+# ====================================================================== #
+_LUA_PROMOTE = """
+local moved = 0
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
+for _, member in ipairs(due) do
+  local ok, payload = pcall(cjson.decode, member)
+  local prio = 0
+  if ok and payload.priority then prio = tonumber(payload.priority) end
+  redis.call('LPUSH', KEYS[2] .. ':' .. tostring(prio), member)
+  redis.call('ZREM', KEYS[1], member)
+  moved = moved + 1
+end
+return moved
+"""
+
+_LUA_CLAIM = """
+local processing = KEYS[1]
+local now = tonumber(ARGV[1])
+local lease = tonumber(ARGV[2])
+for i = 3, #ARGV do
+  local ready_key = ARGV[i]
+  local member = redis.call('RPOP', ready_key)
+  if member then
+    local fence = redis.call('INCR', processing .. ':fence')
+    redis.call('ZADD', processing, now + lease, member)
+    return {member, fence}
+  end
+end
+return nil
+"""
+
+_LUA_RECOVER = """
+local recovered = 0
+local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]), 'LIMIT', 0, tonumber(ARGV[2]))
+for _, member in ipairs(expired) do
+  local ok, payload = pcall(cjson.decode, member)
+  local prio = 0
+  if ok and payload.priority then prio = tonumber(payload.priority) end
+  redis.call('LPUSH', KEYS[2] .. ':' .. tostring(prio), member)
+  redis.call('ZREM', KEYS[1], member)
+  recovered = recovered + 1
+end
+return recovered
+"""
+
+_LUA_RENEW = """
+if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+  redis.call('ZADD', KEYS[1], 'GT', 'XX', tonumber(ARGV[2]), ARGV[1])
+  return tonumber(ARGV[2])
+end
+return nil
+"""
+
+_LUA_ACK = """
+local n = redis.call('ZREM', KEYS[1], ARGV[1])
+return n
+"""
+
+_LUA_CAS = """
+local key = KEYS[1]
+local idx_prefix = KEYS[2]
+local member = ARGV[3]
+local current = redis.call('HGET', key, 'status')
+for i = 4, #ARGV do
+  if current == ARGV[i] then
+    local fields = cjson.decode(ARGV[2])
+    for k, v in pairs(fields) do redis.call('HSET', key, k, cjson.encode(v)) end
+    redis.call('HSET', key, 'updated_at', cjson.encode(tonumber(ARGV[1])))
+    local new_status = fields['status']
+    if new_status then
+      local old = cjson.decode(current)
+      if old ~= new_status then
+        redis.call('SREM', idx_prefix .. ':' .. old, member)
+        redis.call('SADD', idx_prefix .. ':' .. new_status, member)
+      end
+    end
+    return 1
+  end
+end
+return 0
+"""
+
+_LUA_CLAIM_SCHEDULES = """
+local claimed = {}
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]), 'LIMIT', 0, tonumber(ARGV[4]))
+for _, id in ipairs(due) do
+  local key = KEYS[2] .. ':' .. id
+  local status_raw = redis.call('HGET', key, 'status')
+  local status = nil
+  if status_raw and status_raw ~= 'null' then status = cjson.decode(status_raw) end
+  if status == 'active' then
+    local locked_raw = redis.call('HGET', key, 'locked_by')
+    local locked_by = nil
+    if locked_raw and locked_raw ~= 'null' then locked_by = cjson.decode(locked_raw) end
+    local lease_raw = redis.call('HGET', key, 'lease_expires')
+    local lease_expires = nil
+    if lease_raw and lease_raw ~= 'null' then lease_expires = tonumber(cjson.decode(lease_raw)) end
+    local free = (locked_by == nil or locked_by == '') or (lease_expires == nil) or (lease_expires <= tonumber(ARGV[1]))
+    if free then
+      redis.call('HSET', key, 'locked_by', cjson.encode(ARGV[2]), 'lease_expires', cjson.encode(tonumber(ARGV[1]) + tonumber(ARGV[3])))
+      table.insert(claimed, id)
+    end
+  end
+end
+return claimed
+"""
+
+_LUA_RELEASE_SCHEDULE = """
+local key = KEYS[1]
+local current = redis.call('HGET', key, 'locked_by')
+if not current or current ~= cjson.encode(ARGV[1]) then return 0 end
+if ARGV[7] ~= '' then
+  local revision = redis.call('HGET', key, 'revision')
+  if revision and cjson.decode(revision) ~= tonumber(ARGV[7]) then
+    return 0  -- stale claim: keep the lease, lease expiry recovers
+  end
+end
+redis.call('HSET', key, 'locked_by', cjson.encode(''), 'next_run_at', cjson.encode(tonumber(ARGV[2])), 'run_count', cjson.encode(tonumber(ARGV[3])), 'last_run_at', cjson.encode(tonumber(ARGV[4])), 'updated_at', cjson.encode(tonumber(ARGV[5])))
+redis.call('HINCRBY', key, 'revision', 1)
+if ARGV[6] ~= '' then redis.call('HSET', key, 'status', cjson.encode(ARGV[6])) end
+redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), KEYS[3])
+return 1
+"""
+
+_LUA_LOCK_ACQUIRE = """
+local lock_key = KEYS[1]
+local fence_key = lock_key .. ':fence'
+local ttl_ms = tonumber(ARGV[2])
+local existing = redis.call('PTTL', lock_key)
+if existing > 0 and redis.call('EXISTS', lock_key) == 1 then return nil end
+local fence = redis.call('INCR', fence_key)
+redis.call('PSETEX', lock_key, ttl_ms, ARGV[1] .. ':' .. tostring(fence))
+return fence
+"""
+
+_LUA_LOCK_OP = """
+local value = redis.call('GET', KEYS[1])
+if not value or value ~= ARGV[1] then return 0 end
+if ARGV[2] == 'release' then
+  redis.call('DEL', KEYS[1])
+  return 1
+end
+redis.call('PSETEX', KEYS[1], tonumber(ARGV[3]), ARGV[1])
+return tonumber(ARGV[3])
+"""
+
+_LUA_COUNTER = """
+local value = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))
+if redis.call('TTL', KEYS[1]) < 0 then
+  redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+return value
+"""
+
+_LUA_TOKEN_BUCKET = """
+local state = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local capacity = tonumber(ARGV[1])
+local rate = tonumber(ARGV[2])
+local now = tonumber(ARGV[3])
+local cost = tonumber(ARGV[4])
+local tokens = tonumber(state[1])
+local last = tonumber(state[2])
+if tokens == nil then tokens = capacity end
+if last == nil then last = now end
+tokens = math.min(capacity, tokens + (now - last) * rate)
+local allowed = 0
+local wait = 0
+if tokens >= cost then
+  tokens = tokens - cost
+  allowed = 1
+else
+  local needed = cost - tokens
+  wait = rate > 0 and needed / rate or 0
+end
+redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', now)
+return {allowed, wait}
+"""
+
+_LUA_LEASE_SET_ADD = """
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[2]))
+if redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
+redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), ARGV[1])
+return 1
+"""
+
+
+class _RedisBase:
+    """Shared client lifecycle and helpers."""
+
+    def __init__(
+        self,
+        url: str = "redis://localhost:6379/0",
+        *,
+        prefix: str = "taskflow",
+        client: Any | None = None,
+        **client_kwargs: Any,
+    ) -> None:
+        self._url = url
+        self._prefix = prefix
+        self._client = client if client is not None else None
+        self._client_kwargs = client_kwargs
+        self._owns_client = client is None
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            self._client = _default_client(self._url, **self._client_kwargs)
+        return self._client
+
+    def key(self, *parts: str) -> str:
+        return ":".join([self._prefix, *parts])
+
+    async def connect(self) -> None:
+        if self._client is None:
+            self._client = _default_client(self._url, **self._client_kwargs)
+        try:
+            await self.client.ping()
+        except Exception as exc:
+            raise BackendUnavailableError(f"cannot reach Redis at {self._url}: {exc}") from exc
+        try:
+            await self.client.eval(_LUA_CHECK, 0)
+        except Exception as exc:
+            raise BackendUnavailableError(
+                "Redis Lua scripting is not available; the taskflow redis backend requires it"
+            ) from exc
+
+    async def close(self) -> None:
+        if self._owns_client and self._client is not None:
+            try:
+                await self.client.aclose()
+            except AttributeError:
+                await self.client.close()
+            self._client = None
+
+    async def now(self) -> datetime:
+        server_time = await self.client.time()
+        return datetime.fromtimestamp(float(server_time[0]) + float(server_time[1]) / 1e6, tz=utcnow().tzinfo)
+
+    async def _eval(self, script: str, numkeys: int, *keys_and_args: Any) -> Any:
+        return await self.client.eval(script, numkeys, *keys_and_args)
+
+    async def health(self) -> dict[str, Any]:
+        try:
+            await self.client.ping()
+            return {"healthy": True, "backend": "redis", "url": self._url}
+        except Exception as exc:
+            return {"healthy": False, "backend": "redis", "error": str(exc)}
+
+
+# ====================================================================== #
+# Queue
+# ====================================================================== #
+class RedisQueue(_RedisBase):
+    """Distributed queue with priorities, delays, leases and Lua-atomic claims."""
+
+    def __init__(
+        self,
+        url: str = "redis://localhost:6379/0",
+        *,
+        prefix: str = "taskflow",
+        default_lease_seconds: float = 300.0,
+        client: Any | None = None,
+        **client_kwargs: Any,
+    ) -> None:
+        super().__init__(url, prefix=prefix, client=client, **client_kwargs)
+        self._lease = default_lease_seconds
+        self._serializer = JSONSerializer(allow_all=True)
+        self._recover_limit = 200
+
+    def capabilities(self) -> QueueCapabilities:
+        return QueueCapabilities(
+            delayed_delivery=True,
+            priority=True,
+            fifo=True,
+            visibility_timeout=True,
+            acknowledgement=True,
+            nack_requeue=True,
+            transactions=False,
+            distributed=True,
+            durable=True,
+            at_least_once=True,
+            at_most_once=False,
+            queue_pause=True,
+            purge=True,
+            capacity_limits=False,
+        )
+
+    # -- helpers ----------------------------------------------------------
+    def _ready_key(self, queue: str, priority: int | str) -> str:
+        return self.key("q", queue, "ready", str(priority))
+
+    def _delayed_key(self, queue: str) -> str:
+        return self.key("q", queue, "delayed")
+
+    def _processing_key(self, queue: str) -> str:
+        return self.key("q", queue, "processing")
+
+    def _paused_key(self, queue: str) -> str:
+        return self.key("q", queue, "paused")
+
+    @staticmethod
+    def _encode_message(message: TaskMessage) -> str:
+        return json.dumps(
+            {
+                "id": message.id,
+                "invocation_id": message.invocation_id,
+                "task_name": message.task_name,
+                "queue": message.queue,
+                "priority": message.priority,
+                "attempt": message.attempt,
+                "payload": base64.b64encode(message.payload).decode("ascii"),
+                "format": message.format,
+                "headers": message.headers,
+                "ready_at": message.ready_at.isoformat() if message.ready_at else None,
+                "created_at": message.created_at.isoformat() if message.created_at else None,
+                "delivery_count": message.delivery_count,
+            },
+            separators=(",", ":"),
+        )
+
+    @staticmethod
+    def _decode_message(raw: str) -> TaskMessage:
+        data = json.loads(raw)
+        ready_at = data.get("ready_at")
+        created_at = data.get("created_at")
+        return TaskMessage(
+            id=data["id"],
+            invocation_id=data["invocation_id"],
+            task_name=data["task_name"],
+            queue=data["queue"],
+            priority=int(data.get("priority", 0)),
+            attempt=int(data.get("attempt", 0)),
+            payload=base64.b64decode(data.get("payload", "")),
+            format=data.get("format", "json"),
+            headers=dict(data.get("headers", {})),
+            ready_at=datetime.fromisoformat(ready_at) if ready_at else None,
+            created_at=datetime.fromisoformat(created_at) if created_at else None,
+            delivery_count=int(data.get("delivery_count", 0)),
+        )
+
+    # -- lifecycle ----------------------------------------------------------
+    async def enqueue(self, message: TaskMessage) -> None:
+        if message.created_at is None:
+            message.created_at = utcnow()
+        raw = self._encode_message(message)
+        queue = message.queue
+        await self.client.sadd(self.key("queues"), queue)
+        ready_at = to_utc(message.ready_at) if message.ready_at else None
+        paused = await self.client.get(self._paused_key(queue))
+        if paused:
+            # still accept but route through delayed so nothing is lost
+            await self.client.zadd(self._delayed_key(queue), {raw: (ready_at or utcnow()).timestamp()})
+            return
+        if ready_at is not None and ready_at > utcnow():
+            await self.client.zadd(self._delayed_key(queue), {raw: ready_at.timestamp()})
+        else:
+            await self.client.lpush(self._ready_key(queue, message.priority), raw)
+
+    async def dequeue(
+        self,
+        *,
+        queues: list[str] | tuple[str, ...],
+        timeout: float | None = None,
+        lease_seconds: float = 300.0,
+    ) -> ClaimedMessage | None:
+        deadline = asyncio.get_running_loop().time() + timeout if timeout is not None else None
+        while True:
+            claimed = await self._try_claim(queues, lease_seconds)
+            if claimed is not None:
+                return claimed
+            if deadline is None:
+                await asyncio.sleep(0.05)
+                continue
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(0.05, remaining))
+
+    async def _try_claim(
+        self, queues: list[str] | tuple[str, ...], lease_seconds: float
+    ) -> ClaimedMessage | None:
+        now = await self.now()
+        for queue in queues:
+            if await self.client.get(self._paused_key(queue)):
+                continue
+            await self._eval(
+                _LUA_PROMOTE,
+                2,
+                self._delayed_key(queue),
+                self.key("q", queue, "ready"),
+                now.timestamp(),
+                self._recover_limit,
+            )
+            ready_keys = []
+            async for priority in self._priorities(queue):
+                ready_keys.append(self._ready_key(queue, priority))
+            if not ready_keys:
+                continue
+            args = [now.timestamp(), lease_seconds, *ready_keys]
+            result = await self._eval(
+                _LUA_CLAIM, 1, self._processing_key(queue), *args
+            )
+            if result:
+                message = self._decode_message(result[0])
+                # Track delivery counts in a hash: claims are atomic Lua-side,
+                # recovery requeues the same payload, so the hash is authoritative.
+                deliveries = await self.client.hincrby(
+                    self.key("q", queue, "deliveries"), message.id, 1
+                )
+                message.delivery_count = int(deliveries)
+                lease = LeaseInfo(
+                    token=new_token(),
+                    expires_at=now + timedelta(seconds=lease_seconds),
+                    fence=int(result[1]),
+                )
+                return ClaimedMessage(message=message, lease=lease)
+        return None
+
+    async def _priorities(self, queue: str) -> Any:
+        """Yield known priorities for a queue, highest first."""
+        pattern = self._ready_key(queue, "*")
+        priorities: list[int] = []
+        cursor = 0
+        while True:
+            cursor, keys = await self.client.scan(cursor=cursor, match=pattern, count=100)
+            for key in keys:
+                try:
+                    priorities.append(int(key.rsplit(":", 1)[-1]))
+                except ValueError:
+                    continue
+            if cursor == 0:
+                break
+        for priority in sorted(set(priorities), reverse=True):
+            yield priority
+
+    async def renew_lease(self, claimed: ClaimedMessage, *, lease_seconds: float) -> datetime:
+        raw = await self._find_member(claimed.message.queue, claimed.message.id)
+        if raw is None:
+            raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
+        now = await self.now()
+        new_expiry = now + timedelta(seconds=lease_seconds)
+        result = await self._eval(
+            _LUA_RENEW, 1, self._processing_key(claimed.message.queue), raw, new_expiry.timestamp()
+        )
+        if not result:
+            raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
+        return new_expiry
+
+    async def _find_member(self, queue: str, message_id: str) -> str | None:
+        """Locate the exact raw member string for a message on the processing zset."""
+        members = await self.client.zrange(self._processing_key(queue), 0, -1)
+        for raw in members:
+            try:
+                if json.loads(raw).get("id") == message_id:
+                    return raw
+            except (ValueError, TypeError):
+                continue
+        return None
+
+    async def acknowledge(self, message_id: str, *, queue: str) -> None:
+        removed = await self._remove_from_processing(queue, message_id)
+        if not removed:
+            raise MessageNotFoundError(f"message {message_id} is not in flight")
+        await self.client.hdel(self.key("q", queue, "deliveries"), message_id)
+
+    async def _remove_from_processing(self, queue: str, message_id: str) -> bool:
+        raw = await self._find_member(queue, message_id)
+        if raw is None:
+            return False
+        await self.client.zrem(self._processing_key(queue), raw)
+        return True
+
+    async def reject(
+        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+    ) -> None:
+        target = await self._find_member(queue, message_id)
+        if target is None:
+            raise MessageNotFoundError(f"message {message_id} is not in flight")
+        await self.client.zrem(self._processing_key(queue), target)
+        if not requeue:
+            return
+        message = self._decode_message(target)
+        if delay:
+            await self.client.zadd(
+                self._delayed_key(queue), {target: (utcnow() + timedelta(seconds=delay)).timestamp()}
+            )
+        else:
+            await self.client.lpush(self._ready_key(queue, message.priority), target)
+
+    async def recover_expired(self) -> int:
+        """Recover expired leases on every queue seen by this deployment."""
+        recovered = 0
+        for queue in await self.known_queues():
+            recovered += await self.recover_queue(queue)
+        return recovered
+
+    async def known_queues(self) -> list[str]:
+        return list(await self.client.smembers(self.key("queues")))
+
+    async def recover_queue(self, queue: str) -> int:
+        now = await self.now()
+        result = await self._eval(
+            _LUA_RECOVER,
+            2,
+            self._processing_key(queue),
+            self.key("q", queue, "ready"),
+            now.timestamp(),
+            self._recover_limit,
+        )
+        return int(result or 0)
+
+    async def purge(self, queue: str) -> int:
+        count = 0
+        count += await self.client.zcard(self._delayed_key(queue))
+        count += await self.client.zcard(self._processing_key(queue))
+        async for priority in self._priorities(queue):
+            count += await self.client.llen(self._ready_key(queue, priority))
+            await self.client.delete(self._ready_key(queue, priority))
+        await self.client.delete(self._delayed_key(queue))
+        await self.client.delete(self._processing_key(queue))
+        return count
+
+    async def pause(self, queue: str) -> None:
+        await self.client.set(self._paused_key(queue), "1")
+
+    async def resume(self, queue: str) -> None:
+        await self.client.delete(self._paused_key(queue))
+
+    async def stats(self, queue: str) -> QueueStats:
+        ready = 0
+        async for priority in self._priorities(queue):
+            ready += await self.client.llen(self._ready_key(queue, priority))
+        delayed = await self.client.zcard(self._delayed_key(queue))
+        in_flight = await self.client.zcard(self._processing_key(queue))
+        return QueueStats(
+            name=queue,
+            ready=ready,
+            delayed=delayed,
+            in_flight=in_flight,
+            paused=bool(await self.client.get(self._paused_key(queue))),
+        )
+
+    async def depths(self, queues: list[str] | tuple[str, ...]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for queue in queues:
+            stats = await self.stats(queue)
+            out[queue] = stats.ready + stats.delayed + stats.in_flight
+        return out
+
+
+# ====================================================================== #
+# Persistence
+# ====================================================================== #
+class RedisPersistence(_RedisBase):
+    """Hash-based durable records with secondary indexes.
+
+    Rich multi-filter admin queries are intentionally limited (Redis is not a
+    query engine); use PostgreSQL persistence when full admin filtering is a
+    requirement. Status filters and id/correlation lookups are indexed.
+    """
+
+    def __init__(
+        self,
+        url: str = "redis://localhost:6379/0",
+        *,
+        prefix: str = "taskflow",
+        client: Any | None = None,
+        **client_kwargs: Any,
+    ) -> None:
+        super().__init__(url, prefix=prefix, client=client, **client_kwargs)
+        self._serializer = JSONSerializer(allow_all=True)
+
+    def capabilities(self) -> PersistenceCapabilities:
+        return PersistenceCapabilities(
+            transactions=False,
+            atomic_claim=True,
+            outbox=True,
+            migrations=False,
+            durable=True,
+            distributed=True,
+            json_queries=False,
+            dead_letter=True,
+            idempotency=True,
+        )
+
+    # -- helpers ----------------------------------------------------------
+    def _inv_key(self, invocation_id: str) -> str:
+        return self.key("inv", invocation_id)
+
+    async def _hset_json(self, key: str, mapping: dict[str, Any]) -> None:
+        encoded = {k: json.dumps(v, default=str) for k, v in mapping.items()}
+        await self.client.hset(key, mapping=encoded)
+
+    @staticmethod
+    def _hget_json(mapping: dict[str, Any], key: str, default: Any = None) -> Any:
+        raw = mapping.get(key)
+        if raw is None:
+            return default
+        return json.loads(raw)
+
+    # -- invocations --------------------------------------------------------
+    async def save_invocation(
+        self, invocation: TaskInvocation, *, dispatch: TaskMessage | None = None
+    ) -> None:
+        from taskflow.dispatcher.dispatcher import message_to_json
+
+        key = self._inv_key(invocation.id)
+        mapping = {
+            "id": invocation.id,
+            "task_name": invocation.task_name,
+            "args": list(invocation.args),
+            "kwargs": invocation.kwargs,
+            "queue": invocation.queue,
+            "priority": invocation.priority,
+            "status": invocation.status.value,
+            "created_at": invocation.created_at.timestamp() if invocation.created_at else utcnow().timestamp(),
+            "scheduled_at": invocation.scheduled_at.timestamp() if invocation.scheduled_at else None,
+            "started_at": invocation.started_at.timestamp() if invocation.started_at else None,
+            "finished_at": invocation.finished_at.timestamp() if invocation.finished_at else None,
+            "attempts": invocation.attempts,
+            "max_attempts": invocation.max_attempts,
+            "timeout": invocation.timeout,
+            "worker_id": invocation.worker_id,
+            "correlation_id": invocation.correlation_id,
+            "idempotency_key": invocation.idempotency_key,
+            "tenant": invocation.tenant,
+            "tags": list(invocation.tags),
+            "headers": invocation.headers,
+            "workflow_id": invocation.workflow_id,
+            "parent_task_id": invocation.parent_task_id,
+            "schedule_id": invocation.schedule_id,
+            "scheduled_fire_time": (
+                invocation.scheduled_fire_time.timestamp() if invocation.scheduled_fire_time else None
+            ),
+            "next_retry_at": invocation.next_retry_at.timestamp() if invocation.next_retry_at else None,
+            "last_error": invocation.last_error,
+            "result_id": invocation.result_id,
+        }
+        created = mapping["created_at"]
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
+        pipe.zadd(self.key("idx", "inv", "created"), {invocation.id: created})
+        pipe.sadd(self.key("idx", "inv", "status", invocation.status.value), invocation.id)
+        if dispatch is not None:
+            pipe.rpush(self.key("outbox"), message_to_json(dispatch))
+        await pipe.execute()
+
+    async def get_invocation(self, invocation_id: str) -> TaskInvocation | None:
+        mapping = await self.client.hgetall(self._inv_key(invocation_id))
+        if not mapping:
+            return None
+        return self._to_invocation(mapping)
+
+    def _to_invocation(self, mapping: dict[str, str]) -> TaskInvocation:
+        def num(key: str) -> float | None:
+            value = _loads(mapping.get(key))
+            return float(value) if isinstance(value, (int, float)) else None
+
+        def text(key: str) -> str | None:
+            value = _loads(mapping.get(key))
+            if value is None or value == "":
+                return None
+            return str(value)
+
+        def intval(key: str, default: int) -> int:
+            value = _loads(mapping.get(key))
+            return int(value) if isinstance(value, (int, float)) else default
+
+        timeout_value = num("timeout")
+        return TaskInvocation(
+            id=str(_loads(mapping.get("id"))),
+            task_name=str(_loads(mapping.get("task_name"))),
+            args=tuple(self._hget_json(mapping, "args", [])),
+            kwargs=self._hget_json(mapping, "kwargs", {}),
+            queue=str(_loads(mapping.get("queue"))),
+            priority=intval("priority", 0),
+            status=TaskState(str(_loads(mapping["status"]))),
+            created_at=_ts_or_none(num("created_at")),
+            scheduled_at=_ts_or_none(num("scheduled_at")),
+            started_at=_ts_or_none(num("started_at")),
+            finished_at=_ts_or_none(num("finished_at")),
+            attempts=intval("attempts", 0),
+            max_attempts=intval("max_attempts", 1),
+            timeout=timeout_value,
+            worker_id=text("worker_id"),
+            correlation_id=text("correlation_id"),
+            idempotency_key=text("idempotency_key"),
+            tenant=text("tenant"),
+            tags=tuple(self._hget_json(mapping, "tags", [])),
+            headers=self._hget_json(mapping, "headers", {}),
+            workflow_id=text("workflow_id"),
+            parent_task_id=text("parent_task_id"),
+            schedule_id=text("schedule_id"),
+            scheduled_fire_time=_ts_or_none(num("scheduled_fire_time")),
+            next_retry_at=_ts_or_none(num("next_retry_at")),
+            last_error=text("last_error"),
+            result_id=text("result_id"),
+            updated_at=utcnow(),
+        )
+
+    async def transition_invocation(
+        self,
+        invocation_id: str,
+        *,
+        to_status: TaskState,
+        expected_from: frozenset[TaskState],
+        worker_id: str | None = None,
+        started_at: datetime | None = None,
+        finished_at: datetime | None = None,
+        attempts: int | None = None,
+        next_retry_at: datetime | None = None,
+        last_error: str | None = None,
+        result_id: str | None = None,
+    ) -> TaskInvocation | None:
+        updates: dict[str, Any] = {"status": to_status.value}
+        if worker_id is not None:
+            updates["worker_id"] = worker_id
+        if started_at is not None:
+            updates["started_at"] = started_at.timestamp()
+        if finished_at is not None:
+            updates["finished_at"] = finished_at.timestamp()
+        if attempts is not None:
+            updates["attempts"] = attempts
+        if next_retry_at is not None:
+            updates["next_retry_at"] = next_retry_at.timestamp()
+        if last_error is not None:
+            updates["last_error"] = last_error
+        if result_id is not None:
+            updates["result_id"] = result_id
+        args = [
+            self._inv_key(invocation_id),
+            self.key("idx", "inv", "status"),
+            utcnow().timestamp(),
+            json.dumps(updates),
+            invocation_id,
+            # hash values are JSON-encoded; expected states must match exactly
+            *[json.dumps(state.value) for state in expected_from],
+        ]
+        result = await self._eval(_LUA_CAS, 2, *args)
+        if not int(result or 0):
+            return None
+        return await self.get_invocation(invocation_id)
+
+    async def update_invocation_fields(self, invocation_id: str, fields: dict[str, Any]) -> None:
+        allowed = {"last_error", "worker_id", "result_id"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return
+        await self.client.hset(
+            self._inv_key(invocation_id), mapping={k: json.dumps(v, default=str) for k, v in updates.items()}
+        )
+
+    async def list_invocations(
+        self, filter: InvocationFilter, *, limit: int = 50, offset: int = 0
+    ) -> Page:
+        if filter.status is not None:
+            ids = list(await self.client.smembers(self.key("idx", "inv", "status", filter.status.value)))
+        else:
+            ids = list(await self.client.zrange(self.key("idx", "inv", "created"), 0, -1))
+        # newest first
+        pairs = await self.client.zmscore(self.key("idx", "inv", "created"), ids) if ids else []
+        ordered = sorted(zip(ids, pairs), key=lambda pair: pair[1] if pair[1] is not None else 0, reverse=True)
+        items: list[TaskInvocation] = []
+        total = 0
+        for invocation_id, _score in ordered:
+            invocation = await self.get_invocation(invocation_id)
+            if invocation is None:
+                continue
+            if not _matches_filter(invocation, filter):
+                continue
+            total += 1
+            if total > offset and len(items) < limit:
+                items.append(invocation)
+        return Page(items=items, total=total, offset=offset, limit=limit)
+
+    async def count_by_status(self, statuses: list[TaskState] | tuple[TaskState, ...]) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for state in statuses:
+            counts[state.value] = int(await self.client.scard(self.key("idx", "inv", "status", state.value)))
+        return counts
+
+    async def insert_idempotent_invocation(
+        self, invocation: TaskInvocation, *, key: str, expires_at: datetime
+    ) -> TaskInvocation | None:
+        ttl_ms = max(1000, int((to_utc(expires_at) - utcnow()).total_seconds() * 1000))
+        created = await self.client.set(self.key("idem", key), invocation.id, nx=True, px=ttl_ms)
+        if not created:
+            existing_id = await self.client.get(self.key("idem", key))
+            if existing_id:
+                return await self.get_invocation(existing_id)
+            return None
+        await self.save_invocation(invocation)
+        return None
+
+    async def get_idempotent_invocation(self, key: str) -> TaskInvocation | None:
+        existing_id = await self.client.get(self.key("idem", key))
+        if not existing_id:
+            return None
+        return await self.get_invocation(existing_id)
+
+    # -- executions ----------------------------------------------------------
+    async def start_execution(self, record: ExecutionRecord) -> None:
+        mapping = {
+            "id": record.id,
+            "invocation_id": record.invocation_id,
+            "attempt": record.attempt,
+            "status": record.status.value,
+            "worker_id": record.worker_id,
+            "started_at": record.started_at.timestamp() if record.started_at else None,
+            "finished_at": record.finished_at.timestamp() if record.finished_at else None,
+            "duration": record.duration,
+            "result_ref": record.result_ref,
+            "error": record.error,
+            "exc_type": record.exc_type,
+            "traceback": record.traceback,
+            "fence": record.fence,
+            "lease_expires": record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+        }
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(
+            self.key("exe", record.id), mapping={k: json.dumps(v, default=str) for k, v in mapping.items()}
+        )
+        pipe.rpush(self.key("idx", "exe", record.invocation_id), record.id)
+        await pipe.execute()
+
+    async def complete_execution(
+        self,
+        execution_id: str,
+        *,
+        fence: int,
+        status: ExecutionStatus,
+        error: str | None = None,
+        exc_type: str | None = None,
+        traceback: str | None = None,
+        duration: float | None = None,
+        result_ref: str | None = None,
+        finished_at: datetime | None = None,
+    ) -> bool:
+        key = self.key("exe", execution_id)
+        current_fence = await self.client.hget(key, "fence")
+        if current_fence is None or int(current_fence) != fence:
+            return False
+        await self.client.hset(
+            key,
+            mapping={
+                "status": json.dumps(status.value),
+                "error": json.dumps(error),
+                "exc_type": json.dumps(exc_type),
+                "traceback": json.dumps(traceback),
+                "duration": json.dumps(duration),
+                "result_ref": json.dumps(result_ref),
+                "finished_at": json.dumps((finished_at or utcnow()).timestamp()),
+            },
+        )
+        return True
+
+    async def get_execution_history(
+        self, invocation_id: str, *, limit: int = 50, offset: int = 0
+    ) -> Page:
+        ids = list(await self.client.lrange(self.key("idx", "exe", invocation_id), 0, -1))
+        records: list[ExecutionRecord] = []
+        for exec_id in ids:
+            mapping = await self.client.hgetall(self.key("exe", exec_id))
+            if mapping:
+                records.append(self._to_execution(mapping))
+        total = len(records)
+        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+
+    def _to_execution(self, mapping: dict[str, str]) -> ExecutionRecord:
+        def num(key: str) -> float | None:
+            value = _loads(mapping.get(key))
+            return float(value) if isinstance(value, (int, float)) else None
+
+        def text(key: str) -> str | None:
+            value = _loads(mapping.get(key))
+            return str(value) if value not in (None, "") else None
+
+        def intval(key: str, default: int = 0) -> int:
+            value = _loads(mapping.get(key))
+            return int(value) if isinstance(value, (int, float)) else default
+
+        started = num("started_at")
+        finished = num("finished_at")
+        lease = num("lease_expires")
+        return ExecutionRecord(
+            id=text("id") or "",
+            invocation_id=text("invocation_id") or "",
+            attempt=intval("attempt"),
+            status=ExecutionStatus(str(_loads(mapping.get("status")))),
+            worker_id=text("worker_id"),
+            started_at=from_epoch(started) if started else None,
+            finished_at=from_epoch(finished) if finished else None,
+            duration=num("duration"),
+            result_ref=text("result_ref"),
+            error=text("error"),
+            exc_type=text("exc_type"),
+            traceback=text("traceback"),
+            fence=intval("fence"),
+            lease_expires_at=from_epoch(lease) if lease else None,
+        )
+
+    async def requeue_expired_claims(
+        self, *, now: datetime, lease_seconds: float
+    ) -> list[ExecutionRecord]:
+        lost: list[ExecutionRecord] = []
+        cursor = 0
+        while True:
+            cursor, keys = await self.client.scan(cursor=cursor, match=self.key("exe", "*"), count=100)
+            for key in keys:
+                mapping = await self.client.hgetall(key)
+                if not mapping or json.loads(mapping.get("status", '"running"')) != "running":
+                    continue
+                lease = mapping.get("lease_expires")
+                if lease in (None, "null"):
+                    continue
+                if float(json.loads(lease)) > to_utc(now).timestamp():
+                    continue
+                record = self._to_execution(mapping)
+                record.status = ExecutionStatus.LOST
+                record.finished_at = now
+                await self.client.hset(key, mapping={"status": json.dumps("lost"), "finished_at": json.dumps(now.timestamp())})
+                await self.transition_invocation(
+                    record.invocation_id,
+                    to_status=TaskState.QUEUED,
+                    expected_from=frozenset({TaskState.CLAIMED, TaskState.RUNNING}),
+                    worker_id=None,
+                )
+                lost.append(record)
+            if cursor == 0:
+                break
+        return lost
+
+    # -- schedules ------------------------------------------------------------
+    async def save_schedule(self, record: ScheduleRecord) -> None:
+        key = self.key("sch", record.id)
+        mapping = {
+            "id": record.id,
+            "task_name": record.task_name,
+            "args": list(record.args),
+            "kwargs": record.kwargs,
+            "trigger": record.trigger,
+            "timezone": record.timezone,
+            "status": record.status.value,
+            "misfire_policy": record.misfire_policy,
+            "queue": record.queue,
+            "priority": record.priority,
+            "max_runs": record.max_runs,
+            "start_at": record.start_at.timestamp() if record.start_at else None,
+            "end_at": record.end_at.timestamp() if record.end_at else None,
+            "next_run_at": record.next_run_at.timestamp() if record.next_run_at else None,
+            "last_run_at": record.last_run_at.timestamp() if record.last_run_at else None,
+            "run_count": record.run_count,
+            "locked_by": record.locked_by or "",
+            "lease_expires": record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+            "created_at": record.created_at.timestamp() if record.created_at else utcnow().timestamp(),
+            "correlation_id": record.correlation_id,
+            "tags": list(record.tags),
+            "description": record.description,
+            "options": record.options or {},
+            "revision": record.revision,
+            "overlap_policy": record.overlap_policy,
+            "tenant": record.tenant,
+        }
+        await self._hset_json(key, mapping)
+        if record.next_run_at is not None:
+            await self.client.zadd(self.key("sch", "due"), {record.id: record.next_run_at.timestamp()})
+        else:
+            await self.client.zrem(self.key("sch", "due"), record.id)
+        await self.client.sadd(self.key("sch", "all"), record.id)
+
+    async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
+        mapping = await self.client.hgetall(self.key("sch", schedule_id))
+        if not mapping:
+            return None
+        return self._to_schedule(mapping)
+
+    def _to_schedule(self, mapping: dict[str, str]) -> ScheduleRecord:
+        def num(key: str) -> float | None:
+            raw = mapping.get(key)
+            return _loads(raw) if raw not in (None, "", "null") else None
+
+        def text(key: str) -> str | None:
+            raw = mapping.get(key)
+            value = _loads(raw) if raw not in (None, "", "null") else None
+            return value if value else None
+
+        def intval(key: str, default: int | None = None) -> int | None:
+            raw = mapping.get(key)
+            value = _loads(raw) if raw not in (None, "", "null") else None
+            return int(value) if isinstance(value, (int, float)) else default
+
+        next_run = num("next_run_at")
+        last_run = num("last_run_at")
+        lease = num("lease_expires")
+        start = num("start_at")
+        end = num("end_at")
+        created = num("created_at")
+        return ScheduleRecord(
+            id=str(_loads(mapping.get("id"))),
+            task_name=str(_loads(mapping.get("task_name"))),
+            args=tuple(self._hget_json(mapping, "args", [])),
+            kwargs=self._hget_json(mapping, "kwargs", {}),
+            trigger=self._hget_json(mapping, "trigger", {}),
+            timezone=str(_loads(mapping.get("timezone")) or "UTC"),
+            status=ScheduleStatus(str(_loads(mapping.get("status")))),
+            misfire_policy=str(_loads(mapping.get("misfire_policy")) or "fire_once"),
+            queue=str(_loads(mapping.get("queue")) or "default"),
+            priority=intval("priority", 0) or 0,
+            max_runs=intval("max_runs"),
+            start_at=from_epoch(start) if start else None,
+            end_at=from_epoch(end) if end else None,
+            next_run_at=from_epoch(next_run) if next_run else None,
+            last_run_at=from_epoch(last_run) if last_run else None,
+            run_count=intval("run_count", 0) or 0,
+            locked_by=text("locked_by"),
+            lease_expires_at=from_epoch(lease) if lease else None,
+            created_at=from_epoch(created) if created else None,
+            correlation_id=text("correlation_id"),
+            tags=tuple(self._hget_json(mapping, "tags", [])),
+            description=text("description"),
+            options=self._hget_json(mapping, "options", {}),
+            revision=intval("revision", 0) or 0,
+            overlap_policy=str(_loads(mapping.get("overlap_policy")) or "allow"),
+            tenant=text("tenant"),
+        )
+
+    async def list_schedules(
+        self, *, status: ScheduleStatus | None = None, limit: int = 100, offset: int = 0
+    ) -> Page:
+        ids = list(await self.client.smembers(self.key("sch", "all")))
+        records: list[ScheduleRecord] = []
+        for schedule_id in ids:
+            record = await self.get_schedule(schedule_id)
+            if record is None:
+                continue
+            if status is not None and record.status is not status:
+                continue
+            records.append(record)
+        records.sort(key=lambda r: r.next_run_at.timestamp() if r.next_run_at else float("inf"))
+        total = len(records)
+        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+
+    async def update_schedule_status(self, schedule_id: str, status: ScheduleStatus) -> bool:
+        key = self.key("sch", schedule_id)
+        exists = await self.client.exists(key)
+        if not exists:
+            return False
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(key, "status", json.dumps(status.value))
+        pipe.hincrby(key, "revision", 1)
+        await pipe.execute()
+        return True
+
+    async def delete_schedule(self, schedule_id: str) -> bool:
+        key = self.key("sch", schedule_id)
+        exists = await self.client.exists(key)
+        if not exists:
+            return False
+        await self.client.delete(key)
+        await self.client.zrem(self.key("sch", "due"), schedule_id)
+        await self.client.srem(self.key("sch", "all"), schedule_id)
+        return True
+
+    async def claim_due_schedules(
+        self, *, now: datetime, scheduler_id: str, lease_seconds: float, limit: int = 100
+    ) -> list[ScheduleRecord]:
+        result = await self._eval(
+            _LUA_CLAIM_SCHEDULES,
+            2,
+            self.key("sch", "due"),
+            self.key("sch"),
+            to_utc(now).timestamp(),
+            scheduler_id,
+            lease_seconds,
+            limit,
+        )
+        claimed: list[ScheduleRecord] = []
+        for schedule_id in result or []:
+            record = await self.get_schedule(schedule_id)
+            if record is not None:
+                record.locked_by = scheduler_id
+                record.lease_expires_at = to_utc(now) + timedelta(seconds=lease_seconds)
+                claimed.append(record)
+        return claimed
+
+    async def release_schedule_claim(
+        self,
+        schedule_id: str,
+        *,
+        scheduler_id: str,
+        next_run_at: datetime,
+        run_count: int,
+        last_run_at: datetime,
+        status: ScheduleStatus | None = None,
+        expected_revision: int | None = None,
+    ) -> bool:
+        if next_run_at is None:
+            # Event-driven schedules: clear the due time entirely.
+            key = self.key("sch", schedule_id)
+            exists = await self.client.exists(key)
+            if not exists:
+                return False
+            pipe = self.client.pipeline(transaction=True)
+            pipe.hset(
+                key,
+                mapping={
+                    "locked_by": json.dumps(""),
+                    "next_run_at": json.dumps(None),
+                    "run_count": json.dumps(run_count),
+                    "last_run_at": json.dumps(to_utc(last_run_at).timestamp()),
+                    "updated_at": json.dumps(utcnow().timestamp()),
+                },
+            )
+            pipe.hincrby(key, "revision", 1)
+            pipe.zrem(self.key("sch", "due"), schedule_id)
+            if status is not None:
+                pipe.hset(key, "status", json.dumps(status.value))
+            await pipe.execute()
+            return True
+        result = await self._eval(
+            _LUA_RELEASE_SCHEDULE,
+            3,
+            self.key("sch", schedule_id),
+            self.key("sch", "due"),
+            schedule_id,
+            scheduler_id,
+            to_utc(next_run_at).timestamp(),
+            run_count,
+            to_utc(last_run_at).timestamp(),
+            utcnow().timestamp(),
+            status.value if status is not None else "",
+            "" if expected_revision is None else expected_revision,
+        )
+        return bool(int(result or 0))
+
+    # -- workers -----------------------------------------------------------------
+    async def register_worker(self, record: WorkerRecord) -> None:
+        mapping = {
+            "id": record.id,
+            "hostname": record.hostname,
+            "pid": record.pid,
+            "status": record.status,
+            "concurrency": record.concurrency,
+            "queues": list(record.queues),
+            "version": record.version,
+            "started_at": record.started_at.timestamp() if record.started_at else None,
+            "last_heartbeat": record.last_heartbeat.timestamp() if record.last_heartbeat else None,
+            "capabilities": record.capabilities,
+        }
+        await self._hset_json(self.key("worker", record.id), mapping)
+        await self.client.sadd(self.key("workers"), record.id)
+
+    async def deregister_worker(self, worker_id: str) -> None:
+        await self.client.hset(self.key("worker", worker_id), "status", json.dumps("stopped"))
+
+    async def heartbeat_worker(
+        self, worker_id: str, *, at: datetime, status: str | None = None
+    ) -> bool:
+        exists = await self.client.exists(self.key("worker", worker_id))
+        if not exists:
+            return False
+        updates: dict[str, str] = {"last_heartbeat": json.dumps(to_utc(at).timestamp())}
+        if status is not None:
+            updates["status"] = json.dumps(status)
+        await self.client.hset(self.key("worker", worker_id), mapping=updates)
+        return True
+
+    async def list_workers(self, *, limit: int = 100, offset: int = 0) -> Page:
+        ids = list(await self.client.smembers(self.key("workers")))
+        records: list[WorkerRecord] = []
+        for worker_id in ids:
+            mapping = await self.client.hgetall(self.key("worker", worker_id))
+            if mapping:
+                records.append(self._to_worker(mapping))
+        total = len(records)
+        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+
+    def _to_worker(self, mapping: dict[str, str]) -> WorkerRecord:
+        def num(key: str) -> float | None:
+            value = _loads(mapping.get(key))
+            return float(value) if isinstance(value, (int, float)) else None
+
+        def text(key: str) -> str:
+            value = _loads(mapping.get(key))
+            return str(value) if value is not None else ""
+
+        def intval(key: str, default: int) -> int:
+            value = _loads(mapping.get(key))
+            return int(value) if isinstance(value, (int, float)) else default
+
+        started = num("started_at")
+        heartbeat = num("last_heartbeat")
+        return WorkerRecord(
+            id=text("id"),
+            hostname=text("hostname"),
+            pid=intval("pid", 0),
+            status=text("status") or "unknown",
+            concurrency=intval("concurrency", 1),
+            queues=tuple(self._hget_json(mapping, "queues", [])),
+            version=text("version"),
+            started_at=from_epoch(started) if started else None,
+            last_heartbeat=from_epoch(heartbeat) if heartbeat else None,
+            capabilities=self._hget_json(mapping, "capabilities", {}),
+        )
+
+    async def find_lost_workers(
+        self, *, heartbeat_timeout: float, now: datetime
+    ) -> list[WorkerRecord]:
+        cutoff = to_utc(now).timestamp() - heartbeat_timeout
+        lost: list[WorkerRecord] = []
+        page = await self.list_workers(limit=1000)
+        for worker in page.items:
+            if worker.status not in ("running", "ready", "starting"):
+                continue
+            if worker.last_heartbeat is None or worker.last_heartbeat.timestamp() < cutoff:
+                await self.client.hset(self.key("worker", worker.id), "status", json.dumps("lost"))
+                worker.status = "lost"
+                lost.append(worker)
+        return lost
+
+    # -- dead letters --------------------------------------------------------------
+    async def save_dead_letter(self, record: DeadLetterRecord) -> None:
+        mapping = {
+            "id": record.id,
+            "invocation_id": record.invocation_id,
+            "task_name": record.task_name,
+            "queue": record.queue,
+            "error": record.error,
+            "exc_type": record.exc_type,
+            "attempts": record.attempts,
+            "created_at": record.created_at.timestamp() if record.created_at else None,
+            "resolved": record.resolved,
+            "resolved_at": record.resolved_at.timestamp() if record.resolved_at else None,
+            "classification": record.classification,
+            "args": json.loads(record.args_json) if record.args_json else [],
+            "kwargs": json.loads(record.kwargs_json) if record.kwargs_json else {},
+            "archived": record.archived,
+            "archived_at": record.archived_at.timestamp() if record.archived_at else None,
+            "tenant": record.tenant,
+        }
+        await self._hset_json(self.key("dlq", record.id), mapping)
+        await self.client.lpush(self.key("dlq", "all"), record.id)
+
+    async def list_dead_letters(
+        self, *, limit: int = 50, offset: int = 0, archived: bool | None = False
+    ) -> Page:
+        ids = list(await self.client.lrange(self.key("dlq", "all"), 0, -1))
+        records: list[DeadLetterRecord] = []
+        for dlq_id in ids:
+            mapping = await self.client.hgetall(self.key("dlq", dlq_id))
+            if not mapping:
+                continue
+            record = self._to_dead_letter(mapping)
+            if archived is not None and record.archived is not archived:
+                continue
+            records.append(record)
+        total = len(records)
+        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+
+    async def get_dead_letter(self, dead_letter_id: str) -> DeadLetterRecord | None:
+        mapping = await self.client.hgetall(self.key("dlq", dead_letter_id))
+        return self._to_dead_letter(mapping) if mapping else None
+
+    async def archive_dead_letter(self, dead_letter_id: str, *, now: datetime) -> bool:
+        key = self.key("dlq", dead_letter_id)
+        if not await self.client.exists(key):
+            return False
+        await self.client.hset(
+            key,
+            mapping={
+                "archived": "true",
+                "archived_at": json.dumps(to_utc(now).timestamp()),
+            },
+        )
+        return True
+
+    async def discard_dead_letter(self, dead_letter_id: str) -> bool:
+        key = self.key("dlq", dead_letter_id)
+        if not await self.client.exists(key):
+            return False
+        await self.client.delete(key)
+        await self.client.lrem(self.key("dlq", "all"), 1, dead_letter_id)
+        return True
+
+    def _to_dead_letter(self, mapping: dict[str, str]) -> DeadLetterRecord:
+        def num(key: str) -> float | None:
+            value = _loads(mapping.get(key))
+            return float(value) if isinstance(value, (int, float)) else None
+
+        def intval(key: str) -> int:
+            value = _loads(mapping.get(key))
+            return int(value) if isinstance(value, (int, float)) else 0
+
+        created = num("created_at")
+        resolved_at = num("resolved_at")
+        archived_at = num("archived_at")
+        args = mapping.get("args")
+        kwargs = mapping.get("kwargs")
+        return DeadLetterRecord(
+            id=str(_loads(mapping.get("id"))),
+            invocation_id=str(_loads(mapping.get("invocation_id"))),
+            task_name=str(_loads(mapping.get("task_name"))),
+            queue=str(_loads(mapping.get("queue"))),
+            error=str(_loads(mapping.get("error")) or ""),
+            exc_type=str(_loads(mapping.get("exc_type")) or ""),
+            attempts=intval("attempts"),
+            created_at=from_epoch(created) if created else None,
+            resolved=bool(_loads(mapping.get("resolved"))),
+            resolved_at=from_epoch(resolved_at) if resolved_at else None,
+            classification=str(_loads(mapping.get("classification")) or "exhausted"),
+            args_json=json.dumps(self._hget_json(mapping, "args", [])) if args is not None else None,
+            kwargs_json=(json.dumps(self._hget_json(mapping, "kwargs", {})) if kwargs is not None else None),
+            archived=bool(_loads(mapping.get("archived"))),
+            archived_at=from_epoch(archived_at) if archived_at else None,
+            tenant=str(_loads(mapping.get("tenant"))) if _loads(mapping.get("tenant")) else None,
+        )
+
+    async def resolve_dead_letter(self, dead_letter_id: str, *, now: datetime) -> bool:
+        key = self.key("dlq", dead_letter_id)
+        if not await self.client.exists(key):
+            return False
+        already = _loads(await self.client.hget(key, "resolved"))
+        if already:
+            return False
+        await self.client.hset(
+            key,
+            mapping={"resolved": "true", "resolved_at": json.dumps(to_utc(now).timestamp())},
+        )
+        return True
+
+    # -- audit log --------------------------------------------------------------------
+    async def append_audit(self, record: AuditRecord) -> None:
+        entry = {
+            "id": record.id,
+            "at": (record.at or utcnow()).timestamp(),
+            "actor": record.actor,
+            "action": record.action,
+            "target_type": record.target_type,
+            "target_id": record.target_id,
+            "details": record.details or {},
+            "tenant": record.tenant,
+        }
+        pipe = self.client.pipeline(transaction=True)
+        pipe.rpush(self.key("audit"), json.dumps(entry, default=str))
+        pipe.ltrim(self.key("audit"), -100_000, -1)  # bounded audit window
+        await pipe.execute()
+
+    async def list_audit(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        action: str | None = None,
+        target_type: str | None = None,
+        target_id: str | None = None,
+        tenant: str | None = None,
+    ) -> Page:
+        raw = list(await self.client.lrange(self.key("audit"), 0, -1))
+        records: list[AuditRecord] = []
+        for item in raw:
+            data = json.loads(item)
+            if action is not None and data.get("action") != action:
+                continue
+            if target_type is not None and data.get("target_type") != target_type:
+                continue
+            if target_id is not None and data.get("target_id") != target_id:
+                continue
+            if tenant is not None and data.get("tenant") != tenant:
+                continue
+            records.append(
+                AuditRecord(
+                    id=data["id"],
+                    at=_ts_or_none(data.get("at")),
+                    actor=data.get("actor", "system"),
+                    action=data.get("action", ""),
+                    target_type=data.get("target_type", ""),
+                    target_id=data.get("target_id", ""),
+                    details=data.get("details", {}),
+                    tenant=data.get("tenant"),
+                )
+            )
+        records.reverse()  # newest first
+        total = len(records)
+        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+
+    # -- checkpoints ----------------------------------------------------------------------
+    async def save_checkpoint(self, record: CheckpointRecord) -> None:
+        mapping = {
+            "invocation_id": record.invocation_id,
+            "task_name": record.task_name,
+            "version": record.version,
+            "payload": json.loads(record.payload_json or "{}"),
+            "updated_at": utcnow().timestamp(),
+        }
+        await self._hset_json(self.key("ckpt", record.invocation_id), mapping)
+
+    async def get_checkpoint(self, invocation_id: str) -> CheckpointRecord | None:
+        mapping = await self.client.hgetall(self.key("ckpt", invocation_id))
+        if not mapping:
+            return None
+        return CheckpointRecord(
+            invocation_id=str(_loads(mapping.get("invocation_id"))),
+            task_name=str(_loads(mapping.get("task_name"))),
+            version=int(_loads(mapping.get("version")) or 1),
+            payload_json=json.dumps(self._hget_json(mapping, "payload", {})),
+            updated_at=_ts_or_none(_loads(mapping.get("updated_at"))),
+        )
+
+    async def delete_checkpoint(self, invocation_id: str) -> bool:
+        return bool(await self.client.delete(self.key("ckpt", invocation_id)))
+
+    # -- application events -----------------------------------------------------------------
+    async def append_event(self, record: EventRecord) -> None:
+        mapping = {
+            "id": record.id,
+            "event_type": record.event_type,
+            "payload": json.loads(record.payload_json or "{}"),
+            "attributes": json.loads(record.attributes_json or "{}"),
+            "occurred_at": record.occurred_at.timestamp() if record.occurred_at else utcnow().timestamp(),
+            "source": record.source,
+            "tenant": record.tenant,
+            "version": record.version,
+            "correlation_id": record.correlation_id,
+            "dead_letter": record.dead_letter,
+            "delivery_error": record.delivery_error,
+        }
+        occurred = mapping["occurred_at"]
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(self.key("evt", record.id), mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
+        pipe.zadd(self.key("evt", "log"), {record.id: occurred})
+        if record.dead_letter:
+            pipe.zadd(self.key("evt", "dead"), {record.id: occurred})
+        await pipe.execute()
+
+    def _to_event(self, mapping: dict[str, str]) -> EventRecord:
+        return EventRecord(
+            id=str(_loads(mapping.get("id"))),
+            event_type=str(_loads(mapping.get("event_type"))),
+            payload_json=json.dumps(self._hget_json(mapping, "payload", {})),
+            attributes_json=json.dumps(self._hget_json(mapping, "attributes", {})),
+            occurred_at=_ts_or_none(_loads(mapping.get("occurred_at"))),
+            source=str(_loads(mapping.get("source")) or "application"),
+            tenant=str(_loads(mapping.get("tenant"))) if _loads(mapping.get("tenant")) else None,
+            version=int(_loads(mapping.get("version")) or 1),
+            correlation_id=str(_loads(mapping.get("correlation_id"))) if _loads(mapping.get("correlation_id")) else None,
+            dead_letter=bool(_loads(mapping.get("dead_letter"))),
+            delivery_error=str(_loads(mapping.get("delivery_error"))) if _loads(mapping.get("delivery_error")) else None,
+        )
+
+    async def get_event(self, event_id: str) -> EventRecord | None:
+        mapping = await self.client.hgetall(self.key("evt", event_id))
+        return self._to_event(mapping) if mapping else None
+
+    async def list_events(
+        self,
+        *,
+        event_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        dead_letter: bool | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> Page:
+        start: float | str = "-inf"
+        end: float | str = "+inf"
+        if since is not None:
+            start = to_utc(since).timestamp()
+        if until is not None:
+            end = to_utc(until).timestamp()
+        index_key = self.key("evt", "dead") if dead_letter else self.key("evt", "log")
+        ids = list(await self.client.zrangebyscore(index_key, start, end))
+        records: list[EventRecord] = []
+        for event_id in ids:
+            mapping = await self.client.hgetall(self.key("evt", event_id))
+            if not mapping:
+                continue
+            record = self._to_event(mapping)
+            if event_type is not None and record.event_type != event_type:
+                continue
+            if dead_letter is not None and record.dead_letter is not dead_letter:
+                continue
+            records.append(record)
+        total = len(records)
+        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+
+    async def mark_event_consumed(self, consumer: str, event_id: str) -> bool:
+        added = await self.client.sadd(self.key("evt", event_id, "consumers"), consumer)
+        return bool(added)
+
+    async def list_event_consumers(self, event_id: str) -> list[str]:
+        members = await self.client.smembers(self.key("evt", event_id, "consumers"))
+        return sorted(str(m) for m in members)
+
+    # -- workflows ---------------------------------------------------------------------
+    async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None:
+        await self.client.set(self.key("wf", workflow_id), json.dumps(document, default=str))
+        await self.client.sadd(self.key("wf", "ids"), workflow_id)
+        await self.client.sadd(
+            self.key("wf", "status", document.get("status", "running")), workflow_id
+        )
+
+    async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
+        raw = await self.client.get(self.key("wf", workflow_id))
+        return json.loads(raw) if raw else None
+
+    async def list_workflows(
+        self, *, status: str | None = None, limit: int = 50, offset: int = 0
+    ) -> Page:
+        if status is not None:
+            ids = list(await self.client.smembers(self.key("wf", "status", status)))
+        else:
+            ids = list(await self.client.smembers(self.key("wf", "ids")))
+        documents: list[dict[str, Any]] = []
+        for workflow_id in ids:
+            document = await self.get_workflow_state(workflow_id)
+            if document is not None:
+                documents.append(document)
+        total = len(documents)
+        return Page(items=documents[offset : offset + limit], total=total, offset=offset, limit=limit)
+
+    # -- outbox ----------------------------------------------------------------------
+    async def consume_outbox(
+        self,
+        *,
+        limit: int = 100,
+        claimed_by: str | None = None,
+        lease_seconds: float | None = None,
+    ) -> list[OutboxRecord]:
+        records: list[OutboxRecord] = []
+        now_ts = utcnow().timestamp()
+        for _ in range(limit):
+            raw = await self.client.lpop(self.key("outbox"))
+            if raw is None:
+                break
+            if claimed_by is not None and lease_seconds is not None:
+                await self.client.hset(
+                    self.key("outbox", "claims"),
+                    json.loads(raw)["id"],
+                    json.dumps({"claimed_by": claimed_by, "lease_expires": now_ts + lease_seconds}),
+                )
+            await self.client.rpush(self.key("outbox", "processing"), raw)
+            data = json.loads(raw)
+            records.append(
+                OutboxRecord(
+                    id=data["id"],
+                    invocation_id=data["invocation_id"],
+                    message_json=raw,
+                    created_at=None,
+                    sent_at=None,
+                    claimed_by=claimed_by,
+                    lease_expires_at=from_epoch(now_ts + lease_seconds) if lease_seconds else None,
+                )
+            )
+        return records
+
+    async def mark_outbox_sent(self, outbox_ids: list[str] | tuple[str, ...]) -> None:
+        members = await self.client.lrange(self.key("outbox", "processing"), 0, -1)
+        wanted = set(outbox_ids)
+        for raw in members:
+            data = json.loads(raw)
+            if data.get("id") in wanted:
+                await self.client.lrem(self.key("outbox", "processing"), 1, raw)
+                await self.client.hdel(self.key("outbox", "claims"), data["id"])
+
+    async def record_outbox_failure(self, outbox_ids: Sequence[str], error: str) -> None:
+        members = await self.client.lrange(self.key("outbox", "processing"), 0, -1)
+        wanted = set(outbox_ids)
+        for raw in members:
+            data = json.loads(raw)
+            if data.get("id") in wanted:
+                await self.client.lrem(self.key("outbox", "processing"), 1, raw)
+                await self.client.hdel(self.key("outbox", "claims"), data["id"])
+                data["attempts"] = int(data.get("attempts", 0)) + 1
+                data["last_error"] = error
+                await self.client.lpush(self.key("outbox"), json.dumps(data))
+
+    async def recover_expired_outbox(self, *, now: datetime) -> list[OutboxRecord]:
+        now_ts = to_utc(now).timestamp()
+        claims = await self.client.hgetall(self.key("outbox", "claims"))
+        recovered: list[OutboxRecord] = []
+        for record_id, raw_claim in claims.items():
+            claim = json.loads(raw_claim)
+            if claim.get("lease_expires", 0) > now_ts:
+                continue
+            members = await self.client.lrange(self.key("outbox", "processing"), 0, -1)
+            for raw in members:
+                data = json.loads(raw)
+                if data.get("id") != record_id:
+                    continue
+                await self.client.lrem(self.key("outbox", "processing"), 1, raw)
+                await self.client.hdel(self.key("outbox", "claims"), record_id)
+                await self.client.lpush(self.key("outbox"), raw)
+                recovered.append(
+                    OutboxRecord(
+                        id=data["id"],
+                        invocation_id=data["invocation_id"],
+                        message_json=raw,
+                        created_at=None,
+                        sent_at=None,
+                    )
+                )
+                break
+        return recovered
+
+    async def count_unsent_outbox(self) -> int:
+        pending = await self.client.llen(self.key("outbox"))
+        processing = await self.client.llen(self.key("outbox", "processing"))
+        return int(pending) + int(processing)
+
+    # -- maintenance --------------------------------------------------------------------
+    async def cleanup(self, *, now: datetime) -> dict[str, int]:
+        return {"redis": 0}
+
+
+def _ts_or_none(value: float | None) -> Any:
+    return from_epoch(value) if value is not None else None
+
+
+def _loads(raw: str | None) -> Any:
+    """JSON-parse a hash value with a raw fallback (defensive against
+    mixed writers)."""
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return raw
+
+
+def _matches_filter(invocation: TaskInvocation, filter: InvocationFilter) -> bool:
+    if filter.status is not None and invocation.status is not filter.status:
+        return False
+    if filter.task_name is not None and invocation.task_name != filter.task_name:
+        return False
+    if filter.queue is not None and invocation.queue != filter.queue:
+        return False
+    if filter.worker_id is not None and invocation.worker_id != filter.worker_id:
+        return False
+    if filter.tenant is not None and invocation.tenant != filter.tenant:
+        return False
+    if filter.correlation_id is not None and invocation.correlation_id != filter.correlation_id:
+        return False
+    if filter.schedule_id is not None and invocation.schedule_id != filter.schedule_id:
+        return False
+    if filter.workflow_id is not None and invocation.workflow_id != filter.workflow_id:
+        return False
+    if filter.tags and not set(filter.tags).intersection(invocation.tags):
+        return False
+    if filter.since is not None and invocation.created_at is not None and invocation.created_at < filter.since:
+        return False
+    if filter.until is not None and invocation.created_at is not None and invocation.created_at > filter.until:
+        return False
+    return True
+
+
+# ====================================================================== #
+# Results
+# ====================================================================== #
+class RedisResultStore(_RedisBase):
+    """Redis-backed result store with TTL-based retention."""
+
+    async def save_result(self, record: ResultRecord) -> None:
+        key = self.key("res", record.invocation_id)
+        mapping = {
+            "payload": base64.b64encode(record.payload).decode("ascii"),
+            "format": record.format,
+            "result_type": record.result_type,
+            "created_at": (record.created_at or utcnow()).timestamp(),
+        }
+        await self.client.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
+        if record.expires_at is not None:
+            ttl = (to_utc(record.expires_at) - utcnow()).total_seconds()
+            if ttl > 0:
+                await self.client.expire(key, int(ttl) + 1)
+
+    async def get_result(self, invocation_id: str) -> ResultRecord | None:
+        mapping = await self.client.hgetall(self.key("res", invocation_id))
+        if not mapping:
+            return None
+        created = json.loads(mapping.get("created_at", "null"))
+        return ResultRecord(
+            invocation_id=invocation_id,
+            payload=base64.b64decode(mapping["payload"]),
+            format=mapping["format"],
+            result_type=mapping["result_type"],
+            created_at=from_epoch(created) if created else None,
+            expires_at=None,
+        )
+
+    async def delete_result(self, invocation_id: str) -> None:
+        await self.client.delete(self.key("res", invocation_id))
+
+    async def purge_expired(self, now: datetime) -> int:
+        return 0  # Redis TTL handles expiry
+
+
+# ====================================================================== #
+# Coordination
+# ====================================================================== #
+class RedisCoordination(_RedisBase):
+    """Distributed locks (with fencing), counters and lease sets on Redis."""
+
+    def capabilities(self) -> dict[str, Any]:
+        return {"distributed": True}
+
+    async def acquire_lock(
+        self, key: str, *, owner: str, ttl: float, now: datetime
+    ) -> Any | None:
+        lock_key = self.key("lock", key)
+        result = await self._eval(_LUA_LOCK_ACQUIRE, 1, lock_key, owner, int(ttl * 1000))
+        if not result:
+            return None
+        from taskflow.backends.base import FenceToken
+
+        return FenceToken(
+            key=key,
+            owner=owner,
+            fence=int(result),
+            expires_at=to_utc(now) + timedelta(seconds=ttl),
+        )
+
+    async def release_lock(self, key: str, *, owner: str, fence: int) -> bool:
+        lock_key = self.key("lock", key)
+        result = await self._eval(_LUA_LOCK_OP, 1, lock_key, f"{owner}:{fence}", "release", 0)
+        return bool(int(result or 0))
+
+    async def renew_lock(
+        self, key: str, *, owner: str, fence: int, ttl: float, now: datetime
+    ) -> datetime | None:
+        lock_key = self.key("lock", key)
+        result = await self._eval(
+            _LUA_LOCK_OP, 1, lock_key, f"{owner}:{fence}", "renew", int(ttl * 1000)
+        )
+        if not result:
+            return None
+        return to_utc(now) + timedelta(seconds=ttl)
+
+    async def incr_window_counter(
+        self, key: str, *, window: float, now: datetime, amount: int = 1
+    ) -> int:
+        bucket = int(to_utc(now).timestamp() // window)
+        counter_key = self.key("ctr", key, str(bucket))
+        result = await self._eval(
+            _LUA_COUNTER, 1, counter_key, amount, int(window * 1000)
+        )
+        return int(result)
+
+    async def record_and_count(
+        self, key: str, *, window: float, now: datetime, limit_hint: int = 0
+    ) -> int:
+        events_key = self.key("events", key)
+        now_ts = to_utc(now).timestamp()
+        member = f"{now_ts}:{uuid.uuid4().hex[:8]}"
+        pipe = self.client.pipeline(transaction=True)
+        pipe.zremrangebyscore(events_key, "-inf", now_ts - window)
+        pipe.zadd(events_key, {member: now_ts})
+        pipe.zcard(events_key)
+        pipe.expire(events_key, int(window) + 1)
+        results = await pipe.execute()
+        return int(results[2])
+
+    async def token_bucket_take(
+        self, key: str, *, capacity: int, refill_rate: float, now: datetime, cost: int = 1
+    ) -> tuple[bool, float]:
+        bucket_key = self.key("bucket", key)
+        result = await self._eval(
+            _LUA_TOKEN_BUCKET, 1, bucket_key, capacity, refill_rate, to_utc(now).timestamp(), cost
+        )
+        return bool(int(result[0])), float(result[1])
+
+    async def lease_set_add(self, key: str, member: str, *, ttl: float, now: datetime) -> bool:
+        set_key = self.key("lset", key)
+        now_ts = to_utc(now).timestamp()
+        result = await self._eval(
+            _LUA_LEASE_SET_ADD, 1, set_key, member, now_ts, now_ts + ttl
+        )
+        await self.client.expire(set_key, int(ttl) + 1)
+        return bool(int(result or 0))
+
+    async def lease_set_remove(self, key: str, member: str) -> bool:
+        return bool(await self.client.zrem(self.key("lset", key), member))
+
+    async def lease_set_count(self, key: str, *, now: datetime) -> int:
+        set_key = self.key("lset", key)
+        await self.client.zremrangebyscore(set_key, "-inf", to_utc(now).timestamp())
+        return int(await self.client.zcard(set_key))
+
+    async def lease_set_has(self, key: str, member: str, *, now: datetime) -> bool:
+        score = await self.client.zscore(self.key("lset", key), member)
+        return score is not None and float(score) > to_utc(now).timestamp()
+
+    async def cleanup(self, *, now: datetime) -> dict[str, int]:
+        return {"redis": 0}
+
+

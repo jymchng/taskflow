@@ -1,0 +1,477 @@
+"""The scheduling engine: evaluates schedules and drives due fires.
+
+The engine is a periodic loop (``tick``):
+
+1. renew optional leadership, claim due schedules (atomic per schedule);
+2. resolve each schedule's fires with its misfire policy and dispatch them;
+3. advance schedule state and release claims;
+4. drain the transactional outbox (when the persistence backend supports it);
+5. periodically: recover expired queue leases, requeue lost claims, mark lost
+   workers, run backend cleanup.
+
+Every tick is failure-isolated: an exception in one schedule or subsystem is
+logged and the loop continues. Multiple engine instances may run concurrently
+against shared storage without duplicate dispatches (see coordinator.py).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from typing import Any
+
+from taskflow._utils import new_id, to_utc, utcnow
+from taskflow.clock import Clock
+from taskflow.core.invocation import TaskInvocation
+from taskflow.core.messages import Headers, TaskMessage
+from taskflow.core.states import ScheduleStatus, TaskState
+from taskflow.events.events import ScheduleFired, WorkerLost
+from taskflow.persistence.protocols import InvocationFilter
+from taskflow.scheduler.event_trigger import event_type_matches
+from taskflow.scheduler.misfires import MisfirePolicy, resolve_misfires
+from taskflow.scheduler.triggers import build_trigger
+
+logger = logging.getLogger("taskflow.engine")
+
+__all__ = ["SchedulerEngine"]
+
+# Invocation statuses that count as "an execution is active" for overlap policies.
+_OVERLAP_ACTIVE = frozenset({
+    TaskState.PENDING,
+    TaskState.SCHEDULED,
+    TaskState.QUEUED,
+    TaskState.CLAIMED,
+    TaskState.RUNNING,
+    TaskState.RETRYING,
+})
+
+
+class SchedulerEngine:
+    """Periodic schedule evaluation loop."""
+
+    def __init__(
+        self,
+        *,
+        persistence: Any,
+        queue: Any,
+        dispatcher: Any,
+        coordinator: Any,
+        submit: Callable[[TaskInvocation, TaskMessage], Awaitable[None]],
+        events: Any | None = None,
+        clock: Clock | None = None,
+        cancel: Callable[[str], Awaitable[bool]] | None = None,
+        tick_interval: float = 1.0,
+        misfire_grace_seconds: float = 60.0,
+        catchup_limit: int = 50,
+        claim_limit: int = 100,
+        queue_recovery_interval: float = 5.0,
+        cleanup_interval: float = 60.0,
+        worker_heartbeat_timeout: float = 120.0,
+        event_schedule_refresh_interval: float = 5.0,
+        default_misfire_policy: MisfirePolicy | str = MisfirePolicy.FIRE_ONCE,
+    ) -> None:
+        if tick_interval <= 0:
+            raise ValueError("tick_interval must be positive")
+        self._persistence = persistence
+        self._queue = queue
+        self._dispatcher = dispatcher
+        self._coordinator = coordinator
+        self._submit = submit
+        self._events = events
+        self._clock = clock
+        self._cancel = cancel
+        self._tick_interval = tick_interval
+        self._grace = misfire_grace_seconds
+        self._catchup_limit = catchup_limit
+        self._claim_limit = claim_limit
+        self._queue_recovery_interval = queue_recovery_interval
+        self._cleanup_interval = cleanup_interval
+        self._heartbeat_timeout = worker_heartbeat_timeout
+        self._event_refresh_interval = event_schedule_refresh_interval
+        self._default_policy = MisfirePolicy(default_misfire_policy)
+        self._task: asyncio.Task[None] | None = None
+        self._stop = asyncio.Event()
+        # Event-driven schedules cache (SCH/PRD 4.1 EventTrigger).
+        self._event_schedules: dict[str, tuple[str, Any]] = {}  # id -> (event_type, record)
+        self._last_event_refresh = 0.0
+        # observability counters
+        self.ticks = 0
+        self.fires_dispatched = 0
+        self.schedules_processed = 0
+        self.leases_recovered = 0
+        self.lost_workers_detected = 0
+        self.misfires = 0
+        self.overlap_deferrals = 0
+        self.overlap_skips = 0
+        self.stale_revisions = 0
+
+    # ------------------------------------------------------------------ #
+    async def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._stop.clear()
+        self._task = asyncio.create_task(self._run(), name="taskflow-scheduler-engine")
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=10.0)
+            self._task = None
+        with contextlib.suppress(Exception):
+            await self._coordinator.shutdown()
+
+    # ------------------------------------------------------------------ #
+    async def _run(self) -> None:
+        last_queue_recovery = 0.0
+        last_cleanup = 0.0
+        while not self._stop.is_set():
+            try:
+                now = await self._now()
+                leading = await self._coordinator.renew_leadership(now)
+                if leading:
+                    await self._process_schedules(now)
+                await self._dispatcher.drain_outbox()
+                self.ticks += 1
+
+                now_monotonic = time.monotonic()
+                if now_monotonic - last_queue_recovery >= self._queue_recovery_interval:
+                    last_queue_recovery = now_monotonic
+                    await self._recover_delivery_state(now)
+                if now_monotonic - last_cleanup >= self._cleanup_interval:
+                    last_cleanup = now_monotonic
+                    await self._run_cleanup(now)
+                if now_monotonic - self._last_event_refresh >= self._event_refresh_interval:
+                    self._last_event_refresh = now_monotonic
+                    await self._refresh_event_schedules()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("scheduler engine tick failed; continuing")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=self._tick_interval)
+
+    async def _now(self) -> datetime:
+        """Clock authority: injected clock wins; otherwise the backend clock."""
+        if self._clock is not None:
+            return self._clock.now()
+        return await self._persistence.now()
+
+    async def _process_schedules(self, now: datetime) -> None:
+        claimed = await self._coordinator.claim_due(now, limit=self._claim_limit)
+        for schedule in claimed:
+            try:
+                await self._fire_schedule(schedule, now)
+                self.schedules_processed += 1
+            except Exception:
+                logger.exception(
+                    "failed to process schedule %s (%s); claim will expire and retry",
+                    schedule.id,
+                    schedule.task_name,
+                )
+
+    async def _fire_schedule(self, schedule: Any, now: datetime) -> None:
+        trigger = build_trigger(schedule.trigger, default_timezone=schedule.timezone)
+        anchor = schedule.start_at or schedule.created_at or now
+        policy = MisfirePolicy(schedule.misfire_policy or self._default_policy.value)
+        decision = resolve_misfires(
+            trigger,
+            last_run=schedule.last_run_at,
+            now=now,
+            grace_seconds=self._grace,
+            policy=policy,
+            catchup_limit=self._catchup_limit,
+            anchor=to_utc(anchor),
+        )
+        claimed_revision = schedule.revision
+
+        fires = decision.fire_times
+        # Overlap policies (PRD 4.6): consult active executions of this
+        # schedule before dispatching.
+        if fires and schedule.overlap_policy not in (None, "", "allow"):
+            action = await self._resolve_overlap(schedule, policy_value=schedule.overlap_policy)
+            if action == "defer":
+                # Re-claim next tick without advancing: the due fire stays due.
+                await self._coordinator.release(
+                    schedule.id,
+                    next_run_at=schedule.next_run_at or now,
+                    run_count=schedule.run_count,
+                    last_run_at=schedule.last_run_at or now,
+                )
+                self.overlap_deferrals += 1
+                return
+            if action == "skip":
+                await self._release_advanced(schedule, trigger, decision, fires, anchor, claimed_revision, now, completed=None)
+                self.overlap_skips += 1
+                return
+
+        last_fire = max((to_utc(f) for f in fires), default=schedule.last_run_at)
+        existing_invocation = None
+        pre_created_id = (schedule.options or {}).get("invocation_id")
+        if pre_created_id:
+            existing_invocation = await self._persistence.get_invocation(pre_created_id)
+        for fire_time in fires:
+            invocation, message = await self._build_fire(schedule, fire_time, existing_invocation)
+            await self._submit(invocation, message)
+            self.fires_dispatched += 1
+            if self._events is not None:
+                self._events.emit(
+                    ScheduleFired(
+                        schedule_id=schedule.id,
+                        task_name=schedule.task_name,
+                        fire_time=fire_time,
+                        invocation_id=invocation.id,
+                    )
+                )
+
+        run_count = schedule.run_count + len(fires)
+        next_run = decision.next_after
+        if next_run is None:
+            next_run = trigger.next_fire_time(after=now, anchor=to_utc(anchor), last_fire=last_fire)
+        status: ScheduleStatus | None = None
+        if next_run is None:
+            status = ScheduleStatus.COMPLETED
+        if schedule.max_runs is not None and run_count >= schedule.max_runs:
+            status = ScheduleStatus.COMPLETED
+        if schedule.end_at is not None and next_run is not None and to_utc(next_run) > to_utc(schedule.end_at):
+            status = ScheduleStatus.COMPLETED
+
+        released = await self._coordinator.release(
+            schedule.id,
+            next_run_at=next_run or now,
+            run_count=run_count,
+            last_run_at=last_fire or now,
+            status=status,
+            expected_revision=claimed_revision,
+        )
+        if not released:
+            # The schedule changed while we processed it (pause/update/…):
+            # our advancement is stale and was discarded by the backend (SCH-005).
+            self.stale_revisions += 1
+            logger.info(
+                "schedule %s changed during processing; discarded stale advancement",
+                schedule.id,
+            )
+        if decision.skipped_count:
+            self.misfires += decision.skipped_count
+            logger.info(
+                "schedule %s skipped %d missed fire(s) (policy=%s)",
+                schedule.id,
+                decision.skipped_count,
+                policy.value,
+            )
+
+    async def _release_advanced(
+        self, schedule: Any, trigger: Any, decision: Any, fires: list, anchor: Any,
+        claimed_revision: int, now: datetime, completed: Any,
+    ) -> None:
+        """Release the claim advancing the schedule WITHOUT dispatching fires."""
+        next_run = decision.next_after or trigger.next_fire_time(
+            after=now, anchor=to_utc(anchor), last_fire=max((to_utc(f) for f in fires), default=None)
+        )
+        await self._coordinator.release(
+            schedule.id,
+            next_run_at=next_run or now,
+            run_count=schedule.run_count + len(fires),
+            last_run_at=max((to_utc(f) for f in fires), default=schedule.last_run_at) or now,
+            status=completed,
+            expected_revision=claimed_revision,
+        )
+
+    async def _resolve_overlap(self, schedule: Any, *, policy_value: str) -> str:
+        """Decide how an overlap-policy-constrained fire should proceed.
+
+        Returns "dispatch" | "defer" | "skip".
+        """
+        page = await self._persistence.list_invocations(
+            InvocationFilter(schedule_id=schedule.id), limit=50
+        )
+        active = [inv for inv in page.items if inv.status in _OVERLAP_ACTIVE]
+        policy = (policy_value or "allow").lower()
+        if not active:
+            return "dispatch"
+        if policy == "forbid":
+            return "skip"
+        if policy == "queue":
+            return "defer"
+        if policy == "coalesce":
+            # The pending occurrence merges into the active execution: no new
+            # dispatch now (misfire policies batch several missed fires).
+            return "skip"
+        if policy == "replace":
+            for inv in active:
+                if self._cancel is not None:
+                    with contextlib.suppress(Exception):
+                        await self._cancel(inv.id)
+            return "dispatch"
+        logger.warning("unknown overlap policy %r for schedule %s; treating as allow", policy_value, schedule.id)
+        return "dispatch"
+
+    async def _refresh_event_schedules(self) -> None:
+        """Refresh the cache of event-triggered schedules (they are never
+        time-claimed; the event stream drives them)."""
+        page = await self._persistence.list_schedules(status=ScheduleStatus.ACTIVE, limit=500)
+        found: dict[str, tuple[str, Any]] = {}
+        for record in page.items:
+            if (record.trigger or {}).get("type") == "event":
+                event_type = str(record.trigger.get("event_type", ""))
+                if event_type:
+                    found[record.id] = (event_type, record)
+        self._event_schedules = found
+
+    async def handle_application_event(self, event_type: str) -> int:
+        """Fire event-triggered schedules matching *event_type*.
+
+        Called by the application event engine; returns the number of
+        schedules fired. Runs synchronously with respect to the caller's
+        event dispatch (schedules follow their overlap/misfire settings).
+        """
+        fired = 0
+        for schedule_id, (pattern, _record) in list(self._event_schedules.items()):
+            if not event_type_matches(pattern, event_type):
+                continue
+            fresh = await self._persistence.get_schedule(schedule_id)
+            if fresh is None or fresh.status is not ScheduleStatus.ACTIVE:
+                continue
+            try:
+                await self._fire_event_schedule(fresh)
+                fired += 1
+            except Exception:
+                logger.exception("event-triggered schedule %s failed to fire", schedule_id)
+        return fired
+
+    async def _fire_event_schedule(self, schedule: Any) -> None:
+        now = await self._now()
+        fire_time = now
+        claimed_revision = schedule.revision
+        invocation, message = await self._build_fire(schedule, fire_time, None)
+        await self._submit(invocation, message)
+        self.fires_dispatched += 1
+        run_count = schedule.run_count + 1
+        released = await self._coordinator.release(
+            schedule.id,
+            next_run_at=None,  # event schedules stay event-driven, never time-claimed
+            run_count=run_count,
+            last_run_at=fire_time,
+            status=None,
+            expected_revision=claimed_revision,
+        )
+        if not released:
+            self.stale_revisions += 1
+        if self._events is not None:
+            self._events.emit(
+                ScheduleFired(
+                    schedule_id=schedule.id,
+                    task_name=schedule.task_name,
+                    fire_time=fire_time,
+                    invocation_id=invocation.id,
+                )
+            )
+
+    async def preview_schedule(self, schedule: Any, *, occurrences: int = 5) -> list[datetime]:
+        """Compute upcoming fire times for a schedule without dispatching (SCH-009)."""
+        trigger = build_trigger(schedule.trigger, default_timezone=schedule.timezone)
+        anchor = schedule.start_at or schedule.created_at or await self._now()
+        now = await self._now()
+        cursor = max(to_utc(now), to_utc(anchor))
+        out: list[datetime] = []
+        for _ in range(occurrences):
+            nxt = trigger.next_fire_time(after=cursor, anchor=to_utc(anchor), last_fire=schedule.last_run_at)
+            if nxt is None:
+                break
+            out.append(to_utc(nxt))
+            cursor = to_utc(nxt)
+        return out
+
+    async def _build_fire(
+        self, schedule: Any, fire_time: datetime, existing_invocation: Any = None
+    ) -> tuple[TaskInvocation, TaskMessage]:
+
+        if existing_invocation is not None:
+            # schedule_once/enqueue_at pre-created the invocation record; reuse it
+            invocation = existing_invocation.copy_with(status=TaskState.QUEUED, scheduled_at=to_utc(fire_time))
+            await self._persistence.update_invocation_fields(
+                invocation.id, {"worker_id": None}
+            )
+            message = TaskMessage(
+                id=new_id("msg"),
+                invocation_id=invocation.id,
+                task_name=invocation.task_name,
+                queue=invocation.queue,
+                priority=invocation.priority,
+                attempt=0,
+                headers=dict(invocation.headers),
+                ready_at=to_utc(fire_time) if to_utc(fire_time) > utcnow() else None,
+                created_at=utcnow(),
+            )
+            return invocation, message
+        invocation_id = new_id("inv")
+        invocation = TaskInvocation(
+            id=invocation_id,
+            task_name=schedule.task_name,
+            args=tuple(schedule.args or ()),
+            kwargs=dict(schedule.kwargs or {}),
+            queue=schedule.queue,
+            priority=schedule.priority,
+            status=TaskState.QUEUED,
+            created_at=utcnow(),
+            scheduled_at=to_utc(fire_time),
+            correlation_id=schedule.correlation_id,
+            tenant=getattr(schedule, "tenant", None),
+            tags=tuple(schedule.tags or ()),
+            workflow_id=None,
+            schedule_id=schedule.id,
+            scheduled_fire_time=to_utc(fire_time),
+            headers={Headers.SCHEMA_VERSION: "1"},
+        )
+        message = TaskMessage(
+            id=new_id("msg"),
+            invocation_id=invocation_id,
+            task_name=schedule.task_name,
+            queue=invocation.queue,
+            priority=invocation.priority,
+            attempt=0,
+            headers=dict(invocation.headers),
+            ready_at=to_utc(fire_time) if to_utc(fire_time) > utcnow() else None,
+            created_at=utcnow(),
+        )
+        return invocation, message
+
+    # ------------------------------------------------------------------ #
+    async def _recover_delivery_state(self, now: datetime) -> None:
+        try:
+            self.leases_recovered += await self._queue.recover_expired()
+        except Exception:
+            logger.exception("queue lease recovery failed; continuing")
+        try:
+            lost = await self._persistence.requeue_expired_claims(now=now, lease_seconds=0)
+            if lost:
+                logger.warning("marked %d execution(s) as LOST and requeued them", len(lost))
+        except Exception:
+            logger.exception("expired-claim requeue failed; continuing")
+        try:
+            lost_workers = await self._persistence.find_lost_workers(
+                heartbeat_timeout=self._heartbeat_timeout, now=now
+            )
+            if lost_workers and self._events is not None:
+                self.lost_workers_detected += len(lost_workers)
+                for worker in lost_workers:
+                    self._events.emit(
+                        WorkerLost(worker_id=worker.id, last_heartbeat=worker.last_heartbeat)
+                    )
+        except Exception:
+            logger.exception("lost worker detection failed; continuing")
+
+    async def _run_cleanup(self, now: datetime) -> None:
+        try:
+            await self._persistence.cleanup(now=now)
+        except Exception:
+            logger.debug("persistence cleanup failed; continuing", exc_info=True)
+        coordination = getattr(self._coordinator, "_coordination", None)
+        if coordination is not None:
+            with contextlib.suppress(Exception):
+                await coordination.cleanup(now=now)

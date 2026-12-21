@@ -1,0 +1,222 @@
+"""Integration: workflow saga, node retry, map fan-out, versioning, graph
+visualization (PRD 6 / WF-001..009)."""
+
+from __future__ import annotations
+
+import pytest
+
+from taskflow import Step, Workflow
+
+
+@pytest.mark.integration
+async def test_saga_compensation_runs_in_reverse_order(memory_sandbox) -> None:
+    """WF-007: compensations persist, run in reverse, and the workflow settles failed."""
+    scheduler = memory_sandbox.scheduler
+    order: list[str] = []
+
+    @scheduler.task()
+    async def reserve_inventory() -> str:
+        order.append("reserve")
+        return "reserved"
+
+    @scheduler.task()
+    async def charge_payment(prev: str) -> str:
+        order.append("charge")
+        return "charged"
+
+    @scheduler.task()
+    async def create_shipment(prev: str) -> str:
+        order.append("ship")
+        raise RuntimeError("shipment provider down")
+
+    @scheduler.task()
+    async def refund_payment() -> str:
+        order.append("refund")
+        return "refunded"
+
+    @scheduler.task()
+    async def release_inventory() -> str:
+        order.append("release")
+        return "released"
+
+    workflow = Workflow(
+        name="order_saga",
+        version=1,
+        steps=[
+            Step(task=reserve_inventory, name="reserve", compensation=release_inventory),
+            Step(task=charge_payment, name="charge", compensation=refund_payment),
+            Step(task=create_shipment, name="ship"),
+        ],
+    )
+    handle = await scheduler.run_workflow(workflow)
+    state = await handle.wait(timeout=15, poll=0.05)
+    assert state["status"] == "failed"
+    steps = state["state"]["steps"]
+    # Compensations ran in strict reverse completion order: charge then reserve.
+    assert order == ["reserve", "charge", "ship", "refund", "release"]
+    assert steps["charge"]["compensation"]["status"] == "compensated"
+    assert steps["reserve"]["compensation"]["status"] == "compensated"
+    assert state["state"]["compensated"] is True
+    # Persisted compensation plan is inspectable.
+    assert state["state"]["failed_by"] == ["ship"]
+
+
+@pytest.mark.integration
+async def test_saga_compensation_failure_is_recorded(memory_sandbox) -> None:
+    scheduler = memory_sandbox.scheduler
+
+    @scheduler.task()
+    async def do_thing() -> str:
+        return "ok"
+
+    @scheduler.task()
+    async def later_fails(prev: str) -> str:
+        raise RuntimeError("no way")
+
+    @scheduler.task()
+    async def broken_undo() -> str:
+        raise RuntimeError("undo broken")
+
+    workflow = Workflow(
+        steps=[
+            Step(task=do_thing, name="good", compensation=broken_undo),
+            Step(task=later_fails, name="bad"),
+        ],
+    )
+    handle = await scheduler.run_workflow(workflow)
+    state = await handle.wait(timeout=15, poll=0.05)
+    assert state["status"] == "failed"
+    assert state["state"]["compensated"] is False  # compensation itself failed
+    steps = state["state"]["steps"]
+    assert steps["good"]["compensation"]["status"] == "compensation_failed"
+
+
+@pytest.mark.integration
+async def test_retry_workflow_resumes_from_failed_nodes(memory_sandbox) -> None:
+    """WF-004: failed nodes retry; succeeded nodes do not re-execute."""
+    scheduler = memory_sandbox.scheduler
+    runs: dict[str, int] = {"first": 0, "flaky": 0, "final": 0}
+
+    @scheduler.task()
+    async def first() -> str:
+        runs["first"] += 1
+        return "first-ok"
+
+    @scheduler.task()
+    async def flaky(prev: str) -> str:
+        runs["flaky"] += 1
+        if runs["flaky"] == 1:
+            raise RuntimeError("transient")
+        return "flaky-ok"
+
+    @scheduler.task()
+    async def final(prev: str) -> str:
+        runs["final"] += 1
+        return "final-ok"
+
+    workflow = Workflow(
+        steps=[
+            Step(task=first, name="first"),
+            Step(task=flaky, name="flaky"),
+            Step(task=final, name="final"),
+        ],
+    )
+    handle = await scheduler.run_workflow(workflow)
+    state = await handle.wait(timeout=15, poll=0.05)
+    assert state["status"] == "failed"
+
+    retried = await scheduler.retry_workflow(handle.id)
+    assert retried is True
+    state = await handle.wait(timeout=15, poll=0.05)
+    assert state["status"] == "completed"
+    # first ran exactly once; flaky and final ran once more each.
+    assert runs == {"first": 1, "flaky": 2, "final": 1}
+
+
+@pytest.mark.integration
+async def test_map_step_fans_out_and_in(memory_sandbox) -> None:
+    scheduler = memory_sandbox.scheduler
+    processed: list[int] = []
+
+    @scheduler.task()
+    async def square(x: int) -> int:
+        processed.append(x)
+        return x * x
+
+    workflow = Workflow(
+        steps=[
+            Step(task=square, name="squares", map_over=[1, 2, 3, 4]),
+        ],
+    )
+    handle = await scheduler.run_workflow(workflow)
+    state = await handle.wait(timeout=15, poll=0.05)
+    assert state["status"] == "completed"
+    steps = state["state"]["steps"]
+    assert steps["squares"]["status"] == "succeeded"
+    fanout = steps["squares"]["fanout"]
+    assert len(fanout) == 4
+    assert sorted(m["status"] for m in fanout) == ["succeeded"] * 4
+    assert sorted(processed) == [1, 2, 3, 4]
+
+
+@pytest.mark.integration
+async def test_workflow_version_recorded_on_execution(memory_sandbox) -> None:
+    """WF-008: every execution records the definition version."""
+    scheduler = memory_sandbox.scheduler
+
+    @scheduler.task()
+    async def trivial() -> str:
+        return "ok"
+
+    workflow = Workflow(name="versioned", version=3, steps=[Step(task=trivial)])
+    handle = await scheduler.run_workflow(workflow)
+    await handle.wait(timeout=10, poll=0.05)
+    document = await scheduler.get_workflow(handle.id)
+    assert document["definition"]["version"] == 3
+
+
+@pytest.mark.integration
+async def test_workflow_graph_reflects_state(memory_sandbox) -> None:
+    scheduler = memory_sandbox.scheduler
+
+    @scheduler.task()
+    async def alpha() -> str:
+        return "a"
+
+    @scheduler.task()
+    async def beta(prev: str) -> str:
+        return "b"
+
+    workflow = Workflow(
+        steps=[
+            Step(task=alpha, name="alpha"),
+            Step(task=beta, name="beta", depends_on=("alpha",)),
+        ],
+    )
+    handle = await scheduler.run_workflow(workflow)
+    await handle.wait(timeout=10, poll=0.05)
+    graph = await scheduler.workflow_graph(handle.id)
+    assert graph is not None
+    assert graph["name"] == "workflow"
+    assert graph["status"] == "completed"
+    node_names = {node["name"] for node in graph["nodes"]}
+    assert node_names == {"alpha", "beta"}
+    edges = {(edge["from"], edge["to"]) for edge in graph["edges"]}
+    assert edges == {("alpha", "beta")}
+
+
+@pytest.mark.integration
+async def test_workflow_cycle_detection_still_enforced() -> None:
+    with pytest.raises(Exception, match="cycle"):
+        Workflow(
+            steps=[
+                Step(task=lambda: None, name="a", depends_on=("b",)),
+                Step(task=lambda: None, name="b", depends_on=("a",)),
+            ],
+        )
+
+
+@pytest.mark.integration
+async def test_workflow_step_without_task_rejected() -> None:
+    with pytest.raises(Exception, match="no task"):
+        Workflow(steps=[Step(name="empty")])

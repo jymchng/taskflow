@@ -1,0 +1,61 @@
+# Development: testing
+
+## Commands
+
+```bash
+pip install -e ".[dev]"
+pytest                     # everything (unit, integration, contract, reliability)
+pytest tests/unit -q       # fast loop
+pytest -m perf -s          # benchmarks (recorded, not asserted)
+pytest --cov=src/taskflow --cov-report=term
+```
+
+## Suite layout
+
+| Directory | Scope | Runtime |
+|---|---|---|
+| `tests/unit/` | subsystems in isolation (states, decorators, registry, serialization, cron, interval, calendar, misfires, retry, routing, middleware, events, executors, config, limits, context) | seconds |
+| `tests/integration/` | real component combinations: memory/SQLite end-to-end, scheduling, retries/timeouts, cancellation, workflows, admin APIs | ~20s |
+| `tests/contract/` | backend conformance suites, parametrized over memory/sqlite/redis(fakeredis) | ~10s |
+| `tests/reliability/` | failure injection: abandoned claims, duplicate delivery, stale ownership, lease expiry, dual schedulers, shutdown under load | ~10s |
+| `tests/performance/` | benchmarks marked `perf`; print numbers, sanity floors only | ~3s |
+| `tests/fixtures/helpers.py` | `Sandbox` (scheduler+worker lifecycle), `fast_config` | — |
+
+## Optional live services
+
+```bash
+TASKFLOW_TEST_REDIS_URL=redis://localhost:6379/0 pytest -m redis
+TASKFLOW_TEST_POSTGRES_URL=postgresql://... pytest -m postgres
+```
+
+Without them, Redis contract tests run against `fakeredis` (with Lua via
+lupa); PostgreSQL tests skip and are documented as not executed in
+`DELIVERY.md`.
+
+## Writing tests
+
+- Failure-path tests live in `tests/reliability/` and must come with the fix
+  for the behaviour they pin.
+- Never assert wall-clock throughput as a hard threshold (CI variance);
+  benchmarks record and print, with only sanity floors.
+- Use `Sandbox` for end-to-end tests; prefer `wait_for(predicate)` over sleeps.
+
+# Development: releasing
+
+1. `main` is green: `ruff`, `mypy`, `pytest`.
+2. Bump version in `src/taskflow/__init__.py` (semver), update CHANGELOG.
+3. `python -m build` → verify sdist/wheel; `twine check dist/*`.
+4. Tag `vX.Y.Z`, draft GitHub release with CHANGELOG notes.
+5. `pip publish`/`twine upload` to PyPI; confirm `pip install taskflow==X.Y.Z`
+   in a clean venv and run the examples.
+6. Regenerate docs if API changed; update `docs/api/index.md`.
+
+## Compatibility rules between releases
+
+- Public API (docs/api/index.md) follows semver; deprecations warn for one
+  minor release.
+- The persisted SQLite/PostgreSQL schema is versioned (`user_version`,
+  `tf_*` tables); migrations must be additive and tested against the previous
+  release's databases.
+- The queue message envelope (`schema_version` header) is versioned for
+  forward compatibility.
