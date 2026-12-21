@@ -171,3 +171,29 @@ Every mutation bumps the schedule's `revision`. The engine validates the
 revision it claimed before releasing; if the schedule changed in between
 (paused, updated), the stale advancement is discarded and the change wins.
 The contract suite covers the race explicitly.
+
+### Engine tuning and introspection
+
+Two `SchedulerConfig` fields (also `TASKFLOW_*` environment variables or TOML
+keys) tune the engine loop:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `tick_interval` | `1.0` | Seconds to wait between ticks (also the sleep when idle). |
+| `dispatch_batch_size` | `100` | Maximum due schedules claimed and processed per tick. |
+
+Both are validated eagerly: a non-positive value raises
+`ConfigurationError` at `Scheduler(...)` construction, never at first use.
+
+```python
+stats = await scheduler.get_engine_stats()   # None when the engine is disabled
+# {"ticks": 42, "due_schedules": 7, "fires_dispatched": 7, "late_fires": 2,
+#  "skipped_by_reason": {"misfire:fire_once": 1}, "tick_timing_ms": {...}, ...}
+report = await scheduler.health()             # includes report["engine"]
+```
+
+The engine also emits exactly one structured log line per tick with its
+duration and dispatch outcome (idle ticks at `DEBUG`, active ticks at `INFO`).
+The web console exposes the same data at `GET /api/scheduler` and a per-
+schedule preview at `GET /api/scheduler/next-runs` (see
+[web-console.md](../web-console.md)).

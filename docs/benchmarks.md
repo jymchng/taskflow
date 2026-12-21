@@ -21,6 +21,22 @@ them (PRD 22.4: do not optimize from synthetic numbers alone).
 | SQLite enqueue (WAL, transactional outbox write) | ~10,500 msg/s |
 | Memory worker claim+execute+ack (trivial task) | ~4,150 tasks/s |
 
+## Scheduler tick regression check
+
+`tests/test_scheduler_tick_regression.py` reuses the scheduler tick harness
+(`tests/performance/scheduler_bench.py`, extracted from the #13 optimization)
+as a pass/fail guard. It builds 1,000 schedules (400 cron across four
+timezones, 300 interval, 300 one-shot), runs 3 warm-up ticks and 10 measured
+ticks on a fake clock with memory backends, and asserts that the **median
+process CPU time per tick stays below 250 ms**.
+
+Why 250 ms: the 0.3.0 reference is ~5.5 ms CPU per tick, so the ceiling leaves
+~45x headroom. CPU time (not wall clock) is the metric because CI hosts are
+shared and heavily loaded; the ceiling only catches order-of-magnitude
+regressions (accidental O(n²), a lost trigger cache, a full table scan per
+fire), not scheduler noise. The test also asserts that fires were actually
+dispatched, so a "fast" no-op tick cannot pass.
+
 ## Interpretation notes
 
 - Enqueue numbers measure the full production path: argument serialization,

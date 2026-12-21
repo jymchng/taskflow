@@ -62,11 +62,17 @@ variable:
 | CORS origins (comma separated) | `TASKFLOW_WEBADMIN_CORS_ORIGINS` | none (same origin) |
 | Built SPA directory | `TASKFLOW_WEBADMIN_WEB_DIST` | none (API only) |
 | Scheduler tick interval | `TASKFLOW_WEBADMIN_TICK_INTERVAL` | `1.0` |
+| Dispatch batch size (schedules per tick) | `TASKFLOW_WEBADMIN_DISPATCH_BATCH_SIZE` | `100` |
 | Start the scheduler | `TASKFLOW_WEBADMIN_SCHEDULER` | `true` |
 | OpenAPI title | `TASKFLOW_WEBADMIN_TITLE` | `taskflow web console` |
 | API token for submissions | `TASKFLOW_WEBADMIN_API_TOKEN` | none (open access) |
 
 The data directory and database parent are created on startup.
+
+`tick_interval` (seconds between scheduler ticks) and `dispatch_batch_size`
+(due schedules claimed per tick) are validated when the service starts: both
+must be positive integers/floats, otherwise `Settings(...)`/the process raises
+before serving traffic.
 
 ## Running
 
@@ -135,6 +141,8 @@ OpenAPI document: `/api/openapi.json`.
 | GET | `/api/submissions?status=&task=&limit=` | Recent submissions, newest first |
 | GET | `/api/submissions/{id}` | One submission with result/error and timestamps |
 | DELETE | `/api/submissions/{id}` | Cancel a pending submission |
+| GET | `/api/scheduler` | Engine counters, tick timing and effective tuning knobs |
+| GET | `/api/scheduler/next-runs?occurrences=&limit=` | Next N fire times per schedule (debug preview) |
 
 Collection endpoints return JSON arrays. `limit` is `1..500` (default `50`).
 
@@ -193,6 +201,91 @@ invented or dropped.
 }
 ```
 
+### Scheduler introspection
+
+`GET /api/scheduler` reports the engine's cumulative counters, per-tick timing
+and the tuning knobs in effect:
+
+```json
+{
+  "running": true,
+  "tick_interval": 1.0,
+  "dispatch_batch_size": 100,
+  "counters": {
+    "ticks": 42,
+    "ticks_failed": 0,
+    "due_schedules": 7,
+    "fires_dispatched": 7,
+    "schedules_processed": 7,
+    "late_fires": 2,
+    "misfires": 1,
+    "overlap_deferrals": 0,
+    "overlap_skips": 1,
+    "stale_revisions": 0,
+    "leases_recovered": 0,
+    "lost_workers_detected": 0,
+    "skipped_by_reason": {"misfire:fire_once": 1, "overlap:forbid": 1},
+    "late_by_policy": {"fire_once": 2}
+  },
+  "tick_timing": {"last_ms": 3.1, "avg_ms": 2.8, "max_ms": 9.4},
+  "last_tick": {
+    "at": "2026-12-21T17:30:00Z",
+    "duration_ms": 3.1,
+    "due": 1,
+    "dispatched": 1,
+    "skipped": 0,
+    "deferred": 0,
+    "stale": 0
+  }
+}
+```
+
+Counters are cumulative since the engine started. `skipped_by_reason` groups
+non-dispatched fires by cause (`misfire:<policy>`, `overlap:<policy>`,
+`overlap_defer:<policy>`, `stale_revision`) and `late_by_policy` counts fires
+dispatched after their fire time. When the scheduler is disabled, `counters`,
+`tick_timing` and `last_tick` are `null`.
+
+`GET /api/scheduler/next-runs` previews the next `occurrences` (1..50, default
+5) fire times of each schedule without dispatching anything, for the first
+`limit` schedules (1..500, default 50):
+
+```json
+{
+  "generated_at": "2026-12-21T17:30:00Z",
+  "occurrences": 3,
+  "schedules": [
+    {
+      "schedule_id": "sch_...",
+      "task_name": "ping",
+      "status": "active",
+      "next_fire_at": "2026-12-21T17:30:05Z",
+      "upcoming": ["2026-12-21T17:30:05Z", "2026-12-21T17:31:05Z", "2026-12-21T17:32:05Z"]
+    }
+  ]
+}
+```
+
+This is a debug view: completed schedules report no upcoming times, and a
+schedule whose persisted trigger cannot be evaluated is listed with an empty
+`upcoming` list (the failure is logged, never fatal to the whole request).
+Without a running scheduler it returns `409 scheduler_not_running`.
+
+#### Structured tick logs
+
+The engine writes exactly one structured line per tick, never one per task.
+Ticks that did work log at `INFO`; idle ticks log at `DEBUG`, so a quiet
+scheduler is silent at the default level:
+
+```
+scheduler tick #42 dispatched duration_ms=3.120 due=1 dispatched=1 skipped=0 deferred=0 stale=0
+```
+
+With `configure_logging(structured=True)` from `taskflow.observability` the
+same line carries a `scheduler_tick` object with `tick`, `outcome`
+(`idle|dispatched|deferred|skipped|error`), `duration_ms`, `due`, `dispatched`,
+`skipped`, `deferred`, `stale` and `failed`.
+
 ### Errors
 
 Every failure uses one envelope with an appropriate HTTP status:
@@ -204,7 +297,7 @@ Every failure uses one envelope with an appropriate HTTP status:
 | Status | Codes |
 |---|---|
 | 404 | `schedule_not_found`, `run_not_found`, `task_not_found`, `not_found` |
-| 409 | `task_not_registered` |
+| 409 | `task_not_registered`, `scheduler_not_running` |
 | 422 | `validation_error`, `unknown_task`, `invalid_trigger`, `invalid_status` |
 | 500 | `internal_error` |
 

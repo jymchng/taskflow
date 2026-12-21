@@ -10,10 +10,12 @@ from fastapi import status as http_status
 from taskflow.webadmin.auth import require_api_token
 from taskflow.webadmin.schemas import (
     HealthInfo,
+    NextRunsInfo,
     RunInfo,
     ScheduleCreate,
     ScheduleInfo,
     SchedulePatch,
+    SchedulerInfo,
     StatsInfo,
     SubmissionCreate,
     SubmissionInfo,
@@ -184,3 +186,19 @@ router.include_router(submissions_router)
 async def stats(service: ServiceDep) -> StatsInfo:
     """Schedule and run counters plus the upcoming fires."""
     return await service.stats()
+
+
+@router.get("/scheduler", response_model=SchedulerInfo, tags=["scheduler"])
+async def scheduler_info(service: ServiceDep) -> SchedulerInfo:
+    """Engine counters, tick timing and the effective tuning knobs."""
+    return await service.scheduler_info()
+
+
+@router.get("/scheduler/next-runs", response_model=NextRunsInfo, tags=["scheduler"])
+async def next_runs(
+    service: ServiceDep,
+    occurrences: int = Query(default=5, ge=1, le=50),
+    limit: int = Query(default=50, ge=1, le=500),
+) -> NextRunsInfo:
+    """Preview the next N fire times of every schedule (debug, no dispatch)."""
+    return await service.next_runs(occurrences=occurrences, limit=limit)

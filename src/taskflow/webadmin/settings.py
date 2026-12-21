@@ -3,20 +3,21 @@
 Every option can be set through a ``TASKFLOW_WEBADMIN_*`` environment variable
 or passed explicitly when constructing :class:`Settings` (tests do this).
 
-======================  ===============================  ==========================
-Setting                 Environment variable             Default
-======================  ===============================  ==========================
-data_dir                TASKFLOW_WEBADMIN_DATA_DIR        ``data``
-database_path           TASKFLOW_WEBADMIN_DATABASE        ``<data_dir>/taskflow.sqlite3``
-host                    TASKFLOW_WEBADMIN_HOST            ``127.0.0.1``
-port                    TASKFLOW_WEBADMIN_PORT            ``8000``
-cors_origins            TASKFLOW_WEBADMIN_CORS_ORIGINS     empty (same origin only)
-web_dist_dir            TASKFLOW_WEBADMIN_WEB_DIST        ``None`` (API only)
-tick_interval           TASKFLOW_WEBADMIN_TICK_INTERVAL    ``1.0``
-scheduler_enabled       TASKFLOW_WEBADMIN_SCHEDULER         ``true``
-title                   TASKFLOW_WEBADMIN_TITLE           ``taskflow web console``
-api_token               TASKFLOW_WEBADMIN_API_TOKEN        ``None`` (open access)
-======================  ===============================  ==========================
+=======================  =========================================  ==========================
+Setting                Environment variable                     Default
+=======================  =========================================  ==========================
+data_dir               TASKFLOW_WEBADMIN_DATA_DIR               ``data``
+database_path          TASKFLOW_WEBADMIN_DATABASE               ``<data_dir>/taskflow.sqlite3``
+host                   TASKFLOW_WEBADMIN_HOST                   ``127.0.0.1``
+port                   TASKFLOW_WEBADMIN_PORT                   ``8000``
+cors_origins           TASKFLOW_WEBADMIN_CORS_ORIGINS           empty (same origin only)
+web_dist_dir           TASKFLOW_WEBADMIN_WEB_DIST               ``None`` (API only)
+tick_interval          TASKFLOW_WEBADMIN_TICK_INTERVAL          ``1.0``
+dispatch_batch_size    TASKFLOW_WEBADMIN_DISPATCH_BATCH_SIZE    ``100``
+scheduler_enabled      TASKFLOW_WEBADMIN_SCHEDULER              ``true``
+title                  TASKFLOW_WEBADMIN_TITLE                  ``taskflow web console``
+api_token              TASKFLOW_WEBADMIN_API_TOKEN              ``None`` (open access)
+=======================  =========================================  ==========================
 
 ``api_token`` guards the remote submission endpoints. When it is unset the
 API stays open, matching the console's documented localhost default; set it
@@ -85,6 +86,7 @@ class Settings:
     cors_origins: tuple[str, ...] = field(default_factory=tuple)
     web_dist_dir: Path | None = None
     tick_interval: float = 1.0
+    dispatch_batch_size: int = 100
     scheduler_enabled: bool = True
     title: str = "taskflow web console"
     api_token: str | None = None
@@ -97,6 +99,12 @@ class Settings:
         if self.web_dist_dir is not None:
             object.__setattr__(self, "web_dist_dir", Path(self.web_dist_dir))
         object.__setattr__(self, "cors_origins", tuple(self.cors_origins))
+        if self.tick_interval <= 0:
+            raise ValueError(f"tick_interval must be positive, got {self.tick_interval!r}")
+        if self.dispatch_batch_size <= 0:
+            raise ValueError(
+                f"dispatch_batch_size must be positive, got {self.dispatch_batch_size!r}"
+            )
 
     @property
     def database(self) -> Path:
@@ -126,6 +134,7 @@ class Settings:
             cors_origins=origins,
             web_dist_dir=Path(dist) if dist else None,
             tick_interval=_env_float("TICK_INTERVAL", 1.0),
+            dispatch_batch_size=_env_int("DISPATCH_BATCH_SIZE", 100),
             scheduler_enabled=_env_bool("SCHEDULER", True),
             title=_env("TITLE") or "taskflow web console",
             api_token=_env("API_TOKEN"),

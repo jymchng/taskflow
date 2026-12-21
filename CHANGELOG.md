@@ -4,6 +4,25 @@ All notable changes to taskflow are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+
+- Scheduler engine introspection: per-tick timing and dispatch counters (due
+  schedules, dispatched runs, skipped/late by reason) through
+  `Scheduler.get_engine_stats()`, `Scheduler.health()` and the web console's
+  `GET /api/scheduler`; a per-schedule preview at
+  `GET /api/scheduler/next-runs`; exactly one structured log line per tick
+  with duration and outcome.
+- `SchedulerConfig.dispatch_batch_size` (default `100`) tunes how many due
+  schedules one tick claims. `tick_interval` and it are validated eagerly and
+  documented in `docs/guides/scheduling.md` and `docs/web-console.md`.
+
+### Performance
+
+- The #13 scheduler tick benchmark is reused as a regression test with a
+  documented 250 ms CPU-median ceiling (see `docs/benchmarks.md`).
+
 ## [0.3.0] - 2026-12-21
 
 Ergonomics and performance release. Strictly additive over 0.2.0: the full
