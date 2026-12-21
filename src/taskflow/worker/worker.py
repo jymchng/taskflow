@@ -653,7 +653,7 @@ class Worker:
         # *identical* deterministic failures must not loop forever, no matter
         # what the retry policy says.
         poison_hit = False
-        signature = _error_signature(exc)
+        signature = _failure_signature(definition, exc, scheduler.config)
         prev_signature = (invocation.headers or {}).get(Headers.POISON_SIGNATURE)
         prev_count = int((invocation.headers or {}).get(Headers.POISON_COUNT, 0) or 0)
         if signature == prev_signature:
@@ -1124,6 +1124,52 @@ def _error_signature(exc: BaseException) -> str:
     """
     digest = hashlib.sha256(f"{type(exc).__name__}:{exc}".encode("utf-8", "replace")).hexdigest()
     return f"{type(exc).__name__}:{digest[:16]}"
+
+
+# Poison signatures travel in message headers and persisted invocation
+# markers; keep them small no matter what a custom signature returns.
+_POISON_SIGNATURE_MAX_LENGTH = 64
+
+
+def _bounded_signature(value: object) -> str:
+    """Coerce a custom signature result into a bounded string.
+
+    Non-string values are coerced with ``str`` (a broken ``__str__`` yields a
+    placeholder instead of masking the task failure) and long values are
+    hashed so headers and persisted markers stay small.
+    """
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except Exception:  # a broken __str__ must not hide the failure
+        text = f"<unprintable {type(value).__name__}>"
+    if len(text) <= _POISON_SIGNATURE_MAX_LENGTH:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    return f"sha256:{digest[:32]}"
+
+
+def _failure_signature(definition: Any, exc: BaseException, config: Any) -> str:
+    """Resolve the poison-detection signature for *exc*.
+
+    Precedence: task-level ``poison_signature``, scheduler-level
+    ``poison_signature_default``, then the built-in type + message signature.
+    A custom signature that raises falls back to the built-in one so poison
+    bookkeeping can never mask the original task failure.
+    """
+    custom = getattr(definition, "poison_signature", None)
+    if custom is None:
+        custom = getattr(config, "poison_signature_default", None)
+    if custom is None:
+        return _error_signature(exc)
+    try:
+        return _bounded_signature(custom(exc))
+    except Exception:  # signature errors must not hide the failure
+        logger.warning(
+            "custom poison_signature for task %s raised; using the default signature",
+            getattr(definition, "name", "?"),
+            exc_info=True,
+        )
+        return _error_signature(exc)
 
 
 def _retry_policy(definition: Any) -> RetryPolicy:

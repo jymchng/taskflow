@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import tomllib
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -132,6 +133,10 @@ class SchedulerConfig:
     # Poison-message detection default (PRD 8.5): consecutive identical
     # failures before retries stop regardless of the retry policy.
     poison_threshold_default: int = 5
+    # Scheduler-wide failure signature (exception -> str) for poison detection,
+    # used when a task does not define its own. Programmatic only: callables
+    # cannot be expressed in config files or environment variables.
+    poison_signature_default: Callable[[BaseException], str] | None = None
     # Misc
     metrics_enabled: bool = True
     scheduler_id: str | None = None
@@ -161,6 +166,10 @@ class SchedulerConfig:
             positive(self, "default_timeout", self.default_timeout)
         if self.default_retries < 0:
             raise ConfigurationError("default_retries must be >= 0")
+        if self.poison_signature_default is not None and not callable(
+            self.poison_signature_default
+        ):
+            raise ConfigurationError("poison_signature_default must be callable or None")
         one_of(
             self,
             "default_misfire_policy",

@@ -27,6 +27,12 @@ versions follow [Semantic Versioning](https://semver.org).
   typed API client's error envelope and pagination, and shared UI components
   (`ErrorState`, `EmptyState`, `RunStatusBadge`); CI's web job now runs
   `npm test` before the build.
+- Pluggable poison-message failure signatures: `@task(poison_signature=...)`
+  and `SchedulerConfig.poison_signature_default` override how consecutive
+  identical failures are detected (default: exception type + normalized
+  message, unchanged). Custom signatures may return any object; values are
+  coerced to strings and long ones hashed so headers stay bounded. See
+  `docs/guides/advanced-reliability.md`.
 
 ### Changed
 

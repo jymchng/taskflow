@@ -80,6 +80,7 @@ def task(
     checkpointing: bool = False,
     circuit_breaker: Any | None = None,
     poison_threshold: int | None = None,
+    poison_signature: Callable[[BaseException], str] | None = None,
     sensitive_args: Sequence[str] = (),
     **metadata: Any,
 ) -> Callable[[T], T]:
@@ -102,6 +103,8 @@ def task(
     """
     if retries is not None and retries < 0:
         raise ValueError("retries cannot be negative")
+    if poison_signature is not None and not callable(poison_signature):
+        raise TypeError("poison_signature must be callable or None")
 
     def decorator(target: T) -> T:
         if not callable(target):
@@ -133,6 +136,7 @@ def task(
             checkpointing=checkpointing,
             circuit_breaker=circuit_breaker,
             poison_threshold=poison_threshold,
+            poison_signature=poison_signature,
             sensitive_args=tuple(sensitive_args),
             serializer=serializer,
             result_retention=result_retention,

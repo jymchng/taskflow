@@ -157,6 +157,10 @@ class TaskDefinition:
     # Poison-message detection: stop retrying after N consecutive identical
     # deterministic failures. None inherits the configured default.
     poison_threshold: int | None = None
+    # Optional custom failure signature (exception -> str) used for poison
+    # detection. None inherits the scheduler default or the built-in
+    # exception-type + normalized-message signature.
+    poison_signature: Callable[[BaseException], str] | None = None
     # Argument names to redact in logs/inspection (payload security).
     sensitive_args: tuple[str, ...] = ()
     # Serialization and results.
@@ -181,6 +185,10 @@ class TaskDefinition:
             raise RegistrationError(f"task {self.name!r}: retries cannot be negative")
         if self.timeout is not None and self.timeout <= 0:
             raise RegistrationError(f"task {self.name!r}: timeout must be positive")
+        if self.poison_signature is not None and not callable(self.poison_signature):
+            raise RegistrationError(
+                f"task {self.name!r}: poison_signature must be callable or None"
+            )
 
     # ------------------------------------------------------------------ #
     @property
