@@ -108,17 +108,19 @@ api.runs.get(id)                  GET  /runs/{id}
 
 Success payload shapes for stats, schedules and runs are not pinned field by
 field in the shared contract; `src/types/api.ts` is the frontend's canonical
-reading (`Stats` nests `schedules`, `runs`, `upcoming_runs`). Coordinate with
-the backend service before changing them.
+reading, reconciled with `taskflow.webadmin` (`Stats` nests `schedules`,
+`runs` and `upcoming`; schedules expose `task_name`, `enabled`,
+`next_fire_at`, `queue`, `description` and `stats`). Coordinate with the
+backend service before changing them.
 
 ## Routes
 
 | Path | Page | State |
 | --- | --- | --- |
 | `/` | Dashboard | built |
-| `/schedules` | Schedule list | placeholder |
-| `/schedules/new` | Schedule composer | placeholder |
-| `/schedules/:id` | Schedule detail | placeholder |
+| `/schedules` | Schedule list | built |
+| `/schedules/new` | Schedule composer | built |
+| `/schedules/:id` | Schedule detail + editor | built |
 | `/runs` | Run list | placeholder |
 | `/runs/:id` | Run detail | placeholder |
 | `/settings` | Settings | built |
@@ -148,7 +150,7 @@ There is no local test runner in this slice. `npm run typecheck` and
 
 ## Known gaps
 
-- Success payload shapes are assumed until the API service lands.
-- Placeholder schedule/run routes have no data wiring yet.
+- Runs routes are still placeholders; schedule runs link into them.
 - The console assumes the admin API is reachable and trusted (no auth UI).
-- No component-test harness yet; add one with the first interactive feature.
+- No component-test harness yet; the schedules slice documents a manual
+  checklist in `docs/schedules.md` instead.

@@ -10,35 +10,60 @@
 
 export type Trigger =
   | { kind: "cron"; expr: string; timezone: string }
-  | { kind: "interval"; seconds: number }
+  | { kind: "interval"; seconds: number; fixed_rate?: boolean }
   | { kind: "once"; run_at: string };
 
-export type ScheduleStatus = "active" | "paused" | "disabled" | "expired";
+export type ScheduleStatus =
+  | "active"
+  | "paused"
+  | "disabled"
+  | "completed"
+  | "expired";
 
+/** Per-schedule counters persisted by the scheduler. */
+export interface ScheduleStats {
+  run_count: number;
+  last_fire_at?: string | null;
+}
+
+/**
+ * A persisted schedule as returned by `/api/schedules`. The admin service
+ * derives `enabled` from `status === "active"` and exposes `next_fire_at`
+ * (the scheduler's `next_run_at`).
+ */
 export interface Schedule {
   id: string;
-  name: string;
-  task: string;
+  task_name: string;
   trigger: Trigger;
+  enabled: boolean;
   status: ScheduleStatus | string;
-  next_run_at?: string | null;
-  last_run_at?: string | null;
-  runs_total?: number;
-  runs_failed?: number;
-  created_at: string;
-  updated_at?: string;
+  next_fire_at?: string | null;
+  queue?: string;
+  description?: string | null;
+  stats?: ScheduleStats;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface ScheduleCreate {
-  name: string;
-  task: string;
+  task_name: string;
   trigger: Trigger;
-  enabled?: boolean;
+  args?: unknown[];
+  kwargs?: Record<string, unknown>;
+  queue?: string | null;
+  description?: string | null;
 }
 
-export type ScheduleUpdate = Partial<Omit<ScheduleCreate, "task">> & {
-  task?: string;
-};
+/**
+ * PATCH accepts the trigger, queue, description and enabled state. The task,
+ * args and kwargs are fixed at creation time by the admin service.
+ */
+export interface ScheduleUpdate {
+  trigger?: Trigger;
+  queue?: string | null;
+  description?: string | null;
+  enabled?: boolean;
+}
 
 export type RunStatus =
   | "queued"
@@ -63,28 +88,43 @@ export interface Run {
   finished_at?: string | null;
   duration_ms?: number | null;
   error?: RunError | string | null;
+  queue?: string;
+  attempts?: number;
 }
 
+/**
+ * Upcoming fire, from `/api/stats`. The admin service returns
+ * `{schedule_id, task_name, next_fire_at}`; the older foundation shape used
+ * `schedule_name`, `run_at` and `trigger`, so both readings stay supported.
+ */
 export interface UpcomingRun {
   schedule_id: string;
-  schedule_name: string;
-  run_at: string;
+  task_name?: string;
+  schedule_name?: string;
+  next_fire_at?: string;
+  run_at?: string;
   trigger?: Trigger;
 }
 
 export interface Stats {
   schedules: {
     total: number;
-    active: number;
-    paused: number;
+    /** Breakdowns are optional: the service reports `by_status` maps. */
+    active?: number;
+    paused?: number;
+    by_status?: Record<string, number>;
   };
   runs: {
     total: number;
-    running: number;
-    succeeded: number;
-    failed: number;
+    running?: number;
+    succeeded?: number;
+    failed?: number;
+    by_status?: Record<string, number>;
   };
-  upcoming_runs: UpcomingRun[];
+  /** Current admin service shape. */
+  upcoming?: UpcomingRun[];
+  /** Foundation shape kept for older payloads. */
+  upcoming_runs?: UpcomingRun[];
 }
 
 export interface Health {
