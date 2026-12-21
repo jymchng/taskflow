@@ -8,10 +8,13 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi import status as http_status
 
 from taskflow.webadmin.schemas import (
+    ErrorResponse,
     HealthInfo,
     RunInfo,
+    RunPage,
     ScheduleCreate,
     ScheduleInfo,
+    SchedulePage,
     SchedulePatch,
     StatsInfo,
     TaskInfo,
@@ -29,6 +32,27 @@ def get_service(request: Request) -> WebAdminService:
 
 ServiceDep = Annotated[WebAdminService, Depends(get_service)]
 
+LimitParam = Annotated[
+    int,
+    Query(ge=1, le=500, description="Maximum number of items to return (1..500)."),
+]
+OffsetParam = Annotated[
+    int,
+    Query(ge=0, description="Number of items to skip before the page starts."),
+]
+
+# Documented error contract. FastAPI's automatic 422 is replaced by the same
+# envelope the API actually returns.
+_NOT_FOUND: dict[int | str, dict[str, object]] = {
+    404: {"model": ErrorResponse, "description": "Resource not found."},
+}
+_INVALID: dict[int | str, dict[str, object]] = {
+    422: {"model": ErrorResponse, "description": "Invalid request or state."},
+}
+_SERVER: dict[int | str, dict[str, object]] = {
+    500: {"model": ErrorResponse, "description": "Unexpected server error."},
+}
+
 router = APIRouter(prefix="/api")
 
 
@@ -44,10 +68,19 @@ async def list_tasks(service: ServiceDep) -> list[TaskInfo]:
     return service.list_tasks()
 
 
-@router.get("/schedules", response_model=list[ScheduleInfo], tags=["schedules"])
-async def list_schedules(service: ServiceDep) -> list[ScheduleInfo]:
-    """All persisted schedules, soonest fire first."""
-    return await service.list_schedules()
+@router.get(
+    "/schedules",
+    response_model=SchedulePage,
+    responses={**_INVALID, **_SERVER},
+    tags=["schedules"],
+)
+async def list_schedules(
+    service: ServiceDep,
+    limit: LimitParam = 50,
+    offset: OffsetParam = 0,
+) -> SchedulePage:
+    """One page of persisted schedules, soonest fire first."""
+    return await service.list_schedules(limit=limit, offset=offset)
 
 
 @router.post(
@@ -110,18 +143,31 @@ async def run_now(schedule_id: str, service: ServiceDep) -> RunInfo:
     return await service.run_now(schedule_id)
 
 
-@router.get("/runs", response_model=list[RunInfo], tags=["runs"])
+@router.get(
+    "/runs",
+    response_model=RunPage,
+    responses={**_INVALID, **_SERVER},
+    tags=["runs"],
+)
 async def list_runs(
     service: ServiceDep,
     schedule_id: str | None = None,
     status: str | None = None,
-    limit: int = Query(default=50, ge=1, le=500),
-) -> list[RunInfo]:
-    """Recorded runs, newest first, filterable by schedule and status."""
-    return await service.list_runs(schedule_id=schedule_id, status=status, limit=limit)
+    limit: LimitParam = 50,
+    offset: OffsetParam = 0,
+) -> RunPage:
+    """One page of recorded runs, newest first, filterable by schedule and status."""
+    return await service.list_runs(
+        schedule_id=schedule_id, status=status, limit=limit, offset=offset
+    )
 
 
-@router.get("/runs/{run_id}", response_model=RunInfo, tags=["runs"])
+@router.get(
+    "/runs/{run_id}",
+    response_model=RunInfo,
+    responses={**_NOT_FOUND, **_SERVER},
+    tags=["runs"],
+)
 async def get_run(run_id: str, service: ServiceDep) -> RunInfo:
     """One run by id, enriched with its latest execution attempt."""
     return await service.get_run(run_id)

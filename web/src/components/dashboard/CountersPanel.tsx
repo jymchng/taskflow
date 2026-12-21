@@ -96,15 +96,35 @@ export function CountersPanel() {
           />
         ) : data ? (
           <>
-            <CounterBlock title="Schedules" total={data.schedules?.total}>
-              <Metric label="Active" value={data.schedules?.active} tone="success" />
-              <Metric label="Paused" value={data.schedules?.paused} tone="warning" />
+            <CounterBlock title="Schedules" total={data.schedules.total}>
+              <Metric
+                label="Active"
+                value={data.schedules.by_status.active}
+                tone="success"
+              />
+              <Metric
+                label="Paused"
+                value={data.schedules.by_status.paused}
+                tone="warning"
+              />
             </CounterBlock>
             <div className="border-t border-line" aria-hidden="true" />
-            <CounterBlock title="Runs" total={data.runs?.total}>
-              <Metric label="Running" value={data.runs?.running} tone="info" />
-              <Metric label="Succeeded" value={data.runs?.succeeded} tone="success" />
-              <Metric label="Failed" value={data.runs?.failed} tone="danger" />
+            <CounterBlock title="Runs" total={data.runs.total}>
+              <Metric
+                label="Running"
+                value={data.runs.by_status.running}
+                tone="info"
+              />
+              <Metric
+                label="Succeeded"
+                value={data.runs.by_status.succeeded}
+                tone="success"
+              />
+              <Metric
+                label="Failed"
+                value={data.runs.by_status.failed}
+                tone="danger"
+              />
             </CounterBlock>
           </>
         ) : null}

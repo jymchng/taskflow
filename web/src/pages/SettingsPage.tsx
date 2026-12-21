@@ -232,13 +232,8 @@ function DataCard() {
       </CardHeader>
       <CardContent>
         <dl className="flex flex-col">
-          <InfoRow label="Backend data directory">
+          <InfoRow label="Database">
             <span className="truncate font-mono text-xs">
-              {data?.data_dir ?? "Not reported by the backend"}
-            </span>
-          </InfoRow>
-          <InfoRow label="Database backend">
-            <span className="font-mono text-xs">
               {data?.database ?? "Unknown"}
             </span>
           </InfoRow>

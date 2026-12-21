@@ -17,7 +17,13 @@ npm run dev        # http://localhost:5173, /api proxied to http://localhost:800
 npm run build      # typecheck + production build into dist/
 npm run preview    # serve dist/ on :4173
 npm run typecheck  # tsc --noEmit only
+npm run generate:api  # regenerate src/api/schema.d.ts from openapi.json
 ```
+
+API types are generated from the backend's OpenAPI document. To refresh them
+after an API change: `python scripts/export_openapi.py` from the repository
+root (writes `web/openapi.json`), then `npm run generate:api` here. Both
+generated files are committed, so a plain web build needs no Python.
 
 The backend is a separate process; start it on port 8000 (or set
 `VITE_API_BASE_URL` to another origin) before expecting live data.
@@ -43,6 +49,8 @@ web/
                              recent activity, backend panel
       common/                ErrorState
     pages/                   one component per route
+    api/
+      schema.d.ts            generated from ../openapi.json (do not edit)
     lib/
       api.ts                 typed fetch client + error normalization
       queries.ts             query keys and read hooks (TanStack Query)
@@ -52,7 +60,7 @@ web/
       query.ts               shared QueryClient
       cn.ts                  clsx + tailwind-merge
     providers/theme.tsx      light/dark/system preference
-    types/api.ts             shared API contract types
+    types/api.ts             API types re-exported from api/schema.d.ts
 ```
 
 ## Design system
@@ -86,7 +94,7 @@ badges or gradients, and always design the loading, empty and error state.
 api.health()                      GET  /health
 api.tasks()                       GET  /tasks
 api.stats()                       GET  /stats
-api.schedules.list(filters)        GET  /schedules
+api.schedules.list(filters)        GET  /schedules?limit=&offset=
 api.schedules.get(id)             GET  /schedules/{id}
 api.schedules.create(input)        POST /schedules
 api.schedules.update(id, input)    PATCH /schedules/{id}
@@ -94,9 +102,13 @@ api.schedules.remove(id)           DELETE /schedules/{id}
 api.schedules.pause(id)            POST /schedules/{id}/pause
 api.schedules.resume(id)           POST /schedules/{id}/resume
 api.schedules.runNow(id)           POST /schedules/{id}/run-now
-api.runs.list(filters)             GET  /runs?schedule_id=&status=&limit=
+api.runs.list(filters)             GET  /runs?schedule_id=&status=&limit=&offset=
 api.runs.get(id)                  GET  /runs/{id}
 ```
+
+The list methods return the paginated envelope
+`{data: [...], meta: {limit, offset, total}}`; the other methods return the
+resource directly.
 
 - Base URL is `/api` (Vite proxies it to `http://localhost:8000` in dev).
   Override with `VITE_API_BASE_URL`.
@@ -106,10 +118,10 @@ api.runs.get(id)                  GET  /runs/{id}
 - Triggers are discriminated unions: `{kind:"cron", expr, timezone}`,
   `{kind:"interval", seconds}`, `{kind:"once", run_at}`.
 
-Success payload shapes for stats, schedules and runs are not pinned field by
-field in the shared contract; `src/types/api.ts` is the frontend's canonical
-reading (`Stats` nests `schedules`, `runs`, `upcoming_runs`). Coordinate with
-the backend service before changing them.
+Success payloads and query parameters are typed from the generated
+`src/api/schema.d.ts`; `src/types/api.ts` only re-exports them under readable
+names. Never hand-write a response shape - update the backend, regenerate the
+schema and let TypeScript point at every call site that needs attention.
 
 ## Routes
 
@@ -132,7 +144,8 @@ location in `components/layout/Breadcrumbs.tsx`.
 1. Replace the placeholder in `src/pages/<Name>Page.tsx` and delete its
    `TODO(feature)` marker.
 2. Add read hooks and query keys in `src/lib/queries.ts` (reuse `api` methods).
-3. Extend `src/types/api.ts` for any new response shapes.
+3. Regenerate `src/api/schema.d.ts` if the backend contract changed, and
+   re-export any new types from `src/types/api.ts`.
 4. Add the destination to `src/lib/navigation.ts` if it should appear in the
    sidebar or command palette (nested routes usually only need a breadcrumb).
 5. Compose from `components/ui` primitives; keep page-specific pieces next to
@@ -148,7 +161,6 @@ There is no local test runner in this slice. `npm run typecheck` and
 
 ## Known gaps
 
-- Success payload shapes are assumed until the API service lands.
 - Placeholder schedule/run routes have no data wiring yet.
 - The console assumes the admin API is reachable and trusted (no auth UI).
 - No component-test harness yet; add one with the first interactive feature.

@@ -4,8 +4,11 @@ import type {
   RegisteredTask,
   Run,
   RunFilters,
+  RunPage,
   Schedule,
   ScheduleCreate,
+  ScheduleFilters,
+  SchedulePage,
   ScheduleUpdate,
   Stats,
 } from "@/types/api";
@@ -195,10 +198,8 @@ export const api = {
   stats: (signal?: AbortSignal) => request<Stats>("/stats", { signal }),
 
   schedules: {
-    list: (
-      filters: { status?: string; limit?: number } = {},
-      signal?: AbortSignal,
-    ) => request<Schedule[]>("/schedules", { query: filters, signal }),
+    list: (filters: ScheduleFilters = {}, signal?: AbortSignal) =>
+      request<SchedulePage>("/schedules", { query: filters, signal }),
 
     get: (id: string, signal?: AbortSignal) =>
       request<Schedule>(`/schedules/${resourceId(id)}`, { signal }),
@@ -231,10 +232,7 @@ export const api = {
 
   runs: {
     list: (filters: RunFilters = {}, signal?: AbortSignal) =>
-      request<Run[]>("/runs", {
-        query: filters as Record<string, QueryValue>,
-        signal,
-      }),
+      request<RunPage>("/runs", { query: filters, signal }),
 
     get: (id: string, signal?: AbortSignal) =>
       request<Run>(`/runs/${resourceId(id)}`, { signal }),

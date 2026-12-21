@@ -21,10 +21,13 @@ __all__ = [
     "HealthInfo",
     "IntervalTriggerIn",
     "OnceTriggerIn",
+    "PageMeta",
     "RunInfo",
+    "RunPage",
     "ScheduleCounters",
     "ScheduleCreate",
     "ScheduleInfo",
+    "SchedulePage",
     "SchedulePatch",
     "ScheduleStats",
     "StatsInfo",
@@ -125,6 +128,14 @@ class ErrorResponse(BaseModel):
     error: ErrorDetail
 
 
+class PageMeta(BaseModel):
+    """Pagination metadata returned with every list endpoint."""
+
+    limit: int
+    offset: int
+    total: int
+
+
 class HealthInfo(BaseModel):
     status: str
     version: str
@@ -169,6 +180,20 @@ class RunInfo(BaseModel):
     # Extra context that exists on the invocation record (never inferred).
     queue: str
     attempts: int
+
+
+class SchedulePage(BaseModel):
+    """One page of schedules plus pagination metadata."""
+
+    data: list[ScheduleInfo]
+    meta: PageMeta
+
+
+class RunPage(BaseModel):
+    """One page of runs plus pagination metadata."""
+
+    data: list[RunInfo]
+    meta: PageMeta
 
 
 class ScheduleCounters(BaseModel):

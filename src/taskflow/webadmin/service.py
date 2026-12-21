@@ -35,11 +35,14 @@ from taskflow.webadmin.schemas import (
     HealthInfo,
     IntervalTriggerIn,
     OnceTriggerIn,
+    PageMeta,
     RunCounters,
     RunInfo,
+    RunPage,
     ScheduleCounters,
     ScheduleCreate,
     ScheduleInfo,
+    SchedulePage,
     SchedulePatch,
     ScheduleStats,
     StatsInfo,
@@ -142,9 +145,12 @@ class WebAdminService:
     # ------------------------------------------------------------------ #
     # Schedules
     # ------------------------------------------------------------------ #
-    async def list_schedules(self) -> list[ScheduleInfo]:
-        page = await self.scheduler.list_schedules(limit=1000)
-        return [self._schedule_info(record) for record in page.items]
+    async def list_schedules(self, *, limit: int = 50, offset: int = 0) -> SchedulePage:
+        page = await self.scheduler.list_schedules(limit=limit, offset=offset)
+        return SchedulePage(
+            data=[self._schedule_info(record) for record in page.items],
+            meta=PageMeta(limit=page.limit, offset=page.offset, total=page.total),
+        )
 
     async def get_schedule(self, schedule_id: str) -> ScheduleInfo:
         return self._schedule_info(await self._require_schedule(schedule_id))
@@ -367,22 +373,28 @@ class WebAdminService:
         schedule_id: str | None = None,
         status: str | None = None,
         limit: int = 50,
-    ) -> list[RunInfo]:
+        offset: int = 0,
+    ) -> RunPage:
         state = self._parse_status(status)
         page = await self.scheduler.persistence.list_invocations(
-            InvocationFilter(schedule_id=schedule_id, status=state), limit=limit
+            InvocationFilter(schedule_id=schedule_id, status=state),
+            limit=limit,
+            offset=offset,
         )
         invocations: list[TaskInvocation] = list(page.items)
         schedule_ids: dict[str, str] = {}
         if any(invocation.schedule_id is None for invocation in invocations):
             schedule_ids = await self._schedule_id_index()
-        return [
-            self._run_info(
-                invocation,
-                schedule_id=invocation.schedule_id or schedule_ids.get(invocation.id),
-            )
-            for invocation in invocations
-        ]
+        return RunPage(
+            data=[
+                self._run_info(
+                    invocation,
+                    schedule_id=invocation.schedule_id or schedule_ids.get(invocation.id),
+                )
+                for invocation in invocations
+            ],
+            meta=PageMeta(limit=page.limit, offset=page.offset, total=page.total),
+        )
 
     async def get_run(self, run_id: str) -> RunInfo:
         invocation = await self.scheduler.persistence.get_invocation(run_id)

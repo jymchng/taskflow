@@ -18,22 +18,19 @@ import {
   TableRow,
 } from "@/components/ui";
 import { normalizeError } from "@/lib/api";
-import {
-  formatDateTime,
-  formatRelative,
-  formatTime,
-  shortId,
-  triggerLabel,
-} from "@/lib/format";
+import { formatDateTime, formatRelative, formatTime, shortId } from "@/lib/format";
 import { useStats } from "@/lib/queries";
 
 /** Closest fire times, straight from the scheduler's stats payload. */
 export function UpcomingRuns() {
   const { data, error, isLoading, refetch } = useStats();
 
-  const upcoming = [...(data?.upcoming_runs ?? [])]
-    .filter((run) => Boolean(run.run_at))
-    .sort((a, b) => new Date(a.run_at).getTime() - new Date(b.run_at).getTime())
+  const upcoming = [...(data?.upcoming ?? [])]
+    .filter((run) => Boolean(run.next_fire_at))
+    .sort(
+      (a, b) =>
+        new Date(a.next_fire_at).getTime() - new Date(b.next_fire_at).getTime(),
+    )
     .slice(0, 6);
 
   return (
@@ -73,22 +70,22 @@ export function UpcomingRuns() {
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead>When</TableHead>
-                <TableHead>Schedule</TableHead>
-                <TableHead className="hidden sm:table-cell">Trigger</TableHead>
+                <TableHead>Task</TableHead>
+                <TableHead className="hidden sm:table-cell">Schedule</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {upcoming.map((run) => (
-                <TableRow key={`${run.schedule_id}-${run.run_at}`}>
+                <TableRow key={`${run.schedule_id}-${run.next_fire_at}`}>
                   <TableCell className="whitespace-nowrap">
                     <span
                       className="text-sm text-ink"
-                      title={formatDateTime(run.run_at)}
+                      title={formatDateTime(run.next_fire_at)}
                     >
-                      {formatRelative(run.run_at)}
+                      {formatRelative(run.next_fire_at)}
                     </span>
                     <span className="block text-xs text-subtle">
-                      {formatTime(run.run_at)}
+                      {formatTime(run.next_fire_at)}
                     </span>
                   </TableCell>
                   <TableCell className="max-w-[16rem]">
@@ -96,14 +93,11 @@ export function UpcomingRuns() {
                       to={`/schedules/${encodeURIComponent(run.schedule_id)}`}
                       className="block truncate text-sm font-medium text-ink transition-colors hover:text-accent"
                     >
-                      {run.schedule_name || "Unnamed schedule"}
+                      {run.task_name}
                     </Link>
-                    <span className="block font-mono text-2xs text-subtle">
-                      {shortId(run.schedule_id)}
-                    </span>
                   </TableCell>
-                  <TableCell className="hidden max-w-[14rem] truncate text-xs text-muted sm:table-cell">
-                    {triggerLabel(run.trigger)}
+                  <TableCell className="hidden font-mono text-2xs text-subtle sm:table-cell">
+                    {shortId(run.schedule_id)}
                   </TableCell>
                 </TableRow>
               ))}
