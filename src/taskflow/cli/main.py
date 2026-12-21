@@ -42,6 +42,9 @@ _OPTIONAL_INTEGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("pydantic", "pydantic", "pydantic model serialization"),
     ("yaml", "yaml", "YAML configuration files"),
     ("prometheus_client", "metrics", "Prometheus metrics exporter"),
+    ("opentelemetry", "tracing", "OpenTelemetry tracing"),
+    ("fastapi", "web", "web console and remote submission API"),
+    ("uvicorn", "web", "ASGI server for the web console"),
 )
 
 _EPILOG = """\

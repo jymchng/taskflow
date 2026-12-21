@@ -28,6 +28,13 @@ versions follow [Semantic Versioning](https://semver.org).
   (`ErrorState`, `EmptyState`, `RunStatusBadge`); CI's web job now runs
   `npm test` before the build.
 
+### Changed
+
+- `taskflow doctor` also probes the `web` (`fastapi`, `uvicorn`) and
+  `tracing` (`opentelemetry`) extras and prints the matching
+  `taskflow[web]` / `taskflow[tracing]` install hints. Missing optional
+  integrations remain non-fatal.
+
 ### Performance
 
 - The #13 scheduler tick benchmark is reused as a regression test with a

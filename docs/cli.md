@@ -70,6 +70,9 @@ Every command group requires an action (`taskflow task --help` lists them).
 | `pydantic` | optional | `pip install 'taskflow[pydantic]'` |
 | `yaml` (PyYAML) | optional | `pip install 'taskflow[yaml]'` |
 | `prometheus_client` | optional | `pip install 'taskflow[metrics]'` |
+| `opentelemetry` | optional | `pip install 'taskflow[tracing]'` |
+| `fastapi` | optional | `pip install 'taskflow[web]'` |
+| `uvicorn` | optional | `pip install 'taskflow[web]'` |
 | Config file (when `--config` is given) | hard failure | Fix the file, then `taskflow --config PATH config show`. |
 
 Missing optional integrations never fail the command; the summary lists them.
