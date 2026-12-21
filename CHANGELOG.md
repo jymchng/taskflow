@@ -18,6 +18,13 @@ versions follow [Semantic Versioning](https://semver.org).
   schedules one tick claims. `tick_interval` and it are validated eagerly and
   documented in `docs/guides/scheduling.md` and `docs/web-console.md`.
 
+### Changed
+
+- `taskflow doctor` also probes the `web` (`fastapi`, `uvicorn`) and
+  `tracing` (`opentelemetry`) extras and prints the matching
+  `taskflow[web]` / `taskflow[tracing]` install hints. Missing optional
+  integrations remain non-fatal.
+
 ### Performance
 
 - The #13 scheduler tick benchmark is reused as a regression test with a

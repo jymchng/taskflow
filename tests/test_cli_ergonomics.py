@@ -83,6 +83,34 @@ def test_doctor_missing_integrations_are_not_fatal(capsys, monkeypatch):
     assert "pip install" in out
 
 
+def test_doctor_missing_web_and_tracing_extras_are_not_fatal(capsys, monkeypatch):
+    missing = {"fastapi", "uvicorn", "opentelemetry"}
+    monkeypatch.setattr(cli_module, "_probe_module", lambda name: name not in missing)
+    code, out, _ = _run(capsys, "doctor", "--json")
+    assert code == 0
+    payload = json.loads(out)
+    assert payload["healthy"] is True
+    checks = payload["checks"]
+    assert checks["fastapi"]["status"] == "optional"
+    assert checks["fastapi"]["hint"] == "pip install 'taskflow[web]'"
+    assert checks["uvicorn"]["status"] == "optional"
+    assert checks["uvicorn"]["hint"] == "pip install 'taskflow[web]'"
+    assert checks["opentelemetry"]["status"] == "optional"
+    assert checks["opentelemetry"]["hint"] == "pip install 'taskflow[tracing]'"
+    assert "pip install 'taskflow[web]'" in payload["hints"]
+    assert "pip install 'taskflow[tracing]'" in payload["hints"]
+
+
+def test_doctor_text_lists_web_and_tracing_extras(capsys, monkeypatch):
+    missing = {"fastapi", "uvicorn", "opentelemetry"}
+    monkeypatch.setattr(cli_module, "_probe_module", lambda name: name not in missing)
+    code, out, _ = _run(capsys, "doctor")
+    assert code == 0
+    assert "optional integrations missing" in out
+    assert "pip install 'taskflow[web]'" in out
+    assert "pip install 'taskflow[tracing]'" in out
+
+
 def test_doctor_fails_on_unsupported_python(capsys, monkeypatch):
     monkeypatch.setattr(cli_module, "_REQUIRED_PYTHON", (99, 0))
     code, out, err = _run(capsys, "doctor")
