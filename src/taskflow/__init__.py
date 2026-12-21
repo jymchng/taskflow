@@ -102,7 +102,7 @@ from taskflow.shortcuts import as_completed, gather, managed, run_task, wait_all
 from taskflow.worker.worker import Worker
 from taskflow.workflow.workflow import ParallelGroup, Step, Workflow, WorkflowHandle
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AdminAPI",

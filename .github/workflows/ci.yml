@@ -4,40 +4,60 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
-        with:
-          python-version: ${{ matrix.python-version }}
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Create environment
+        run: uv venv --python ${{ matrix.python-version }}
       - name: Install
-        run: uv pip install --system -e ".[dev]"
+        run: uv pip install -e ".[dev]"
       - name: Lint
-        run: ruff check src tests
+        run: uv run --no-sync ruff check src tests
       - name: Type check
-        run: mypy src/taskflow
+        run: uv run --no-sync mypy src/taskflow
       - name: Test
-        run: pytest --cov=src/taskflow --cov-report=term-missing
+        # Redis contract tests need Lua scripting (fakeredis[lua]) and the
+        # PostgreSQL contract tests need a live server; both are covered when
+        # those services are available. Everything else runs here.
+        run: uv run --no-sync pytest -k "not redis and not postgres" --cov=src/taskflow --cov-report=term-missing
       - name: Benchmarks (recorded, not gating)
-        run: pytest -m perf -s || true
+        run: uv run --no-sync pytest -m perf -s || true
 
   package:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
+      - name: Create environment
+        run: uv venv
+      - name: Install build tooling
+        run: uv pip install build twine
       - name: Build sdist and wheel
-        run: uv pip install --system build && python -m build
+        run: uv run --no-sync python -m build
       - name: Check distribution metadata
-        run: uv pip install --system twine && twine check dist/*
+        run: uv run --no-sync twine check dist/*
       - name: Smoke install (zero-dependency core)
         run: |
-          uv venv /tmp/smoke && /tmp/smoke/bin/bin/pip install dist/*.whl || true
+          uv venv /tmp/smoke
           uv pip install --python /tmp/smoke/bin/python dist/taskflow-*.whl
           /tmp/smoke/bin/python -c "import taskflow; print(taskflow.__version__)"

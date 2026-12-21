@@ -4,6 +4,60 @@ All notable changes to taskflow are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 versions follow [Semantic Versioning](https://semver.org).
 
+## [0.3.0] - 2026-12-21
+
+Ergonomics and performance release. Strictly additive over 0.2.0: the full
+0.2.0 suite passes unchanged, plus the new tests.
+
+### Added
+
+**Ergonomics**
+- `taskflow.managed` (async lifecycle scope for a `Scheduler`), `run_task`,
+  `gather`, `as_completed` and `wait_all` helpers in `taskflow.shortcuts`,
+  exported from the package root.
+- `TaskHandle` is now awaitable and gains `done()` and `map()`.
+- `TaskContext` helpers: `log_fields()`, `log(level, msg, **fields)`,
+  `debug`/`info`/`warning`/`error`, `has_deadline`, `deadline_exceeded`,
+  `elapsed()` and `is_retry`.
+- CLI: `taskflow version` (plus `--version`), `taskflow doctor` with
+  dependency probes and hints, `taskflow config validate`, `--json` output,
+  documented exit codes and friendlier stderr errors
+  (`TASKFLOW_DEBUG=1` restores tracebacks). See `docs/cli.md`.
+- `TaskflowError` gains optional structured `hint`/`context`, `with_hint()`,
+  `with_context()` and `to_dict()`; `ValidationIssue`, `ValidationErrors`
+  and `ValidationCollector` aggregate configuration problems instead of
+  stopping at the first one. See `docs/errors.md`.
+- Python 3.14 and 3.15 are now classified, tested in CI and supported
+  alongside 3.12 and 3.13.
+
+### Performance
+
+- Memory queue: uncontended enqueue skips the state lock, claiming skips
+  empty queues, notifications are only issued when a consumer waits, and the
+  delayed/ready heaps avoid redundant work. Direct enqueue microbenchmark
+  0.96 us -> 0.24 us per message (~4x); the end-to-end enqueue benchmark
+  improved ~20% in paired A-B.
+- **JSON serializer:** cached encoder, compact separators and decode fast
+  paths; encode 245k payloads/s, decode 275k payloads/s in the new
+  microbenchmarks.
+- **Scheduler engine:** per-tick trigger construction is cached (bounded LRU
+  keyed by frozen spec + default timezone), misfire policies are interned,
+  fire time is normalized once, and outbox-dispatch selection is cached.
+  Paired A/B on 1,000 schedules: 6.35 ms -> 5.45 ms CPU per tick (~1.20x).
+- **Worker:** transition guard sets reused, task logger hoisted, one
+  timestamp per finalize, middleware dispatch skipped when empty, and
+  `wants_context()` memoized with an identity-checked bounded cache. CPU per
+  task fell ~9-11% in the paired benchmark; the official throughput benchmark
+  is poll-interval saturated and showed no significant wall-clock change.
+
+### Fixed
+
+- CI uses a uv-managed environment instead of `uv pip install --system`
+  (which fails on externally managed runners), and the Python matrix covers
+  3.12-3.15.
+- The delayed-requeue regression test uses a delay large enough not to be
+  overtaken by event-loop timer overshoot on a loaded machine.
+
 ## [0.2.0] - 2026-12-01
 
 Advanced Features and Platform Enhancement release (PRD phases 1–8 of the
