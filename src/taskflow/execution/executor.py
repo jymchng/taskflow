@@ -10,9 +10,34 @@ if TYPE_CHECKING:
     from taskflow.core.context import TaskContext
     from taskflow.core.task import TaskDefinition
 
-__all__ = ["ExecutionOutcome", "Executor", "describe_callable", "resolve_execution_kind"]
+__all__ = [
+    "ExecutionOutcome",
+    "Executor",
+    "describe_callable",
+    "resolve_execution_kind",
+    "wants_context",
+]
 
 OutcomeStatus = Literal["succeeded", "failed", "timeout", "cancelled"]
+
+# ``TaskDefinition._wants_context`` runs ``inspect.signature`` on every call.
+# The answer depends only on the wrapped callable, which never changes for a
+# given definition, so memoize it per definition identity (bounded).
+_WANTS_CONTEXT_CACHE: dict[int, tuple[Any, bool]] = {}
+_WANTS_CONTEXT_CACHE_MAX = 1024
+
+
+def wants_context(definition: Any) -> bool:
+    """Memoized ``definition._wants_context()`` (same semantics, less CPU)."""
+    key = id(definition)
+    cached = _WANTS_CONTEXT_CACHE.get(key)
+    if cached is not None and cached[0] is definition:
+        return cached[1]
+    value = definition._wants_context()
+    if len(_WANTS_CONTEXT_CACHE) >= _WANTS_CONTEXT_CACHE_MAX:
+        _WANTS_CONTEXT_CACHE.clear()
+    _WANTS_CONTEXT_CACHE[key] = (definition, value)
+    return value
 
 
 @dataclass(slots=True)

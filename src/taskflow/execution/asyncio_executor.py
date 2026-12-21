@@ -15,7 +15,7 @@ from typing import Any
 from taskflow.core.context import TaskContext
 from taskflow.core.task import TaskDefinition
 from taskflow.execution.base import BaseExecutor
-from taskflow.execution.executor import ExecutionOutcome, resolve_execution_kind
+from taskflow.execution.executor import ExecutionOutcome, resolve_execution_kind, wants_context
 from taskflow.execution.timeout import run_callable_with_deadline
 
 __all__ = ["AsyncioExecutor"]
@@ -57,13 +57,13 @@ class AsyncioExecutor(BaseExecutor):
             raise RuntimeError(
                 f"task {definition.name} requests process execution; use ProcessPoolExecutorAdapter"
             )
-        call_kwargs = dict(kwargs)
-        if definition._wants_context():
+        call_kwargs = kwargs
+        if wants_context(definition):
             if "context" in call_kwargs:
                 raise ValueError(
                     f"task {definition.name}: 'context' is injected automatically; remove it from kwargs"
                 )
-            call_kwargs["context"] = context
+            call_kwargs = {**kwargs, "context": context}
         fn = definition.func
 
         if timeout is not None and context.deadline is None:
