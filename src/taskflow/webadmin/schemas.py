@@ -17,9 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 __all__ = [
     "CronTriggerIn",
+    "EngineCounters",
     "ErrorResponse",
     "HealthInfo",
     "IntervalTriggerIn",
+    "LastTickInfo",
+    "NextRunsInfo",
     "OnceTriggerIn",
     "PageMeta",
     "RunInfo",
@@ -27,13 +30,16 @@ __all__ = [
     "ScheduleCounters",
     "ScheduleCreate",
     "ScheduleInfo",
+    "ScheduleNextRuns",
     "SchedulePage",
     "SchedulePatch",
     "ScheduleStats",
+    "SchedulerInfo",
     "StatsInfo",
     "SubmissionCreate",
     "SubmissionInfo",
     "TaskInfo",
+    "TickTiming",
     "TriggerIn",
     "UpcomingRun",
 ]
@@ -269,3 +275,63 @@ class StatsInfo(BaseModel):
     schedules: ScheduleCounters
     runs: RunCounters
     upcoming: list[UpcomingRun]
+
+
+class TickTiming(BaseModel):
+    last_ms: float
+    avg_ms: float
+    max_ms: float
+
+
+class EngineCounters(BaseModel):
+    """Cumulative engine counters (mirrors ``SchedulerEngine.snapshot``)."""
+
+    ticks: int
+    ticks_failed: int
+    due_schedules: int
+    fires_dispatched: int
+    schedules_processed: int
+    late_fires: int
+    misfires: int
+    overlap_deferrals: int
+    overlap_skips: int
+    stale_revisions: int
+    leases_recovered: int
+    lost_workers_detected: int
+    skipped_by_reason: dict[str, int]
+    late_by_policy: dict[str, int]
+
+
+class LastTickInfo(BaseModel):
+    at: datetime | None = None
+    duration_ms: float
+    due: int
+    dispatched: int
+    skipped: int
+    deferred: int
+    stale: int
+
+
+class SchedulerInfo(BaseModel):
+    """Engine introspection plus the effective tuning knobs."""
+
+    running: bool
+    tick_interval: float
+    dispatch_batch_size: int
+    counters: EngineCounters | None = None
+    tick_timing: TickTiming | None = None
+    last_tick: LastTickInfo | None = None
+
+
+class ScheduleNextRuns(BaseModel):
+    schedule_id: str
+    task_name: str
+    status: str
+    next_fire_at: datetime | None = None
+    upcoming: list[datetime]
+
+
+class NextRunsInfo(BaseModel):
+    generated_at: datetime
+    occurrences: int
+    schedules: list[ScheduleNextRuns]

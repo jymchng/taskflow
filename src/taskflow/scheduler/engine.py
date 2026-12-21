@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
@@ -76,6 +77,8 @@ class SchedulerEngine:
     ) -> None:
         if tick_interval <= 0:
             raise ValueError("tick_interval must be positive")
+        if claim_limit <= 0:
+            raise ValueError("claim_limit must be positive")
         self._persistence = persistence
         self._queue = queue
         self._dispatcher = dispatcher
@@ -104,14 +107,31 @@ class SchedulerEngine:
         self._last_event_refresh = 0.0
         # observability counters
         self.ticks = 0
+        self.ticks_failed = 0
         self.fires_dispatched = 0
         self.schedules_processed = 0
+        self.due_schedules = 0
+        self.late_fires = 0
         self.leases_recovered = 0
         self.lost_workers_detected = 0
         self.misfires = 0
         self.overlap_deferrals = 0
         self.overlap_skips = 0
         self.stale_revisions = 0
+        # Why fires were skipped (misfire:<policy>, overlap:<policy>, ...).
+        self.skipped_by_reason: Counter[str] = Counter()
+        # Late dispatches grouped by the misfire policy that resolved them.
+        self.late_by_policy: Counter[str] = Counter()
+        # Per-tick timing (monotonic clock, milliseconds in the snapshot).
+        self.last_tick_duration = 0.0
+        self.tick_duration_total = 0.0
+        self.tick_duration_max = 0.0
+        self.last_tick_at: datetime | None = None
+        self.last_tick_due = 0
+        self.last_tick_dispatched = 0
+        self.last_tick_skipped = 0
+        self.last_tick_deferred = 0
+        self.last_tick_stale = 0
 
     # ------------------------------------------------------------------ #
     async def start(self) -> None:
@@ -137,14 +157,133 @@ class SchedulerEngine:
         this every iteration and handles recovery/cleanup/event refresh around
         it. Exposed so benchmarks and tests can drive single ticks
         deterministically with an injected clock.
+
+        Every tick is timed and folded into the introspection counters; one
+        structured log line records its duration and dispatch outcome (idle
+        ticks log at DEBUG, ticks that did something at INFO).
         """
-        if now is None:
-            now = await self._now()
-        leading = await self._coordinator.renew_leadership(now)
-        if leading:
-            await self._process_schedules(now)
-        await self._dispatcher.drain_outbox()
+        started = time.perf_counter()
+        due_before = self.due_schedules
+        dispatched_before = self.fires_dispatched
+        skipped_before = sum(self.skipped_by_reason.values())
+        deferred_before = self.overlap_deferrals
+        stale_before = self.stale_revisions
+        failed = False
+        try:
+            if now is None:
+                now = await self._now()
+            self.last_tick_at = now
+            leading = await self._coordinator.renew_leadership(now)
+            if leading:
+                await self._process_schedules(now)
+            await self._dispatcher.drain_outbox()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self._record_tick(
+                time.perf_counter() - started,
+                failed=failed,
+                due=self.due_schedules - due_before,
+                dispatched=self.fires_dispatched - dispatched_before,
+                skipped=sum(self.skipped_by_reason.values()) - skipped_before,
+                deferred=self.overlap_deferrals - deferred_before,
+                stale=self.stale_revisions - stale_before,
+            )
+
+    def _record_tick(
+        self,
+        duration: float,
+        *,
+        failed: bool,
+        due: int,
+        dispatched: int,
+        skipped: int,
+        deferred: int,
+        stale: int,
+    ) -> None:
+        """Fold one tick's outcome into the counters and emit one log line."""
         self.ticks += 1
+        if failed:
+            self.ticks_failed += 1
+        self.last_tick_duration = duration
+        self.tick_duration_total += duration
+        self.tick_duration_max = max(self.tick_duration_max, duration)
+        self.last_tick_due = due
+        self.last_tick_dispatched = dispatched
+        self.last_tick_skipped = skipped
+        self.last_tick_deferred = deferred
+        self.last_tick_stale = stale
+        if failed:
+            outcome = "error"
+        elif dispatched:
+            outcome = "dispatched"
+        elif deferred:
+            outcome = "deferred"
+        elif skipped or stale:
+            outcome = "skipped"
+        else:
+            outcome = "idle"
+        logger.log(
+            logging.DEBUG if outcome == "idle" else logging.INFO,
+            "scheduler tick #%d %s duration_ms=%.3f due=%d dispatched=%d "
+            "skipped=%d deferred=%d stale=%d",
+            self.ticks,
+            outcome,
+            duration * 1000.0,
+            due,
+            dispatched,
+            skipped,
+            deferred,
+            stale,
+            extra={
+                "scheduler_tick": {
+                    "tick": self.ticks,
+                    "outcome": outcome,
+                    "duration_ms": round(duration * 1000.0, 3),
+                    "due": due,
+                    "dispatched": dispatched,
+                    "skipped": skipped,
+                    "deferred": deferred,
+                    "stale": stale,
+                    "failed": failed,
+                }
+            },
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        """Machine-readable introspection: counters, skip reasons and timing."""
+        average = self.tick_duration_total / self.ticks if self.ticks else 0.0
+        return {
+            "ticks": self.ticks,
+            "ticks_failed": self.ticks_failed,
+            "due_schedules": self.due_schedules,
+            "fires_dispatched": self.fires_dispatched,
+            "schedules_processed": self.schedules_processed,
+            "late_fires": self.late_fires,
+            "misfires": self.misfires,
+            "overlap_deferrals": self.overlap_deferrals,
+            "overlap_skips": self.overlap_skips,
+            "stale_revisions": self.stale_revisions,
+            "leases_recovered": self.leases_recovered,
+            "lost_workers_detected": self.lost_workers_detected,
+            "skipped_by_reason": dict(self.skipped_by_reason),
+            "late_by_policy": dict(self.late_by_policy),
+            "tick_timing_ms": {
+                "last": round(self.last_tick_duration * 1000.0, 3),
+                "avg": round(average * 1000.0, 3),
+                "max": round(self.tick_duration_max * 1000.0, 3),
+            },
+            "last_tick": {
+                "at": self.last_tick_at.isoformat() if self.last_tick_at else None,
+                "duration_ms": round(self.last_tick_duration * 1000.0, 3),
+                "due": self.last_tick_due,
+                "dispatched": self.last_tick_dispatched,
+                "skipped": self.last_tick_skipped,
+                "deferred": self.last_tick_deferred,
+                "stale": self.last_tick_stale,
+            },
+        }
 
     async def _run(self) -> None:
         last_queue_recovery = 0.0
@@ -179,6 +318,7 @@ class SchedulerEngine:
 
     async def _process_schedules(self, now: datetime) -> None:
         claimed = await self._coordinator.claim_due(now, limit=self._claim_limit)
+        self.due_schedules += len(claimed)
         for schedule in claimed:
             try:
                 await self._fire_schedule(schedule, now)
@@ -220,10 +360,12 @@ class SchedulerEngine:
                     last_run_at=schedule.last_run_at or now,
                 )
                 self.overlap_deferrals += 1
+                self.skipped_by_reason[f"overlap_defer:{schedule.overlap_policy}"] += 1
                 return
             if action == "skip":
                 await self._release_advanced(schedule, trigger, decision, fires, anchor_utc, claimed_revision, now, completed=None)
                 self.overlap_skips += 1
+                self.skipped_by_reason[f"overlap:{schedule.overlap_policy}"] += 1
                 return
 
         if fires:
@@ -238,6 +380,9 @@ class SchedulerEngine:
             invocation, message = await self._build_fire(schedule, fire_time, existing_invocation)
             await self._submit(invocation, message)
             self.fires_dispatched += 1
+            if to_utc(fire_time) < now:
+                self.late_fires += 1
+                self.late_by_policy[policy.value] += 1
             if self._events is not None:
                 self._events.emit(
                     ScheduleFired(
@@ -276,12 +421,14 @@ class SchedulerEngine:
             # The schedule changed while we processed it (pause/update/…):
             # our advancement is stale and was discarded by the backend (SCH-005).
             self.stale_revisions += 1
+            self.skipped_by_reason["stale_revision"] += 1
             logger.info(
                 "schedule %s changed during processing; discarded stale advancement",
                 schedule.id,
             )
         if decision.skipped_count:
             self.misfires += decision.skipped_count
+            self.skipped_by_reason[f"misfire:{policy.value}"] += decision.skipped_count
             logger.info(
                 "schedule %s skipped %d missed fire(s) (policy=%s)",
                 schedule.id,
@@ -395,6 +542,7 @@ class SchedulerEngine:
         )
         if not released:
             self.stale_revisions += 1
+            self.skipped_by_reason["stale_revision"] += 1
         if self._events is not None:
             self._events.emit(
                 ScheduleFired(

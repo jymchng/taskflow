@@ -6,8 +6,10 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
+from taskflow.webadmin import create_app
 from taskflow.webadmin.settings import Settings
 
 
@@ -280,3 +282,83 @@ def test_not_found_errors(client: TestClient) -> None:
     unknown = client.get("/api/does-not-exist")
     assert unknown.status_code == 404
     assert unknown.json()["error"]["code"] == "not_found"
+
+
+# --------------------------------------------------------------------------- #
+# Scheduler introspection (counters, timing, next-runs preview, knobs)
+# --------------------------------------------------------------------------- #
+def test_scheduler_info_reports_counters_and_knobs(
+    client: TestClient,
+    settings: Settings,
+    wait_for: Callable[..., None],
+) -> None:
+    wait_for(
+        lambda: (client.get("/api/scheduler").json().get("counters") or {}).get("ticks", 0) >= 1,
+        message="engine tick",
+    )
+    response = client.get("/api/scheduler")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["running"] is True
+    assert body["tick_interval"] == settings.tick_interval
+    assert body["dispatch_batch_size"] == settings.dispatch_batch_size
+    assert body["counters"]["ticks"] >= 1
+    assert isinstance(body["counters"]["skipped_by_reason"], dict)
+    assert body["tick_timing"]["avg_ms"] >= 0.0
+    assert body["tick_timing"]["max_ms"] >= body["tick_timing"]["last_ms"] >= 0.0
+    assert body["last_tick"]["duration_ms"] >= 0.0
+
+
+def test_next_runs_previews_each_schedule(client: TestClient) -> None:
+    first = _create_interval(client, seconds=300)
+    second = _create_interval(client, seconds=600)
+
+    response = client.get("/api/scheduler/next-runs", params={"occurrences": 3})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["occurrences"] == 3
+    assert body["generated_at"]
+    by_id = {item["schedule_id"]: item for item in body["schedules"]}
+    assert {first, second} <= set(by_id)
+    for schedule_id in (first, second):
+        entry = by_id[schedule_id]
+        assert entry["status"] == "active"
+        assert len(entry["upcoming"]) == 3
+        assert entry["upcoming"] == sorted(entry["upcoming"])
+        assert entry["next_fire_at"] is not None
+
+
+def test_next_runs_query_validation(client: TestClient) -> None:
+    assert client.get("/api/scheduler/next-runs", params={"occurrences": 0}).status_code == 422
+    assert client.get("/api/scheduler/next-runs", params={"limit": 0}).status_code == 422
+
+
+def test_scheduler_endpoints_without_running_engine(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "data", scheduler_enabled=False)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        info = client.get("/api/scheduler")
+        assert info.status_code == 200
+        assert info.json()["running"] is False
+        assert info.json()["counters"] is None
+        assert info.json()["last_tick"] is None
+
+        preview = client.get("/api/scheduler/next-runs")
+        assert preview.status_code == 409
+        assert preview.json()["error"]["code"] == "scheduler_not_running"
+
+
+def test_settings_reject_invalid_engine_knobs(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        Settings(data_dir=tmp_path, tick_interval=0)
+    with pytest.raises(ValueError):
+        Settings(data_dir=tmp_path, dispatch_batch_size=0)
+
+
+def test_settings_read_engine_knobs_from_env(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("TASKFLOW_WEBADMIN_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKFLOW_WEBADMIN_TICK_INTERVAL", "0.5")
+    monkeypatch.setenv("TASKFLOW_WEBADMIN_DISPATCH_BATCH_SIZE", "7")
+    settings = Settings.from_env()
+    assert settings.tick_interval == 0.5
+    assert settings.dispatch_batch_size == 7

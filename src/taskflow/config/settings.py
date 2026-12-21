@@ -40,6 +40,7 @@ class SchedulerConfig:
     # Engine
     engine_enabled: bool = True
     tick_interval: float = 1.0
+    dispatch_batch_size: int = 100
     misfire_grace_seconds: float = 60.0
     misfire_catchup_limit: int = 50
     default_misfire_policy: str = "fire_once"
@@ -76,6 +77,7 @@ class SchedulerConfig:
         valid_timezone(self, "timezone", self.timezone)
         valid_queue(self, "default_queue", self.default_queue)
         positive(self, "tick_interval", self.tick_interval)
+        positive(self, "dispatch_batch_size", float(self.dispatch_batch_size))
         positive(self, "misfire_grace_seconds", self.misfire_grace_seconds)
         positive(self, "misfire_catchup_limit", float(self.misfire_catchup_limit))
         positive(self, "scheduler_lease_seconds", self.scheduler_lease_seconds)
