@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { fileURLToPath, URL } from "node:url";
 
 import react from "@vitejs/plugin-react";
@@ -42,6 +43,15 @@ export default defineConfig(({ mode }) => {
     },
     preview: {
       port: 4173,
+    },
+    test: {
+      // Component tests render into jsdom; the setup file wires up jest-dom
+      // matchers and Testing Library cleanup.
+      environment: "jsdom",
+      setupFiles: ["./src/test/setup.ts"],
+      include: ["src/**/*.{test,spec}.{ts,tsx}"],
+      restoreMocks: true,
+      unstubGlobals: true,
     },
     build: {
       // The bundle-budget check reads .vite/manifest.json to know which chunks
