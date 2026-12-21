@@ -31,6 +31,8 @@ __all__ = [
     "SchedulePatch",
     "ScheduleStats",
     "StatsInfo",
+    "SubmissionCreate",
+    "SubmissionInfo",
     "TaskInfo",
     "TriggerIn",
     "UpcomingRun",
@@ -115,6 +117,32 @@ class SchedulePatch(_StrictModel):
     enabled: bool | None = None
 
 
+class SubmissionCreate(_StrictModel):
+    """One remote task submission.
+
+    ``args``/``kwargs`` are validated against the registered task's signature
+    before the invocation is queued; the remaining fields map onto the
+    scheduler's dispatch options (``queue``, ``priority``, ``delay`` and
+    ``idempotency_key``).
+    """
+
+    task_name: str = Field(min_length=1)
+    args: list[Any] = Field(default_factory=list)
+    kwargs: dict[str, Any] = Field(default_factory=dict)
+    queue: str | None = None
+    priority: int | None = None
+    delay: float | None = Field(default=None, ge=0)
+    idempotency_key: str | None = Field(default=None, min_length=1)
+
+    @field_validator("task_name")
+    @classmethod
+    def _non_empty_task_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("task_name must not be empty")
+        return value
+
+
 # --------------------------------------------------------------------- #
 # Responses
 # --------------------------------------------------------------------- #
@@ -194,6 +222,31 @@ class RunPage(BaseModel):
 
     data: list[RunInfo]
     meta: PageMeta
+
+
+class SubmissionInfo(BaseModel):
+    """A submitted invocation as seen through the remote API.
+
+    ``id`` is the submission identifier; it currently equals
+    ``invocation_id`` because one submission maps one-to-one onto one task
+    invocation (no extra table is needed). Both are returned so clients can
+    depend on the submission vocabulary while the invocation id stays
+    available for taskflow's own inspection commands.
+    """
+
+    id: str
+    invocation_id: str
+    task_name: str
+    status: str
+    queue: str
+    priority: int
+    submitted_at: datetime | None = None
+    scheduled_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    attempts: int = 0
+    result: Any | None = None
+    error: str | None = None
 
 
 class ScheduleCounters(BaseModel):

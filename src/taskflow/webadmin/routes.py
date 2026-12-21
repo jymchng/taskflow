@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi import status as http_status
 
+from taskflow.webadmin.auth import require_api_token
 from taskflow.webadmin.schemas import (
     ErrorResponse,
     HealthInfo,
@@ -17,6 +18,8 @@ from taskflow.webadmin.schemas import (
     SchedulePage,
     SchedulePatch,
     StatsInfo,
+    SubmissionCreate,
+    SubmissionInfo,
     TaskInfo,
 )
 from taskflow.webadmin.service import WebAdminService
@@ -54,6 +57,13 @@ _SERVER: dict[int | str, dict[str, object]] = {
 }
 
 router = APIRouter(prefix="/api")
+# Remote submission routes share one auth dependency; when no API token is
+# configured `require_api_token` is a no-op (open localhost default).
+submissions_router = APIRouter(
+    prefix="/submissions",
+    tags=["submissions"],
+    dependencies=[Depends(require_api_token)],
+)
 
 
 @router.get("/health", response_model=HealthInfo, tags=["health"])
@@ -171,6 +181,49 @@ async def list_runs(
 async def get_run(run_id: str, service: ServiceDep) -> RunInfo:
     """One run by id, enriched with its latest execution attempt."""
     return await service.get_run(run_id)
+
+
+@submissions_router.post(
+    "",
+    response_model=SubmissionInfo,
+    status_code=http_status.HTTP_201_CREATED,
+)
+async def create_submission(
+    payload: SubmissionCreate,
+    service: ServiceDep,
+    response: Response,
+) -> SubmissionInfo:
+    """Submit a task for remote execution (``201``; ``200`` on idempotent replay)."""
+    submission, deduplicated = await service.submit(payload)
+    if deduplicated:
+        response.status_code = http_status.HTTP_200_OK
+    return submission
+
+
+@submissions_router.get("", response_model=list[SubmissionInfo])
+async def list_submissions(
+    service: ServiceDep,
+    status: str | None = None,
+    task: str | None = None,
+    limit: int = Query(default=50, ge=1, le=500),
+) -> list[SubmissionInfo]:
+    """Recent submissions, newest first, filterable by status and task name."""
+    return await service.list_submissions(status=status, task=task, limit=limit)
+
+
+@submissions_router.get("/{submission_id}", response_model=SubmissionInfo)
+async def get_submission(submission_id: str, service: ServiceDep) -> SubmissionInfo:
+    """One submission with its status, result/error and timestamps."""
+    return await service.get_submission(submission_id)
+
+
+@submissions_router.delete("/{submission_id}", response_model=SubmissionInfo)
+async def cancel_submission(submission_id: str, service: ServiceDep) -> SubmissionInfo:
+    """Cancel a pending submission (``409`` once it is terminal or running)."""
+    return await service.cancel_submission(submission_id)
+
+
+router.include_router(submissions_router)
 
 
 @router.get("/stats", response_model=StatsInfo, tags=["stats"])
