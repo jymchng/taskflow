@@ -4,27 +4,83 @@ Implemented with the standard library's ``argparse`` so the core package
 keeps zero runtime dependencies (see docs/adr/0004-cli-tooling.md; Typer or
 Click can be adopted later without changing the command surface).
 
-Exit codes: ``0`` success, ``1`` operational error, ``2`` usage error.
+Exit codes: ``0`` success, ``1`` operational error, ``2`` usage error,
+``130`` interrupted (Ctrl+C).
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
+import os
+import platform
 import sys
 from typing import Any
 
 from taskflow import __version__
 from taskflow.config.settings import SchedulerConfig, WorkerConfig, load_config_file
+from taskflow.exceptions import (
+    BackendUnavailableError,
+    ConfigurationError,
+    NotFoundError,
+    UnsupportedCapabilityError,
+)
 
 __all__ = ["main"]
+
+#: Minimum interpreter supported by the package (see ``requires-python``).
+_REQUIRED_PYTHON = (3, 12)
+
+#: Optional integrations advertised by the package extras, as
+#: ``(import name, extra, what it unlocks)``. Kept in sync with pyproject.toml.
+_OPTIONAL_INTEGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("croniter", "cron", "cron expressions with seconds/aliases"),
+    ("redis", "redis", "Redis queue, coordination and result backends"),
+    ("psycopg", "postgres", "PostgreSQL persistence and queue backends"),
+    ("pydantic", "pydantic", "pydantic model serialization"),
+    ("yaml", "yaml", "YAML configuration files"),
+    ("prometheus_client", "metrics", "Prometheus metrics exporter"),
+)
+
+_EPILOG = """\
+examples:
+  taskflow version
+  taskflow doctor
+  taskflow doctor --config taskflow.toml --json
+  taskflow --config taskflow.toml worker start --app myapp.tasks --queues default,reports
+  taskflow scheduler start --app myapp.tasks
+  taskflow task list --status failed --json
+  taskflow task inspect <task-id>
+  taskflow queue inspect default --json
+  taskflow schedule preview <schedule-id> --occurrences 3
+  taskflow diagnose --json
+  taskflow backend health --json
+
+exit codes:
+  0    success
+  1    operational error (bad config, unreachable backend, unknown id)
+  2    usage error (bad arguments, destructive command without --yes)
+  130  interrupted (Ctrl+C)
+
+Set TASKFLOW_DEBUG=1 to see a full traceback for unexpected errors.
+See docs/cli.md for the complete command reference.
+"""
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="taskflow",
         description="taskflow CLI: run workers, schedulers and inspect system state",
+        epilog=_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"taskflow {__version__}",
+        help="print the taskflow version and exit",
     )
     parser.add_argument("--config", "-c", help="path to taskflow.toml/json config", default=None)
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
@@ -131,6 +187,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # diagnose / audit / events / config
     sub.add_parser("diagnose", help="find stalled tasks, expired leases, unpublished outbox, backlogs", parents=[common])
+    sub.add_parser(
+        "doctor",
+        help="check the local install: Python, taskflow, optional integrations and config",
+        parents=[common],
+    )
     audit_parser = sub.add_parser("audit", help="audit log operations")
     audit_sub = audit_parser.add_subparsers(dest="action", required=True)
     audit_list_cmd = audit_sub.add_parser("list", help="list audit records", parents=[common])
@@ -148,7 +209,7 @@ def _build_parser() -> argparse.ArgumentParser:
     config_parser = sub.add_parser("config", help="configuration operations")
     config_sub = config_parser.add_subparsers(dest="action", required=True)
     config_sub.add_parser("show", help="print effective configuration", parents=[common])
-    config_sub.add_parser("validate", help="validate configuration and exit")
+    config_sub.add_parser("validate", help="validate configuration and exit", parents=[common])
 
     # backend / misc
     backend_parser = sub.add_parser("backend", help="backend operations")
@@ -156,7 +217,7 @@ def _build_parser() -> argparse.ArgumentParser:
     backend_sub.add_parser("health", help="check backend connectivity", parents=[common])
     backend_sub.add_parser("capabilities", help="declared backend capabilities", parents=[common])
     sub.add_parser("plugins", help="list discovered taskflow extensions", parents=[common])
-    sub.add_parser("version", help="print version")
+    sub.add_parser("version", help="print version", parents=[common])
     return parser
 
 
@@ -204,6 +265,105 @@ def _format_row(value: Any) -> str:
     return str(value)
 
 
+def _fail(message: str, *, hint: str | None = None, code: int = 1) -> int:
+    """Print one friendly error (and optional hint) to stderr and return *code*."""
+    print(f"error: {message}", file=sys.stderr)
+    if hint:
+        print(f"hint: {hint}", file=sys.stderr)
+    return code
+
+
+def _hint_for(exc: BaseException) -> str | None:
+    """Actionable next step for an expected error, or ``None`` if unknown."""
+    if isinstance(exc, ConfigurationError):
+        return "check the config file (--config PATH), then run `taskflow --config PATH config validate`"
+    if isinstance(exc, FileNotFoundError):
+        return "check that the path exists and is readable"
+    if isinstance(exc, NotFoundError):
+        return "list existing ids with `taskflow task list`, `taskflow schedule list` or `taskflow dead-letter list`"
+    if isinstance(exc, BackendUnavailableError):
+        return "verify the backend connection settings and that the service is running"
+    if isinstance(exc, UnsupportedCapabilityError):
+        return "the configured backend does not support this; see `taskflow backend capabilities`"
+    if isinstance(exc, ImportError):
+        return "the --app module must be importable from the working directory or PYTHONPATH"
+    if isinstance(exc, ValueError):
+        return "invalid value; see `taskflow <command> --help` for accepted values"
+    return None
+
+
+def _probe_module(name: str) -> bool:
+    """True when *name* can be imported, without importing it."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):  # a broken parent package can raise
+        return False
+
+
+def _collect_doctor_checks(config_path: str | None) -> dict[str, dict[str, Any]]:
+    checks: dict[str, dict[str, Any]] = {}
+    required = f"{_REQUIRED_PYTHON[0]}.{_REQUIRED_PYTHON[1]}"
+    python_ok = sys.version_info[:2] >= _REQUIRED_PYTHON
+    checks["python"] = {
+        "status": "ok" if python_ok else "fail",
+        "detail": f"{platform.python_version()} (requires >= {required})",
+        "hint": None if python_ok else f"install Python {required} or newer and re-run taskflow",
+    }
+    checks["taskflow"] = {"status": "ok", "detail": __version__, "hint": None}
+    for module, extra, purpose in _OPTIONAL_INTEGRATIONS:
+        available = _probe_module(module)
+        checks[module] = {
+            "status": "ok" if available else "optional",
+            "detail": purpose if available else f"{purpose} (not installed)",
+            "hint": None if available else f"pip install 'taskflow[{extra}]'",
+        }
+    if config_path:
+        try:
+            data = load_config_file(config_path)
+            SchedulerConfig.from_dict(data.get("scheduler", data)).validate()
+        except Exception as exc:
+            checks["config"] = {
+                "status": "fail",
+                "detail": f"{config_path}: {exc}",
+                "hint": "fix the file, then check it with `taskflow --config PATH config show`",
+            }
+        else:
+            checks["config"] = {"status": "ok", "detail": config_path, "hint": None}
+    return checks
+
+
+def _run_doctor(args: argparse.Namespace) -> int:
+    checks = _collect_doctor_checks(getattr(args, "config", None))
+    failed = [name for name, check in checks.items() if check["status"] == "fail"]
+    optional = [name for name, check in checks.items() if check["status"] == "optional"]
+    healthy = not failed
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "healthy": healthy,
+                    "checks": checks,
+                    "hints": [check["hint"] for check in checks.values() if check.get("hint")],
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"taskflow doctor  (taskflow {__version__}, python {platform.python_version()})")
+        for name, check in checks.items():
+            print(f"  {check['status']:<8} {name:<16} {check['detail']}")
+            if check.get("hint"):
+                print(f"           {'':<16} hint: {check['hint']}")
+        if healthy:
+            summary = "core is healthy"
+            if optional:
+                summary += f"; optional integrations missing: {', '.join(optional)}"
+            print(summary)
+        else:
+            print(f"unhealthy: {len(failed)} check(s) failed: {', '.join(failed)}", file=sys.stderr)
+    return 0 if healthy else 1
+
+
 async def _build_scheduler(args: argparse.Namespace) -> Any:
     from taskflow.config.settings import load_config_file as _load
     from taskflow.scheduler.scheduler import Scheduler
@@ -240,8 +400,14 @@ async def _build_scheduler(args: argparse.Namespace) -> Any:
 
 async def _run_command(args: argparse.Namespace) -> int:
     if args.command == "version":
-        print(f"taskflow {__version__}")
+        if getattr(args, "json", False):
+            _emit(args, {"name": "taskflow", "version": __version__, "python": platform.python_version()})
+        else:
+            print(f"taskflow {__version__}")
         return 0
+
+    if args.command == "doctor":
+        return _run_doctor(args)
 
     if args.command == "worker" and args.action == "start":
         module = _import_app(args.app)
@@ -320,11 +486,12 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
             try:
                 info = await scheduler.handle_info(args.task_id)
             except Exception as exc:
-                print(f"error: {exc}", file=sys.stderr)
-                return 1
+                return _fail(str(exc), hint=_hint_for(exc))
             if info is None:
-                print(f"error: task {args.task_id} not found", file=sys.stderr)
-                return 1
+                return _fail(
+                    f"task {args.task_id} not found",
+                    hint="list task ids with `taskflow task list`",
+                )
             history = await scheduler.get_execution_history(args.task_id, limit=10)
             info["executions"] = len(history.items)
             _emit(args, info)
@@ -410,8 +577,11 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
             return 0
         if args.action == "delete":
             if not getattr(args, "yes", False):
-                print("destructive command; pass --yes to confirm", file=sys.stderr)
-                return 2
+                return _fail(
+                    "destructive command; pass --yes to confirm",
+                    hint="re-run with --yes (non-interactive) after checking the schedule id",
+                    code=2,
+                )
             await scheduler.delete_schedule(args.schedule_id)
             _emit(args, {"schedule": args.schedule_id, "status": "deleted"})
             return 0
@@ -455,15 +625,19 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
         if args.action == "inspect":
             document = await scheduler.get_workflow(args.workflow_id)
             if document is None:
-                print(f"error: workflow {args.workflow_id} not found", file=sys.stderr)
-                return 1
+                return _fail(
+                    f"workflow {args.workflow_id} not found",
+                    hint="list workflow ids with `taskflow workflow list`",
+                )
             _emit(args, document)
             return 0
         if args.action == "graph":
             graph = await scheduler.workflow_graph(args.workflow_id)
             if graph is None:
-                print(f"error: workflow {args.workflow_id} not found", file=sys.stderr)
-                return 1
+                return _fail(
+                    f"workflow {args.workflow_id} not found",
+                    hint="list workflow ids with `taskflow workflow list`",
+                )
             if getattr(args, "json", False):
                 _emit(args, graph)
             else:
@@ -499,8 +673,10 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
         if args.action == "inspect":
             record = await scheduler.get_dead_letter(args.dead_letter_id)
             if record is None:
-                print(f"error: dead letter {args.dead_letter_id} not found", file=sys.stderr)
-                return 1
+                return _fail(
+                    f"dead letter {args.dead_letter_id} not found",
+                    hint="list dead letters with `taskflow dead-letter list`",
+                )
             import json as _json
 
             _emit(
@@ -521,14 +697,19 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
         if args.action == "retry":
             handle = await scheduler.retry_dead_letter(args.dead_letter_id)
             if handle is None:
-                print(f"error: dead letter {args.dead_letter_id} not found", file=sys.stderr)
-                return 1
+                return _fail(
+                    f"dead letter {args.dead_letter_id} not found",
+                    hint="list dead letters with `taskflow dead-letter list`",
+                )
             _emit(args, {"dead_letter": args.dead_letter_id, "requeued": handle.id})
             return 0
         if args.action == "discard":
             if not getattr(args, "yes", False):
-                print("destructive command; pass --yes to confirm", file=sys.stderr)
-                return 2
+                return _fail(
+                    "destructive command; pass --yes to confirm",
+                    hint="re-run with --yes (non-interactive) after checking the dead letter id",
+                    code=2,
+                )
             ok = await scheduler.discard_dead_letter(args.dead_letter_id)
             _emit(args, {"dead_letter": args.dead_letter_id, "discarded": ok})
             return 0 if ok else 1
@@ -615,8 +796,11 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
         _emit(args, [info.to_dict() for info in discover_extensions()])
         return 0
 
-    print(f"unknown command: {args.command} {getattr(args, 'action', '')}", file=sys.stderr)
-    return 2
+    return _fail(
+        f"unknown command: {args.command} {getattr(args, 'action', '')}".rstrip(),
+        hint="see `taskflow --help` for the command list",
+        code=2,
+    )
 
 
 def _print_workflow_graph(graph: dict[str, Any]) -> None:
@@ -643,11 +827,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return asyncio.run(_run_command(args))
     except KeyboardInterrupt:  # pragma: no cover
-        print("\ninterrupted")
+        print("\ninterrupted", file=sys.stderr)
         return 130
     except Exception as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
+        # Expected user errors get a friendly message + hint, never a traceback.
+        # TASKFLOW_DEBUG=1 opts into the full traceback for bug reports.
+        if os.environ.get("TASKFLOW_DEBUG"):
+            raise
+        return _fail(str(exc) or type(exc).__name__, hint=_hint_for(exc))
 
 
 if __name__ == "__main__":  # pragma: no cover
