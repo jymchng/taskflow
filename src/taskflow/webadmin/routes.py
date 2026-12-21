@@ -1,0 +1,133 @@
+"""HTTP routes for the web console API (all JSON under ``/api``)."""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import status as http_status
+
+from taskflow.webadmin.schemas import (
+    HealthInfo,
+    RunInfo,
+    ScheduleCreate,
+    ScheduleInfo,
+    SchedulePatch,
+    StatsInfo,
+    TaskInfo,
+)
+from taskflow.webadmin.service import WebAdminService
+
+__all__ = ["get_service", "router"]
+
+
+def get_service(request: Request) -> WebAdminService:
+    """FastAPI dependency returning the app's service instance."""
+    service: WebAdminService = request.app.state.service
+    return service
+
+
+ServiceDep = Annotated[WebAdminService, Depends(get_service)]
+
+router = APIRouter(prefix="/api")
+
+
+@router.get("/health", response_model=HealthInfo, tags=["health"])
+async def health(service: ServiceDep) -> HealthInfo:
+    """Liveness/readiness summary of the console and its scheduler."""
+    return await service.health()
+
+
+@router.get("/tasks", response_model=list[TaskInfo], tags=["tasks"])
+async def list_tasks(service: ServiceDep) -> list[TaskInfo]:
+    """Registered task definitions available to schedules."""
+    return service.list_tasks()
+
+
+@router.get("/schedules", response_model=list[ScheduleInfo], tags=["schedules"])
+async def list_schedules(service: ServiceDep) -> list[ScheduleInfo]:
+    """All persisted schedules, soonest fire first."""
+    return await service.list_schedules()
+
+
+@router.post(
+    "/schedules",
+    response_model=ScheduleInfo,
+    status_code=http_status.HTTP_201_CREATED,
+    tags=["schedules"],
+)
+async def create_schedule(payload: ScheduleCreate, service: ServiceDep) -> ScheduleInfo:
+    """Create a persisted schedule (cron, interval or one-shot)."""
+    return await service.create_schedule(payload)
+
+
+@router.get("/schedules/{schedule_id}", response_model=ScheduleInfo, tags=["schedules"])
+async def get_schedule(schedule_id: str, service: ServiceDep) -> ScheduleInfo:
+    """One schedule by id."""
+    return await service.get_schedule(schedule_id)
+
+
+@router.patch("/schedules/{schedule_id}", response_model=ScheduleInfo, tags=["schedules"])
+async def patch_schedule(
+    schedule_id: str, payload: SchedulePatch, service: ServiceDep
+) -> ScheduleInfo:
+    """Update a schedule's trigger, queue, description, limits or enabled state."""
+    return await service.patch_schedule(schedule_id, payload)
+
+
+@router.delete(
+    "/schedules/{schedule_id}",
+    status_code=http_status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+    tags=["schedules"],
+)
+async def delete_schedule(schedule_id: str, service: ServiceDep) -> Response:
+    """Delete a schedule permanently."""
+    await service.delete_schedule(schedule_id)
+    return Response(status_code=http_status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/schedules/{schedule_id}/pause", response_model=ScheduleInfo, tags=["schedules"])
+async def pause_schedule(schedule_id: str, service: ServiceDep) -> ScheduleInfo:
+    """Pause a schedule (kept, but no fires until resumed)."""
+    return await service.pause_schedule(schedule_id)
+
+
+@router.post("/schedules/{schedule_id}/resume", response_model=ScheduleInfo, tags=["schedules"])
+async def resume_schedule(schedule_id: str, service: ServiceDep) -> ScheduleInfo:
+    """Resume a paused schedule and recompute its next fire."""
+    return await service.resume_schedule(schedule_id)
+
+
+@router.post(
+    "/schedules/{schedule_id}/run-now",
+    response_model=RunInfo,
+    status_code=http_status.HTTP_202_ACCEPTED,
+    tags=["schedules"],
+)
+async def run_now(schedule_id: str, service: ServiceDep) -> RunInfo:
+    """Dispatch the schedule's task immediately and return the queued run."""
+    return await service.run_now(schedule_id)
+
+
+@router.get("/runs", response_model=list[RunInfo], tags=["runs"])
+async def list_runs(
+    service: ServiceDep,
+    schedule_id: str | None = None,
+    status: str | None = None,
+    limit: int = Query(default=50, ge=1, le=500),
+) -> list[RunInfo]:
+    """Recorded runs, newest first, filterable by schedule and status."""
+    return await service.list_runs(schedule_id=schedule_id, status=status, limit=limit)
+
+
+@router.get("/runs/{run_id}", response_model=RunInfo, tags=["runs"])
+async def get_run(run_id: str, service: ServiceDep) -> RunInfo:
+    """One run by id, enriched with its latest execution attempt."""
+    return await service.get_run(run_id)
+
+
+@router.get("/stats", response_model=StatsInfo, tags=["stats"])
+async def stats(service: ServiceDep) -> StatsInfo:
+    """Schedule and run counters plus the upcoming fires."""
+    return await service.stats()

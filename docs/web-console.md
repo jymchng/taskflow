@@ -1,0 +1,247 @@
+# Web console backend
+
+The `taskflow.webadmin` package is the FastAPI backend for the taskflow web
+console. It exposes a JSON admin API under `/api`, drives a **real
+`Scheduler`** backed by SQLite, and serves the built single-page console from
+the same process in production.
+
+The web stack is optional: the zero-dependency core is unchanged and nothing
+in `taskflow.webadmin` is imported unless you use it.
+
+```bash
+pip install -e ".[web]"      # fastapi + uvicorn[standard]
+python -m taskflow.webadmin # http://127.0.0.1:8000 (API docs at /api/docs)
+```
+
+## Architecture
+
+```
+Browser
+   │
+   ▼
+FastAPI app (taskflow.webadmin)
+   ├── /api/*  ──►  WebAdminService
+   │                   ├── Scheduler (engine + built-in worker)
+   │                   │     ├── registry  (task definitions)
+   │                   │     ├── engine    (claims due schedules, fires runs)
+   │                   │     └── worker    (executes queued invocations)
+   │                   └── SQLiteQueue / SQLitePersistence /
+   │                         SQLiteResultStore / SQLiteCoordination
+   │                         (one file: <data_dir>/taskflow.sqlite3)
+   ├── /assets/*  ──► StaticFiles(web/dist/assets)
+   └── /*         ──► SPA fallback (web/dist/index.html)
+```
+
+Schedules created through the API are ordinary persisted taskflow schedules,
+so the engine fires them like any other schedule. Every fire creates a task
+invocation, which the console calls a **run**.
+
+### Package layout
+
+| File | Contents |
+|---|---|
+| `__init__.py` | `create_app()` factory, error handlers, SPA fallback |
+| `settings.py` | `Settings` (environment configuration, data directory) |
+| `schemas.py` | Pydantic request/response models and trigger shapes |
+| `service.py` | `WebAdminService`: Scheduler wiring plus API operations |
+| `routes.py` | FastAPI router for every `/api` endpoint |
+| `tasks.py` | Bundled `ping` demo task |
+| `__main__.py` | uvicorn entry point |
+
+## Configuration
+
+Every setting can be passed to `Settings(...)` or set through an environment
+variable:
+
+| Setting | Environment variable | Default |
+|---|---|---|
+| Data directory | `TASKFLOW_WEBADMIN_DATA_DIR` | `data` |
+| SQLite database | `TASKFLOW_WEBADMIN_DATABASE` | `<data_dir>/taskflow.sqlite3` |
+| Bind host | `TASKFLOW_WEBADMIN_HOST` | `127.0.0.1` |
+| Bind port | `TASKFLOW_WEBADMIN_PORT` | `8000` |
+| CORS origins (comma separated) | `TASKFLOW_WEBADMIN_CORS_ORIGINS` | none (same origin) |
+| Built SPA directory | `TASKFLOW_WEBADMIN_WEB_DIST` | none (API only) |
+| Scheduler tick interval | `TASKFLOW_WEBADMIN_TICK_INTERVAL` | `1.0` |
+| Start the scheduler | `TASKFLOW_WEBADMIN_SCHEDULER` | `true` |
+| OpenAPI title | `TASKFLOW_WEBADMIN_TITLE` | `taskflow web console` |
+
+The data directory and database parent are created on startup.
+
+## Running
+
+```bash
+# from an installed package
+python -m taskflow.webadmin
+
+# or with uvicorn directly (factory)
+uvicorn --factory taskflow.webadmin:create_app --host 127.0.0.1 --port 8000
+```
+
+In development the frontend dev server usually proxies `/api` here; in
+production build the SPA and point the service at it:
+
+```bash
+npm run build                       # writes web/dist
+TASKFLOW_WEBADMIN_WEB_DIST=web/dist python -m taskflow.webadmin
+```
+
+When `web/dist/index.html` exists, every non-`/api` route falls back to it
+(client-side routing), `/assets` is served by `StaticFiles`, and other files in
+the directory are served as-is. Without a build, non-API routes return the JSON
+error envelope with a hint.
+
+### Registering your tasks
+
+The standalone service registers a `ping` demo task so the console works out
+of the box. Embedding applications pass their own decorated tasks:
+
+```python
+from taskflow import task
+from taskflow.webadmin import create_app
+
+@task(name="reports.nightly", description="Build the nightly report")
+async def nightly_report() -> str:
+    return "ok"
+
+app = create_app(tasks=[nightly_report])
+```
+
+`create_app(settings=..., scheduler=..., service=...)` also accepts an existing
+`Scheduler` or `WebAdminService` for embedding; the app owns their
+start/stop lifecycle for the duration of its lifespan.
+
+## API
+
+All endpoints are JSON under `/api`. Interactive docs: `/api/docs`,
+OpenAPI document: `/api/openapi.json`.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/health` | `{status, version, scheduler_running, database}` |
+| GET | `/api/tasks` | Registered task definitions `[{name, queue, description?}]` |
+| GET | `/api/schedules` | All schedules, soonest fire first |
+| POST | `/api/schedules` | Create a schedule (`201`) |
+| GET | `/api/schedules/{id}` | One schedule |
+| PATCH | `/api/schedules/{id}` | Update trigger/queue/description/limits/enabled |
+| DELETE | `/api/schedules/{id}` | Delete (`204`) |
+| POST | `/api/schedules/{id}/pause` | Pause |
+| POST | `/api/schedules/{id}/resume` | Resume and recompute the next fire |
+| POST | `/api/schedules/{id}/run-now` | Dispatch immediately (`202`, returns the run) |
+| GET | `/api/runs?schedule_id=&status=&limit=` | Recorded runs, newest first |
+| GET | `/api/runs/{id}` | One run, enriched with its latest execution |
+| GET | `/api/stats` | Schedule/run counters and upcoming fires |
+
+Collection endpoints return JSON arrays. `limit` is `1..500` (default `50`).
+
+### Schedule object
+
+```json
+{
+  "id": "sch_...",
+  "task_name": "ping",
+  "trigger": {"kind": "cron", "expr": "*/5 * * * *", "timezone": "UTC"},
+  "enabled": true,
+  "status": "active",
+  "next_fire_at": "2026-12-21T17:30:00Z",
+  "created_at": "2026-12-21T17:15:00Z",
+  "updated_at": "2026-12-21T17:15:00Z",
+  "queue": "default",
+  "description": null,
+  "stats": {"run_count": 0, "last_fire_at": null}
+}
+```
+
+`enabled` is `status == "active"`; `status` is included so paused, disabled
+and completed schedules are distinguishable. `stats.run_count` and
+`stats.last_fire_at` come from the persisted schedule record.
+
+### Trigger shapes
+
+Create and update requests use the console vocabulary:
+
+```json
+{"kind": "cron", "expr": "*/5 * * * *", "timezone": "UTC"}
+{"kind": "interval", "seconds": 60}
+{"kind": "once", "run_at": "2026-12-31T23:00:00Z"}
+```
+
+`interval` also accepts `fixed_rate` (default `true`). Responses normalize the
+same three kinds from the persisted spec. Schedules created elsewhere with
+other taskflow trigger types (calendar, composite, event) are passed through
+with `kind` equal to the stored type and their raw fields, rather than being
+invented or dropped.
+
+### Run object
+
+```json
+{
+  "id": "inv_...",
+  "schedule_id": "sch_...",
+  "task_name": "ping",
+  "status": "succeeded",
+  "started_at": "2026-12-21T17:16:00Z",
+  "finished_at": "2026-12-21T17:16:00Z",
+  "duration_ms": 12,
+  "error": null,
+  "queue": "default",
+  "attempts": 1
+}
+```
+
+### Errors
+
+Every failure uses one envelope with an appropriate HTTP status:
+
+```json
+{"error": {"code": "schedule_not_found", "message": "schedule 'sch_x' does not exist", "hint": "GET /api/schedules lists existing schedules"}}
+```
+
+| Status | Codes |
+|---|---|
+| 404 | `schedule_not_found`, `run_not_found`, `task_not_found`, `not_found` |
+| 409 | `task_not_registered` |
+| 422 | `validation_error`, `unknown_task`, `invalid_trigger`, `invalid_status` |
+| 500 | `internal_error` |
+
+## Where the data comes from (honest adaptations)
+
+- **Schedules** are `ScheduleRecord` rows owned by the Scheduler. `next_fire_at`
+  is `next_run_at`, `enabled` is derived from `ScheduleStatus.ACTIVE`.
+- **Runs** are task invocations. `id`, `task_name`, `status`, `started_at`,
+  `finished_at`, `error` (last error) and `attempts` come from the invocation;
+  `duration_ms` and a precise error come from its latest execution attempt when
+  one exists. One-shot schedules pre-create their invocation, and taskflow's
+  fire path does not copy `schedule_id` onto it, so the API recovers the link
+  from `ScheduleRecord.options["invocation_id"]` when `schedule_id` is absent.
+- **`run-now`** dispatches through the same invocation/dispatch path the
+  scheduling engine uses for a due fire, because `Scheduler` has no public
+  "fire this schedule now" method. The invocation is attributed to the
+  schedule and the action is written to the audit log.
+- The service is intentionally single-user (no authentication): deploy it
+  behind your own auth proxy if it is exposed beyond localhost.
+
+## Development
+
+```bash
+uv venv && uv pip install -e ".[dev]"   # includes fastapi, uvicorn, httpx
+pytest tests/webadmin -q                # API + SPA tests (TestClient)
+ruff check src tests                   # lint
+mypy src/taskflow                       # types
+```
+
+Tests live in `tests/webadmin/` and cover health, task listing, schedule CRUD,
+trigger validation, pause/resume, run-now execution, failure recording, run
+filters, 404/validation envelopes and SPA fallback. They use FastAPI's
+`TestClient` with a temporary SQLite database per test and a fast scheduler
+tick, so no external services are required.
+
+## Deployment
+
+- One process is enough: uvicorn serves the API, the scheduler engine, the
+  built-in worker and the SPA. Keep SQLite on a local disk (not NFS).
+- For multiple app processes sharing one SQLite file, the engine's atomic
+  schedule claims keep fires from duplicating, but one process is the
+  documented default.
+- Set CORS origins only when the frontend is served from another origin.
+- Back up the SQLite file like any other database; all console state
+  (schedules and runs) lives there.
