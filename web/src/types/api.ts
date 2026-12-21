@@ -67,11 +67,24 @@ export interface ScheduleStats {
  */
 export interface Schedule {
   id: string;
+  /**
+   * Display name. The admin API's schedule payload currently returns
+   * `task_name` instead, so consumers should prefer `name` when present and
+   * fall back (see the runs feature's scheduleTitle helper).
+   */
+  name?: string;
+  /** Console reading of the task; the API field is `task_name`. */
+  task?: string;
   task_name: string;
   trigger: Trigger;
   enabled: boolean;
   status: ScheduleStatus | string;
+  /** The API's field is `next_fire_at`; `next_run_at` is the console alias. */
   next_fire_at?: string | null;
+  next_run_at?: string | null;
+  last_run_at?: string | null;
+  runs_total?: number;
+  runs_failed?: number;
   queue?: string;
   description?: string | null;
   stats?: ScheduleStats;
@@ -99,11 +112,21 @@ export interface ScheduleUpdate {
   enabled?: boolean;
 }
 
+/**
+ * Invocation states from the scheduler (`taskflow.core.states.TaskState`).
+ * The API returns the raw value, so `Run.status` stays open to unknown states
+ * from a newer backend.
+ */
 export type RunStatus =
+  | "pending"
+  | "scheduled"
   | "queued"
+  | "claimed"
   | "running"
+  | "retrying"
   | "succeeded"
   | "failed"
+  | "timed_out"
   | "cancelled";
 
 export interface RunError {
@@ -121,6 +144,11 @@ export interface Run {
   started_at?: string | null;
   finished_at?: string | null;
   duration_ms?: number | null;
+  /**
+   * The API returns the last error as a formatted string (taskflow includes
+   * the traceback when it has one); structured errors are kept for
+   * compatibility with older payloads.
+   */
   error?: RunError | string | null;
   queue?: string;
   attempts?: number;

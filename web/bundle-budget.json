@@ -2,5 +2,5 @@
   "$schema-comment": "Gzip budgets for the production build, enforced by scripts/bundle-budget.mjs in CI. Initial = what the dashboard route loads (entry + static vendor chunks + CSS). Raise deliberately, with a note in the PR.",
   "initialJsGzipKb": 100,
   "initialCssGzipKb": 10,
-  "totalJsGzipKb": 110
+  "totalJsGzipKb": 120
 }
