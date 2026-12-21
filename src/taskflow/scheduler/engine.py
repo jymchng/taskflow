@@ -33,7 +33,7 @@ from taskflow.events.events import ScheduleFired, WorkerLost
 from taskflow.persistence.protocols import InvocationFilter
 from taskflow.scheduler.event_trigger import event_type_matches
 from taskflow.scheduler.misfires import MisfirePolicy, resolve_misfires
-from taskflow.scheduler.triggers import build_trigger
+from taskflow.scheduler.trigger_cache import TriggerCache
 
 logger = logging.getLogger("taskflow.engine")
 
@@ -95,6 +95,10 @@ class SchedulerEngine:
         self._default_policy = MisfirePolicy(default_misfire_policy)
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        # Trigger objects are pure per spec: sharing them across ticks and
+        # schedules avoids re-parsing cron expressions on every dispatch.
+        self._triggers = TriggerCache()
+        self._policy_cache: dict[str, MisfirePolicy] = {}
         # Event-driven schedules cache (SCH/PRD 4.1 EventTrigger).
         self._event_schedules: dict[str, tuple[str, Any]] = {}  # id -> (event_type, record)
         self._last_event_refresh = 0.0
@@ -126,17 +130,29 @@ class SchedulerEngine:
             await self._coordinator.shutdown()
 
     # ------------------------------------------------------------------ #
+    async def tick_once(self, now: datetime | None = None) -> None:
+        """Run one tick's hot path: leadership, due schedules, outbox drain.
+
+        No sleeping and no interval-gated maintenance; the periodic loop calls
+        this every iteration and handles recovery/cleanup/event refresh around
+        it. Exposed so benchmarks and tests can drive single ticks
+        deterministically with an injected clock.
+        """
+        if now is None:
+            now = await self._now()
+        leading = await self._coordinator.renew_leadership(now)
+        if leading:
+            await self._process_schedules(now)
+        await self._dispatcher.drain_outbox()
+        self.ticks += 1
+
     async def _run(self) -> None:
         last_queue_recovery = 0.0
         last_cleanup = 0.0
         while not self._stop.is_set():
             try:
                 now = await self._now()
-                leading = await self._coordinator.renew_leadership(now)
-                if leading:
-                    await self._process_schedules(now)
-                await self._dispatcher.drain_outbox()
-                self.ticks += 1
+                await self.tick_once(now)
 
                 now_monotonic = time.monotonic()
                 if now_monotonic - last_queue_recovery >= self._queue_recovery_interval:
@@ -175,9 +191,10 @@ class SchedulerEngine:
                 )
 
     async def _fire_schedule(self, schedule: Any, now: datetime) -> None:
-        trigger = build_trigger(schedule.trigger, default_timezone=schedule.timezone)
+        trigger = self._triggers.get(schedule.trigger, schedule.timezone)
         anchor = schedule.start_at or schedule.created_at or now
-        policy = MisfirePolicy(schedule.misfire_policy or self._default_policy.value)
+        anchor_utc = to_utc(anchor)
+        policy = self._misfire_policy(schedule.misfire_policy or self._default_policy.value)
         decision = resolve_misfires(
             trigger,
             last_run=schedule.last_run_at,
@@ -185,7 +202,7 @@ class SchedulerEngine:
             grace_seconds=self._grace,
             policy=policy,
             catchup_limit=self._catchup_limit,
-            anchor=to_utc(anchor),
+            anchor=anchor_utc,
         )
         claimed_revision = schedule.revision
 
@@ -205,11 +222,14 @@ class SchedulerEngine:
                 self.overlap_deferrals += 1
                 return
             if action == "skip":
-                await self._release_advanced(schedule, trigger, decision, fires, anchor, claimed_revision, now, completed=None)
+                await self._release_advanced(schedule, trigger, decision, fires, anchor_utc, claimed_revision, now, completed=None)
                 self.overlap_skips += 1
                 return
 
-        last_fire = max((to_utc(f) for f in fires), default=schedule.last_run_at)
+        if fires:
+            last_fire: datetime | None = max(to_utc(f) for f in fires)
+        else:
+            last_fire = schedule.last_run_at
         existing_invocation = None
         pre_created_id = (schedule.options or {}).get("invocation_id")
         if pre_created_id:
@@ -231,13 +251,17 @@ class SchedulerEngine:
         run_count = schedule.run_count + len(fires)
         next_run = decision.next_after
         if next_run is None:
-            next_run = trigger.next_fire_time(after=now, anchor=to_utc(anchor), last_fire=last_fire)
+            next_run = trigger.next_fire_time(after=now, anchor=anchor_utc, last_fire=last_fire)
         status: ScheduleStatus | None = None
         if next_run is None:
             status = ScheduleStatus.COMPLETED
         if schedule.max_runs is not None and run_count >= schedule.max_runs:
             status = ScheduleStatus.COMPLETED
-        if schedule.end_at is not None and next_run is not None and to_utc(next_run) > to_utc(schedule.end_at):
+        if (
+            schedule.end_at is not None
+            and next_run is not None
+            and to_utc(next_run) > to_utc(schedule.end_at)
+        ):
             status = ScheduleStatus.COMPLETED
 
         released = await self._coordinator.release(
@@ -265,19 +289,28 @@ class SchedulerEngine:
                 policy.value,
             )
 
+    def _misfire_policy(self, value: str) -> MisfirePolicy:
+        """Intern ``MisfirePolicy`` members (construction also validates)."""
+        policy = self._policy_cache.get(value)
+        if policy is None:
+            policy = MisfirePolicy(value)
+            self._policy_cache[value] = policy
+        return policy
+
     async def _release_advanced(
-        self, schedule: Any, trigger: Any, decision: Any, fires: list, anchor: Any,
+        self, schedule: Any, trigger: Any, decision: Any, fires: list, anchor_utc: Any,
         claimed_revision: int, now: datetime, completed: Any,
     ) -> None:
         """Release the claim advancing the schedule WITHOUT dispatching fires."""
+        fires_last = max((to_utc(f) for f in fires), default=None)
         next_run = decision.next_after or trigger.next_fire_time(
-            after=now, anchor=to_utc(anchor), last_fire=max((to_utc(f) for f in fires), default=None)
+            after=now, anchor=anchor_utc, last_fire=fires_last
         )
         await self._coordinator.release(
             schedule.id,
             next_run_at=next_run or now,
             run_count=schedule.run_count + len(fires),
-            last_run_at=max((to_utc(f) for f in fires), default=schedule.last_run_at) or now,
+            last_run_at=fires_last or schedule.last_run_at or now,
             status=completed,
             expected_revision=claimed_revision,
         )
@@ -374,7 +407,7 @@ class SchedulerEngine:
 
     async def preview_schedule(self, schedule: Any, *, occurrences: int = 5) -> list[datetime]:
         """Compute upcoming fire times for a schedule without dispatching (SCH-009)."""
-        trigger = build_trigger(schedule.trigger, default_timezone=schedule.timezone)
+        trigger = self._triggers.get(schedule.trigger, schedule.timezone)
         anchor = schedule.start_at or schedule.created_at or await self._now()
         now = await self._now()
         cursor = max(to_utc(now), to_utc(anchor))
@@ -390,10 +423,13 @@ class SchedulerEngine:
     async def _build_fire(
         self, schedule: Any, fire_time: datetime, existing_invocation: Any = None
     ) -> tuple[TaskInvocation, TaskMessage]:
+        fire_utc = to_utc(fire_time)
+        created_at = utcnow()
+        ready_at = fire_utc if fire_utc > created_at else None
 
         if existing_invocation is not None:
             # schedule_once/enqueue_at pre-created the invocation record; reuse it
-            invocation = existing_invocation.copy_with(status=TaskState.QUEUED, scheduled_at=to_utc(fire_time))
+            invocation = existing_invocation.copy_with(status=TaskState.QUEUED, scheduled_at=fire_utc)
             await self._persistence.update_invocation_fields(
                 invocation.id, {"worker_id": None}
             )
@@ -405,8 +441,8 @@ class SchedulerEngine:
                 priority=invocation.priority,
                 attempt=0,
                 headers=dict(invocation.headers),
-                ready_at=to_utc(fire_time) if to_utc(fire_time) > utcnow() else None,
-                created_at=utcnow(),
+                ready_at=ready_at,
+                created_at=created_at,
             )
             return invocation, message
         invocation_id = new_id("inv")
@@ -418,14 +454,14 @@ class SchedulerEngine:
             queue=schedule.queue,
             priority=schedule.priority,
             status=TaskState.QUEUED,
-            created_at=utcnow(),
-            scheduled_at=to_utc(fire_time),
+            created_at=created_at,
+            scheduled_at=fire_utc,
             correlation_id=schedule.correlation_id,
             tenant=getattr(schedule, "tenant", None),
             tags=tuple(schedule.tags or ()),
             workflow_id=None,
             schedule_id=schedule.id,
-            scheduled_fire_time=to_utc(fire_time),
+            scheduled_fire_time=fire_utc,
             headers={Headers.SCHEMA_VERSION: "1"},
         )
         message = TaskMessage(
@@ -436,8 +472,8 @@ class SchedulerEngine:
             priority=invocation.priority,
             attempt=0,
             headers=dict(invocation.headers),
-            ready_at=to_utc(fire_time) if to_utc(fire_time) > utcnow() else None,
-            created_at=utcnow(),
+            ready_at=ready_at,
+            created_at=created_at,
         )
         return invocation, message
 

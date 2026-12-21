@@ -136,6 +136,7 @@ class Scheduler:
         self.dispatcher = Dispatcher(self.queue, self.persistence)
         self._started = False
         self._start_lock = asyncio.Lock()
+        self._outbox_dispatch: bool | None = None
         self._pending_schedules: list[tuple[str, ScheduleSpec, str | None]] = []
         self._engine: SchedulerEngine | None = None
         self._coordinator: ScheduleCoordinator | None = None
@@ -159,6 +160,7 @@ class Scheduler:
                 await connect_coordination()
             await self.executor.start()
             self._validate_backend_capabilities()
+            self._outbox_dispatch = None  # backends are final from here on
             if self.config.engine_enabled:
                 self._coordinator = ScheduleCoordinator(
                     self.persistence,
@@ -1035,7 +1037,7 @@ class Scheduler:
     async def _submit_retry(self, invocation: TaskInvocation, message: TaskMessage) -> None:
         """Requeue a retrying invocation (worker path)."""
         await self._ensure_started()
-        if self.config.engine_enabled and self.dispatcher.uses_outbox:
+        if self._uses_outbox_dispatch():
             await self.persistence.save_invocation(invocation, dispatch=message)
         else:
             await self.persistence.save_invocation(invocation)
@@ -1055,8 +1057,21 @@ class Scheduler:
             )
         )
 
+    def _uses_outbox_dispatch(self) -> bool:
+        """Whether engine dispatches go through the transactional outbox.
+
+        Backend capabilities are fixed for a Scheduler's lifetime, so the
+        answer is cached instead of rebuilding the capabilities object on
+        every fire.
+        """
+        cached = self._outbox_dispatch
+        if cached is None:
+            cached = bool(self.config.engine_enabled and self.dispatcher.uses_outbox)
+            self._outbox_dispatch = cached
+        return cached
+
     async def _dispatch_or_outbox(self, invocation: TaskInvocation, message: TaskMessage) -> None:
-        if self.config.engine_enabled and self.dispatcher.uses_outbox:
+        if self._uses_outbox_dispatch():
             await self.persistence.save_invocation(invocation, dispatch=message)
         else:
             await self.persistence.save_invocation(invocation)
