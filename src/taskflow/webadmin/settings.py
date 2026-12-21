@@ -15,7 +15,12 @@ web_dist_dir            TASKFLOW_WEBADMIN_WEB_DIST        ``None`` (API only)
 tick_interval           TASKFLOW_WEBADMIN_TICK_INTERVAL    ``1.0``
 scheduler_enabled       TASKFLOW_WEBADMIN_SCHEDULER         ``true``
 title                   TASKFLOW_WEBADMIN_TITLE           ``taskflow web console``
+api_token               TASKFLOW_WEBADMIN_API_TOKEN        ``None`` (open access)
 ======================  ===============================  ==========================
+
+``api_token`` guards the remote submission endpoints. When it is unset the
+API stays open, matching the console's documented localhost default; set it
+before exposing the service beyond localhost.
 """
 
 from __future__ import annotations
@@ -82,6 +87,7 @@ class Settings:
     tick_interval: float = 1.0
     scheduler_enabled: bool = True
     title: str = "taskflow web console"
+    api_token: str | None = None
 
     def __post_init__(self) -> None:
         # Accept plain strings (env/dicts) while exposing Paths at runtime.
@@ -122,4 +128,5 @@ class Settings:
             tick_interval=_env_float("TICK_INTERVAL", 1.0),
             scheduler_enabled=_env_bool("SCHEDULER", True),
             title=_env("TITLE") or "taskflow web console",
+            api_token=_env("API_TOKEN"),
         )

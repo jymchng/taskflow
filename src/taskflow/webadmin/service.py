@@ -9,6 +9,7 @@ is recorded as a task invocation (the console's "run").
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections import Counter
 from collections.abc import Sequence
@@ -26,6 +27,7 @@ from taskflow.config.settings import SchedulerConfig
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import Headers, TaskMessage
 from taskflow.core.states import ScheduleStatus, TaskState
+from taskflow.core.task import TaskDefinition
 from taskflow.persistence.models import AuditRecord, ScheduleRecord
 from taskflow.persistence.protocols import InvocationFilter
 from taskflow.scheduler.scheduler import Scheduler
@@ -43,6 +45,8 @@ from taskflow.webadmin.schemas import (
     SchedulePatch,
     ScheduleStats,
     StatsInfo,
+    SubmissionCreate,
+    SubmissionInfo,
     TaskInfo,
     TriggerIn,
     UpcomingRun,
@@ -53,6 +57,30 @@ from taskflow.webadmin.tasks import DEMO_TASKS
 __all__ = ["WebAdminService"]
 
 logger = logging.getLogger("taskflow.webadmin")
+
+#: Tag stamped on invocations created through the remote submission API so
+#: ``GET /api/submissions`` lists submissions only, not schedule-fired runs.
+SUBMISSION_TAG = "submission"
+
+#: Keyword names consumed by ``Scheduler.enqueue`` as dispatch options; a task
+#: parameter with one of these names must be passed positionally instead.
+_RESERVED_KWARGS = frozenset(
+    {
+        "args",
+        "correlation_id",
+        "delay",
+        "idempotency_key",
+        "options",
+        "parent_task_id",
+        "priority",
+        "queue",
+        "retries",
+        "tags",
+        "tenant",
+        "timeout",
+        "workflow_id",
+    }
+)
 
 
 class WebAdminService:
@@ -400,6 +428,193 @@ class WebAdminService:
         if schedule_id is None:
             schedule_id = (await self._schedule_id_index()).get(invocation.id)
         return self._run_info(invocation, execution=latest, schedule_id=schedule_id)
+
+    # ------------------------------------------------------------------ #
+    # Remote submissions
+    # ------------------------------------------------------------------ #
+    async def submit(self, payload: SubmissionCreate) -> tuple[SubmissionInfo, bool]:
+        """Queue one task invocation; returns ``(info, deduplicated)``.
+
+        The task must be registered and the supplied arguments must bind to
+        its signature. With an ``idempotency_key`` the scheduler's persisted
+        deduplication is reused: a replay returns the original submission
+        instead of dispatching a second invocation.
+        """
+        definition = self.scheduler.registry.get_or_none(payload.task_name)
+        if definition is None:
+            raise ApiError(
+                422,
+                "unknown_task",
+                f"task {payload.task_name!r} is not registered",
+                hint="GET /api/tasks lists registered task names",
+            )
+        self._validate_arguments(definition, payload.args, payload.kwargs)
+        reserved = sorted(set(payload.kwargs) & _RESERVED_KWARGS)
+        if reserved:
+            raise ApiError(
+                422,
+                "reserved_kwarg",
+                f"task arguments {reserved} collide with dispatch options",
+                hint="pass these values positionally or rename the task parameters",
+            )
+        if payload.idempotency_key:
+            # Same key format the scheduler uses for its own deduplication.
+            existing = await self.scheduler.persistence.get_idempotent_invocation(
+                self.scheduler._idempotency_key(definition, payload.idempotency_key)
+            )
+            if existing is not None:
+                return await self.get_submission(existing.id), True
+        try:
+            handle = await self.scheduler.enqueue(
+                definition,
+                *payload.args,
+                queue=payload.queue,
+                priority=payload.priority,
+                delay=payload.delay,
+                idempotency_key=payload.idempotency_key,
+                tags=(SUBMISSION_TAG,),
+                **payload.kwargs,
+            )
+        except (TypeError, ValueError, KeyError) as exc:
+            raise ApiError(
+                422,
+                "invalid_submission",
+                f"could not submit the task: {exc}",
+                hint="check the task arguments and dispatch options",
+            ) from exc
+        invocation = await self.scheduler.persistence.get_invocation(handle.id)
+        if invocation is None:  # pragma: no cover - the scheduler just persisted it
+            raise ApiError(500, "internal_error", "the submission was not persisted")
+        return await self._submission_info(invocation), False
+
+    async def get_submission(self, submission_id: str) -> SubmissionInfo:
+        return await self._submission_info(await self._require_submission(submission_id))
+
+    async def list_submissions(
+        self,
+        *,
+        status: str | None = None,
+        task: str | None = None,
+        limit: int = 50,
+    ) -> list[SubmissionInfo]:
+        state = self._parse_status(status)
+        page = await self.scheduler.persistence.list_invocations(
+            InvocationFilter(
+                status=state,
+                task_name=task,
+                tags=(SUBMISSION_TAG,),
+            ),
+            limit=limit,
+        )
+        return [await self._submission_info(invocation) for invocation in page.items]
+
+    async def cancel_submission(self, submission_id: str) -> SubmissionInfo:
+        """Cancel a still-pending submission; terminal ones are a conflict."""
+        invocation = await self._require_submission(submission_id)
+        if invocation.is_terminal() or invocation.status in (
+            TaskState.FAILED,
+            TaskState.TIMED_OUT,
+        ):
+            raise ApiError(
+                409,
+                "not_cancellable",
+                f"submission {submission_id!r} is already {invocation.status.value}",
+                hint="only pending, queued or retrying submissions can be cancelled",
+            )
+        cancelled = await self.scheduler.handle_cancel(submission_id, actor="webadmin")
+        if not cancelled:
+            current = await self._require_submission(submission_id)
+            raise ApiError(
+                409,
+                "not_cancellable",
+                f"submission {submission_id!r} is already {current.status.value}",
+                hint="the invocation started and could not be cancelled",
+            )
+        return await self.get_submission(submission_id)
+
+    async def _require_submission(self, submission_id: str) -> TaskInvocation:
+        invocation = await self.scheduler.persistence.get_invocation(submission_id)
+        if invocation is None:
+            raise ApiError(
+                404,
+                "submission_not_found",
+                f"submission {submission_id!r} does not exist",
+                hint="GET /api/submissions lists recent submissions",
+            )
+        return invocation
+
+    @staticmethod
+    def _validate_arguments(
+        definition: TaskDefinition,
+        args: Sequence[Any],
+        kwargs: dict[str, Any],
+    ) -> None:
+        """Reject arguments that do not bind to the task's signature."""
+        try:
+            signature = inspect.signature(definition.func)
+        except (TypeError, ValueError):  # pragma: no cover - exotic callables
+            return
+        parameters = [p for p in signature.parameters.values() if p.name != "context"]
+        signature = signature.replace(parameters=parameters)
+        try:
+            signature.bind(*args, **kwargs)
+        except TypeError as exc:
+            raise ApiError(
+                422,
+                "invalid_arguments",
+                f"arguments do not match task {definition.name!r}: {exc}",
+                hint="inspect the task signature or call the task locally first",
+            ) from exc
+
+    async def _submission_info(self, invocation: TaskInvocation) -> SubmissionInfo:
+        result, error = await self._outcome(invocation)
+        return SubmissionInfo(
+            id=invocation.id,
+            invocation_id=invocation.id,
+            task_name=invocation.task_name,
+            status=invocation.status.value,
+            queue=invocation.queue,
+            priority=invocation.priority,
+            submitted_at=invocation.created_at,
+            scheduled_at=invocation.scheduled_at,
+            started_at=invocation.started_at,
+            finished_at=invocation.finished_at,
+            attempts=invocation.attempts,
+            result=result,
+            error=error or invocation.last_error,
+        )
+
+    async def _outcome(self, invocation: TaskInvocation) -> tuple[Any, str | None]:
+        """Decode the stored result: ``(value, error)``.
+
+        Only a successful return yields a value; exception, cancelled and
+        timeout markers yield their human-readable error instead.
+        """
+        record = await self.scheduler.results.get_result(invocation.id)
+        if record is None:
+            return None, invocation.last_error
+        try:
+            value = self.scheduler.serializers.get(record.format).deserialize(record.payload)
+        except Exception:  # pragma: no cover - corrupt/unknown serializer payload
+            logger.warning("could not decode result for %s", invocation.id, exc_info=True)
+            return None, invocation.last_error or "result could not be decoded"
+        if record.result_type == "return":
+            return value, None
+        return None, self._result_error(record.result_type, value)
+
+    @staticmethod
+    def _result_error(result_type: str, value: Any) -> str:
+        if result_type == "cancelled":
+            return "task was cancelled"
+        if result_type == "timeout":
+            if isinstance(value, dict) and value.get("error"):
+                return str(value["error"])
+            return "task timed out"
+        if isinstance(value, dict):
+            message = str(value.get("error") or "task failed")
+            exc_type = value.get("exc_type")
+            return f"{exc_type}: {message}" if exc_type else message
+        return str(value)
 
     def _parse_status(self, status: str | None) -> TaskState | None:
         if status is None:

@@ -64,6 +64,7 @@ variable:
 | Scheduler tick interval | `TASKFLOW_WEBADMIN_TICK_INTERVAL` | `1.0` |
 | Start the scheduler | `TASKFLOW_WEBADMIN_SCHEDULER` | `true` |
 | OpenAPI title | `TASKFLOW_WEBADMIN_TITLE` | `taskflow web console` |
+| API token for submissions | `TASKFLOW_WEBADMIN_API_TOKEN` | none (open access) |
 
 The data directory and database parent are created on startup.
 
@@ -130,6 +131,10 @@ OpenAPI document: `/api/openapi.json`.
 | GET | `/api/runs?schedule_id=&status=&limit=` | Recorded runs, newest first |
 | GET | `/api/runs/{id}` | One run, enriched with its latest execution |
 | GET | `/api/stats` | Schedule/run counters and upcoming fires |
+| POST | `/api/submissions` | Submit a task remotely (`201`; see [remote-submission.md](remote-submission.md)) |
+| GET | `/api/submissions?status=&task=&limit=` | Recent submissions, newest first |
+| GET | `/api/submissions/{id}` | One submission with result/error and timestamps |
+| DELETE | `/api/submissions/{id}` | Cancel a pending submission |
 
 Collection endpoints return JSON arrays. `limit` is `1..500` (default `50`).
 
@@ -217,8 +222,11 @@ Every failure uses one envelope with an appropriate HTTP status:
   scheduling engine uses for a due fire, because `Scheduler` has no public
   "fire this schedule now" method. The invocation is attributed to the
   schedule and the action is written to the audit log.
-- The service is intentionally single-user (no authentication): deploy it
-  behind your own auth proxy if it is exposed beyond localhost.
+- The service is intentionally single-user. Schedules and runs have no
+  authentication; the remote submission endpoints are guarded only when
+  `TASKFLOW_WEBADMIN_API_TOKEN` is set (see
+  [remote-submission.md](remote-submission.md)). Deploy it behind your own auth
+  proxy if it is exposed beyond localhost.
 
 ## Development
 

@@ -55,6 +55,9 @@ examples:
   taskflow task inspect <task-id>
   taskflow queue inspect default --json
   taskflow schedule preview <schedule-id> --occurrences 3
+  taskflow remote submit reports.nightly --url http://127.0.0.1:8000 --arg hello --kwargs-json '{"day": "today"}'
+  taskflow remote status <submission-id> --url http://127.0.0.1:8000
+  taskflow remote list --url http://127.0.0.1:8000 --status failed
   taskflow diagnose --json
   taskflow backend health --json
 
@@ -210,6 +213,55 @@ def _build_parser() -> argparse.ArgumentParser:
     config_sub = config_parser.add_subparsers(dest="action", required=True)
     config_sub.add_parser("show", help="print effective configuration", parents=[common])
     config_sub.add_parser("validate", help="validate configuration and exit", parents=[common])
+
+    # remote submission (talks to a running webadmin service over HTTP)
+    remote_parser = sub.add_parser(
+        "remote", help="submit and inspect tasks on a remote taskflow webadmin service"
+    )
+    remote_sub = remote_parser.add_subparsers(dest="action", required=True)
+    remote_common = argparse.ArgumentParser(add_help=False)
+    remote_common.add_argument(
+        "--url",
+        default=os.environ.get("TASKFLOW_REMOTE_URL"),
+        help="webadmin service root, e.g. http://127.0.0.1:8000 (env TASKFLOW_REMOTE_URL)",
+    )
+    remote_common.add_argument(
+        "--token",
+        default=os.environ.get("TASKFLOW_REMOTE_TOKEN"),
+        help="API token (env TASKFLOW_REMOTE_TOKEN)",
+    )
+    remote_submit = remote_sub.add_parser(
+        "submit", help="submit a task for remote execution", parents=[common, remote_common]
+    )
+    remote_submit.add_argument("task", help="registered task name")
+    remote_submit.add_argument(
+        "--arg",
+        action="append",
+        default=[],
+        dest="task_args",
+        help="positional argument (repeatable); parsed as JSON when valid, else a string",
+    )
+    remote_submit.add_argument(
+        "--kwargs-json", default=None, help="keyword arguments as a JSON object"
+    )
+    remote_submit.add_argument("--queue", default=None, help="target queue")
+    remote_submit.add_argument("--priority", type=int, default=None, help="dispatch priority")
+    remote_submit.add_argument(
+        "--delay", type=float, default=None, help="seconds to wait before the task becomes ready"
+    )
+    remote_submit.add_argument(
+        "--idempotency-key", default=None, help="deduplicate repeated submissions"
+    )
+    remote_status = remote_sub.add_parser(
+        "status", help="show one submission", parents=[common, remote_common]
+    )
+    remote_status.add_argument("submission_id")
+    remote_list = remote_sub.add_parser(
+        "list", help="list recent submissions", parents=[common, remote_common]
+    )
+    remote_list.add_argument("--status", default=None, help="filter by invocation status")
+    remote_list.add_argument("--task", default=None, help="filter by task name")
+    remote_list.add_argument("--limit", type=int, default=50, help="maximum rows (1-500)")
 
     # backend / misc
     backend_parser = sub.add_parser("backend", help="backend operations")
@@ -409,6 +461,9 @@ async def _run_command(args: argparse.Namespace) -> int:
     if args.command == "doctor":
         return _run_doctor(args)
 
+    if args.command == "remote":
+        return _run_remote(args)
+
     if args.command == "worker" and args.action == "start":
         module = _import_app(args.app)
         config = _load_config(args)
@@ -459,6 +514,59 @@ async def _run_command(args: argparse.Namespace) -> int:
         return await _dispatch_admin(args, scheduler)
     finally:
         await scheduler.stop(grace=5.0)
+
+
+def _parse_remote_arg(raw: str) -> Any:
+    """Parse a CLI ``--arg`` as JSON when possible, else keep it a string."""
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def _run_remote(args: argparse.Namespace) -> int:
+    """Execute ``taskflow remote ...`` against a running webadmin service."""
+    from taskflow.remote import RemoteClient, RemoteError
+
+    if not getattr(args, "url", None):
+        return _fail(
+            "--url is required (or set TASKFLOW_REMOTE_URL)",
+            hint="point it at the webadmin service root, e.g. http://127.0.0.1:8000",
+            code=2,
+        )
+    client = RemoteClient(args.url, getattr(args, "token", None))
+    try:
+        if args.action == "submit":
+            kwargs: dict[str, Any] = {}
+            if args.kwargs_json:
+                try:
+                    parsed = json.loads(args.kwargs_json)
+                except json.JSONDecodeError as exc:
+                    return _fail(f"--kwargs-json is not valid JSON: {exc}", code=2)
+                if not isinstance(parsed, dict):
+                    return _fail("--kwargs-json must be a JSON object", code=2)
+                kwargs = parsed
+            submission = client.submit(
+                args.task,
+                *[_parse_remote_arg(value) for value in args.task_args],
+                kwargs=kwargs,
+                queue=args.queue,
+                priority=args.priority,
+                delay=args.delay,
+                idempotency_key=args.idempotency_key,
+            )
+        elif args.action == "status":
+            submission = client.status(args.submission_id)
+        elif args.action == "list":
+            submissions = client.list(status=args.status, task=args.task, limit=args.limit)
+            _emit(args, [item.as_dict() for item in submissions])
+            return 0
+        else:  # pragma: no cover - argparse rejects unknown actions
+            return _fail(f"unknown remote action: {args.action}", code=2)
+    except RemoteError as exc:
+        return _fail(str(exc), hint=exc.hint)
+    _emit(args, submission.as_dict())
+    return 0
 
 
 async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
