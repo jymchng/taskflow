@@ -86,6 +86,7 @@ class MemoryQueue:
         self._capacities = dict(capacities or {})
         self._lock = asyncio.Lock()
         self._cond: asyncio.Condition | None = None  # created lazily on the loop
+        self._waiters = 0  # consumers currently blocked on ``_cond``
 
     # -- helpers ----------------------------------------------------------
     def _state(self, queue: str) -> _QueueState:
@@ -108,6 +109,11 @@ class MemoryQueue:
         heapq.heappush(state.ready, (-message.priority, seq, message))
 
     async def _notify(self) -> None:
+        # Nothing is waiting: taking the condition lock just to call
+        # ``notify_all`` on an empty waiter list is pure overhead, and
+        # enqueue is the hottest path in the queue.
+        if self._waiters == 0:
+            return
         cond = self._cond_or_create()
         async with cond:
             cond.notify_all()
@@ -143,21 +149,37 @@ class MemoryQueue:
     # -- produce -----------------------------------------------------------
     async def enqueue(self, message: TaskMessage) -> None:
         state = self._state(message.queue)
-        async with self._lock:
-            if state.capacity is not None and self._depth(state) >= state.capacity:
-                raise QueueFullError(
-                    f"queue {message.queue!r} is at capacity ({state.capacity}); message {message.id} rejected"
-                )
-            if message.created_at is None:
-                message.created_at = utcnow()
-            ready_at = to_utc(message.ready_at) if message.ready_at else None
-            if ready_at is not None and ready_at > utcnow():
+        # The critical section below contains no ``await``, so on the event
+        # loop it is already atomic. Only take the lock when another
+        # coroutine holds it (a multi-step operation) to keep the original
+        # ordering guarantees without paying for an uncontended acquire on
+        # every enqueue.
+        if self._lock.locked():
+            async with self._lock:
+                self._enqueue_now(state, message)
+        else:
+            self._enqueue_now(state, message)
+        # ``_notify`` only matters when a consumer is blocked in ``dequeue``;
+        # checking here keeps the common enqueue path free of an extra call.
+        if self._waiters:
+            await self._notify()
+
+    def _enqueue_now(self, state: _QueueState, message: TaskMessage) -> None:
+        if state.capacity is not None and self._depth(state) >= state.capacity:
+            raise QueueFullError(
+                f"queue {message.queue!r} is at capacity ({state.capacity}); message {message.id} rejected"
+            )
+        if message.created_at is None:
+            message.created_at = utcnow()
+        ready_at = message.ready_at
+        if ready_at is not None:
+            ready_at = to_utc(ready_at)
+            if ready_at > utcnow():
                 seq = next(state.seq)
                 heapq.heappush(state.delayed, (ready_at.timestamp(), seq, message))
-            else:
-                message.ready_at = None
-                self._push_ready(state, message)
-        await self._notify()
+                return
+            message.ready_at = None
+        heapq.heappush(state.ready, (-message.priority, next(state.seq), message))
 
     # -- consume -----------------------------------------------------------
     async def dequeue(
@@ -182,17 +204,29 @@ class MemoryQueue:
             wait_for = min(0.5, remaining) if remaining is not None else 0.5
             try:
                 async with cond:
-                    await asyncio.wait_for(cond.wait(), timeout=wait_for)
+                    self._waiters += 1
+                    try:
+                        await asyncio.wait_for(cond.wait(), timeout=wait_for)
+                    finally:
+                        self._waiters -= 1
             except TimeoutError:
                 pass
 
     async def _try_claim(
         self, queues: list[str] | tuple[str, ...], lease_seconds: float
     ) -> ClaimedMessage | None:
-        now = utcnow()
         async with self._lock:
+            now: datetime | None = None
             for queue_name in queues:
-                state = self._state(queue_name)
+                state = self._queues.get(queue_name)
+                if state is None:
+                    state = self._state(queue_name)
+                if not state.ready and not state.delayed and not state.in_flight:
+                    # Empty queue: nothing to recover, promote or claim, and
+                    # ``utcnow`` can be skipped entirely.
+                    continue
+                if now is None:
+                    now = utcnow()
                 self._recover_expired_locked(state, now)
                 if state.paused:
                     continue
@@ -211,14 +245,15 @@ class MemoryQueue:
         return None
 
     def _promote_delayed_locked(self, state: _QueueState, now: datetime) -> None:
-        while state.delayed and state.delayed[0][0] <= now.timestamp():
+        now_ts = now.timestamp()
+        while state.delayed and state.delayed[0][0] <= now_ts:
             _, _, message = heapq.heappop(state.delayed)
             message.ready_at = None
             self._push_ready(state, message)
 
     def _recover_expired_locked(self, state: _QueueState, now: datetime) -> int:
         expired = [
-            (mid, pair) for mid, pair in state.in_flight.items() if pair[1].expired(now)
+            (mid, pair) for mid, pair in state.in_flight.items() if now >= pair[1].expires_at
         ]
         for message_id, (message, _lease) in expired:
             del state.in_flight[message_id]
@@ -235,23 +270,16 @@ class MemoryQueue:
 
                 raise MessageNotFoundError(f"message {claimed.message.id} is not in flight")
             new_expiry = utcnow() + timedelta(seconds=lease_seconds)
-            state.in_flight[claimed.message.id] = (
-                pair[0],
-                LeaseInfo(
-                    token=pair[1].token,
-                    expires_at=new_expiry,
-                    owner_id=pair[1].owner_id,
-                    fence=pair[1].fence,
-                ),
-            )
+            # The stored lease object is the authoritative one; update it in
+            # place instead of rebuilding a LeaseInfo and a new tuple.
+            pair[1].expires_at = new_expiry
             return new_expiry
 
     async def acknowledge(self, message_id: str, *, queue: str) -> None:
         state = self._state(queue)
         async with self._lock:
-            if message_id not in state.in_flight:
+            if state.in_flight.pop(message_id, None) is None:
                 raise MessageNotFoundError(f"message {message_id} is not in flight on queue {queue!r}")
-            del state.in_flight[message_id]
 
     async def reject(
         self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
