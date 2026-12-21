@@ -181,6 +181,7 @@ class Scheduler:
                     tick_interval=self.config.tick_interval,
                     misfire_grace_seconds=self.config.misfire_grace_seconds,
                     catchup_limit=self.config.misfire_catchup_limit,
+                    claim_limit=self.config.dispatch_batch_size,
                     queue_recovery_interval=self.config.queue_recovery_interval,
                     cleanup_interval=self.config.cleanup_interval,
                     worker_heartbeat_timeout=self.config.worker_heartbeat_timeout,
@@ -267,6 +268,7 @@ class Scheduler:
                 "ticks": self._engine.ticks,
                 "fires_dispatched": self._engine.fires_dispatched,
                 "schedules_processed": self._engine.schedules_processed,
+                "tick_timing_ms": self._engine.snapshot()["tick_timing_ms"],
             }
         return report
 
@@ -1558,20 +1560,11 @@ class Scheduler:
         report["open_circuit_breakers"] = open_breakers
         return report
 
-    async def get_engine_stats(self) -> dict[str, int] | None:
+    async def get_engine_stats(self) -> dict[str, Any] | None:
+        """Scheduler engine counters, skip reasons and tick timing (None if off)."""
         if self._engine is None:
             return None
-        return {
-            "ticks": self._engine.ticks,
-            "fires_dispatched": self._engine.fires_dispatched,
-            "schedules_processed": self._engine.schedules_processed,
-            "leases_recovered": self._engine.leases_recovered,
-            "lost_workers_detected": self._engine.lost_workers_detected,
-            "misfires": self._engine.misfires,
-            "overlap_deferrals": self._engine.overlap_deferrals,
-            "overlap_skips": self._engine.overlap_skips,
-            "stale_revisions": self._engine.stale_revisions,
-        }
+        return self._engine.snapshot()
 
     # ------------------------------------------------------------------ #
     # Workflows

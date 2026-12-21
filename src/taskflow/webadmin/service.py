@@ -13,6 +13,7 @@ import inspect
 import logging
 from collections import Counter
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from taskflow import __version__
@@ -34,20 +35,26 @@ from taskflow.scheduler.scheduler import Scheduler
 from taskflow.webadmin.errors import ApiError
 from taskflow.webadmin.schemas import (
     CronTriggerIn,
+    EngineCounters,
     HealthInfo,
     IntervalTriggerIn,
+    LastTickInfo,
+    NextRunsInfo,
     OnceTriggerIn,
     RunCounters,
     RunInfo,
     ScheduleCounters,
     ScheduleCreate,
     ScheduleInfo,
+    ScheduleNextRuns,
     SchedulePatch,
+    SchedulerInfo,
     ScheduleStats,
     StatsInfo,
     SubmissionCreate,
     SubmissionInfo,
     TaskInfo,
+    TickTiming,
     TriggerIn,
     UpcomingRun,
 )
@@ -113,6 +120,7 @@ class WebAdminService:
         return Scheduler(
             config=SchedulerConfig(
                 tick_interval=self.settings.tick_interval,
+                dispatch_batch_size=self.settings.dispatch_batch_size,
                 builtin_worker=True,
             ),
             queue=SQLiteQueue(path),
@@ -675,6 +683,75 @@ class WebAdminService:
             schedules=ScheduleCounters(total=len(records), by_status=dict(schedule_counts)),
             runs=RunCounters(total=sum(runs_by_status.values()), by_status=runs_by_status),
             upcoming=upcoming,
+        )
+
+    # ------------------------------------------------------------------ #
+    # Scheduler introspection
+    # ------------------------------------------------------------------ #
+    async def scheduler_info(self) -> SchedulerInfo:
+        """Engine counters/timing plus the effective tuning knobs."""
+        engine = await self.scheduler.get_engine_stats()
+        counters = timing = last_tick = None
+        if engine is not None:
+            counters = EngineCounters(
+                **{name: engine[name] for name in EngineCounters.model_fields}
+            )
+            timing = TickTiming(
+                last_ms=engine["tick_timing_ms"]["last"],
+                avg_ms=engine["tick_timing_ms"]["avg"],
+                max_ms=engine["tick_timing_ms"]["max"],
+            )
+            last_tick = LastTickInfo(**engine["last_tick"])
+        return SchedulerInfo(
+            running=self._running,
+            tick_interval=self.scheduler.config.tick_interval,
+            dispatch_batch_size=self.scheduler.config.dispatch_batch_size,
+            counters=counters,
+            tick_timing=timing,
+            last_tick=last_tick,
+        )
+
+    async def next_runs(self, *, occurrences: int = 5, limit: int = 50) -> NextRunsInfo:
+        """Upcoming fire times per schedule, computed without dispatching."""
+        if not self._running:
+            raise ApiError(
+                409,
+                "scheduler_not_running",
+                "the scheduler is not running; next-run previews need the engine",
+                hint="start the console with TASKFLOW_WEBADMIN_SCHEDULER=true",
+            )
+        page = await self.scheduler.list_schedules(limit=limit)
+        schedules: list[ScheduleNextRuns] = []
+        for record in page.items:
+            upcoming: list[datetime] = []
+            if record.status is not ScheduleStatus.COMPLETED:
+                try:
+                    upcoming = await self.scheduler.preview_schedule(
+                        record.id, occurrences=occurrences
+                    )
+                except Exception:
+                    logger.warning(
+                        "could not preview schedule %s", record.id, exc_info=True
+                    )
+            schedules.append(
+                ScheduleNextRuns(
+                    schedule_id=record.id,
+                    task_name=record.task_name,
+                    status=record.status.value,
+                    next_fire_at=record.next_run_at,
+                    upcoming=upcoming,
+                )
+            )
+        schedules.sort(
+            key=lambda item: (
+                item.next_fire_at is None,
+                item.next_fire_at.timestamp() if item.next_fire_at else 0.0,
+            )
+        )
+        return NextRunsInfo(
+            generated_at=await self.scheduler.persistence.now(),
+            occurrences=occurrences,
+            schedules=schedules,
         )
 
     # ------------------------------------------------------------------ #

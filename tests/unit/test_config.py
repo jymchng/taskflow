@@ -16,6 +16,8 @@ def test_invalid_values_rejected_eagerly():
     with pytest.raises(ConfigurationError):
         SchedulerConfig(tick_interval=0).validate()
     with pytest.raises(ConfigurationError):
+        SchedulerConfig(dispatch_batch_size=0).validate()
+    with pytest.raises(ConfigurationError):
         SchedulerConfig(default_queue="has spaces!").validate()
     with pytest.raises(ConfigurationError):
         SchedulerConfig(timezone="Not/AZone").validate()
@@ -40,10 +42,12 @@ def test_from_dict_and_merge():
 def test_env_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("TASKFLOW_DEFAULT_QUEUE", "from-env")
     monkeypatch.setenv("TASKFLOW_WORKER_CONCURRENCY", "7")
+    monkeypatch.setenv("TASKFLOW_DISPATCH_BATCH_SIZE", "25")
     monkeypatch.setenv("TASKFLOW_ENGINE_ENABLED", "false")
     config = SchedulerConfig.from_env()
     assert config.default_queue == "from-env"
     assert config.worker_concurrency == 7
+    assert config.dispatch_batch_size == 25
     assert config.engine_enabled is False
 
 
