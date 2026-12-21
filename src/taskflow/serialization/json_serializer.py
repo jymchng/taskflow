@@ -36,6 +36,9 @@ __all__ = ["JSONSerializer"]
 
 _TAG = "__tf"
 
+# Types that survive JSON round-trips unchanged; used to skip recursion.
+_PLAIN_TYPES = frozenset((str, int, bool, float, type(None)))
+
 
 class JSONSerializer:
     """Interoperable default serializer.
@@ -103,7 +106,7 @@ class JSONSerializer:
         if not isinstance(payload, (bytes, bytearray)):
             raise DeserializationError(f"expected bytes payload, got {type(payload).__name__}")
         try:
-            raw = json.loads(bytes(payload))
+            raw = json.loads(payload)
         except (ValueError, UnicodeDecodeError) as exc:
             raise DeserializationError(f"invalid JSON payload: {exc}") from exc
         return _decode(raw, self)
@@ -115,7 +118,43 @@ class JSONSerializer:
 def _encode(value: Any, *, depth: int, max_depth: int) -> Any:
     if depth > max_depth:
         raise SerializationError(f"structure exceeds maximum nesting depth ({max_depth})")
-    if value is None or isinstance(value, (bool, int, str)):
+    # Exact-type fast paths: the overwhelmingly common case is a tree of
+    # plain JSON containers and primitives, which we can return untouched
+    # instead of rebuilding every dict/list.
+    kind = type(value)
+    if kind is str or kind is int or kind is bool or value is None:
+        return value
+    if kind is dict:
+        encoded_dict: dict[Any, Any] | None = None
+        for key, item in value.items():
+            if type(key) is not str and not isinstance(key, str):
+                raise SerializationError(
+                    f"dict keys must be strings for JSON serialization, got {type(key).__name__}"
+                )
+            if encoded_dict is None:
+                if depth < max_depth and not _needs_encode(item):
+                    continue
+                encoded_dict = dict(value)
+            encoded_dict[key] = _encode(item, depth=depth + 1, max_depth=max_depth)
+        return value if encoded_dict is None else encoded_dict
+    if kind is list:
+        encoded_list: list[Any] | None = None
+        for index, item in enumerate(value):
+            if encoded_list is None:
+                if depth < max_depth and not _needs_encode(item):
+                    continue
+                encoded_list = list(value)
+            encoded_list[index] = _encode(item, depth=depth + 1, max_depth=max_depth)
+        return value if encoded_list is None else encoded_list
+    if kind is float:
+        if math.isnan(value):
+            return {_TAG: "float", "v": "nan"}
+        if math.isinf(value):
+            return {_TAG: "float", "v": "inf" if value > 0 else "-inf"}
+        return value
+    # Slow path: subclasses and tagged types keep the original isinstance
+    # dispatch so behaviour is unchanged for them.
+    if isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
         if math.isnan(value):
@@ -176,6 +215,20 @@ def _encode(value: Any, *, depth: int, max_depth: int) -> Any:
     )
 
 
+def _needs_encode(value: Any) -> bool:
+    """Whether ``value`` could be transformed by :func:`_encode`.
+
+    Primitives that pass through unchanged return ``False`` so containers of
+    them can be returned as-is.
+    """
+    kind = type(value)
+    if kind is str or kind is int or kind is bool or value is None:
+        return False
+    if kind is float:
+        return not math.isfinite(value)  # nan/inf get a type tag
+    return True
+
+
 def _looks_like_pydantic(value: Any) -> bool:
     cls = type(value)
     return hasattr(value, "model_dump") and hasattr(cls, "model_validate") and dataclasses.is_dataclass(cls) is False
@@ -189,8 +242,29 @@ def _class_path(cls: type) -> str:
 # Decoding
 # ---------------------------------------------------------------------- #
 def _decode(value: Any, serializer: JSONSerializer, *, depth: int = 0) -> Any:
-    if depth > serializer._max_depth:
-        raise DeserializationError(f"payload exceeds maximum nesting depth ({serializer._max_depth})")
+    max_depth = serializer._max_depth
+    if depth > max_depth:
+        raise DeserializationError(f"payload exceeds maximum nesting depth ({max_depth})")
+    kind = type(value)
+    if kind is list:
+        if depth < max_depth:
+            for item in value:
+                if type(item) not in _PLAIN_TYPES:
+                    break
+            else:
+                return value  # nothing to decode, nothing to copy
+        return [_decode(item, serializer, depth=depth + 1) for item in value]
+    if kind is dict:
+        tag = value.get(_TAG)
+        if tag is None:
+            if depth < max_depth:
+                for item in value.values():
+                    if type(item) not in _PLAIN_TYPES:
+                        break
+                else:
+                    return value
+            return {key: _decode(item, serializer, depth=depth + 1) for key, item in value.items()}
+        return _decode_tagged(str(tag), value, serializer, depth=depth + 1)
     if isinstance(value, list):
         return [_decode(item, serializer, depth=depth + 1) for item in value]
     if isinstance(value, dict):
