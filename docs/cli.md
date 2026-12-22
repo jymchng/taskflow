@@ -221,8 +221,12 @@ errors.
 taskflow plugins --json
 ```
 
-Lists extensions installed under the `taskflow.plugins` entry-point group
-(see [extensions](../src/taskflow/extensions.py)).
+Lists extensions installed under the `taskflow.plugins` entry-point group.
+Each row shows `name`, `version`, `taskflow_versions`, `capabilities`,
+`module` and `error`; a broken extension is reported with `error` set instead
+of failing the command. See
+[Extensions and plugins](guides/plugins.md) for authoring, loading and the
+JSON shape.
 
 ## Machine-readable output
 
