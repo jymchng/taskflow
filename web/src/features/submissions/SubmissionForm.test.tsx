@@ -42,7 +42,8 @@ describe("SubmissionForm", () => {
     await user.type(args, "not-json");
     const kwargs = screen.getByLabelText("Kwargs");
     await user.clear(kwargs);
-    await user.type(kwargs, "[1, 2]");
+    await user.click(kwargs);
+    await user.paste("[1, 2]");
 
     await user.click(screen.getByRole("button", { name: /submit/i }));
 
@@ -100,10 +101,12 @@ describe("SubmissionForm", () => {
 
     const args = screen.getByLabelText("Args");
     await user.clear(args);
-    await user.type(args, '["2026-12-22"]');
+    await user.click(args);
+    await user.paste('["2026-12-22"]');
     const kwargs = screen.getByLabelText("Kwargs");
     await user.clear(kwargs);
-    await user.type(kwargs, '{{"format": "pdf"}');
+    await user.click(kwargs);
+    await user.paste('{"format": "pdf"}');
 
     await user.type(screen.getByLabelText("Priority"), "5");
     await user.type(screen.getByLabelText("Idempotency key"), "nightly-1");
