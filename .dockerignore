@@ -1,0 +1,55 @@
+# Keep the build context to what the wheel build needs: pyproject.toml,
+# README.md, LICENSE and src/. Everything below is excluded.
+
+# Version control / CI
+.git
+.gitignore
+.github
+.pre-commit-config.yaml
+
+# Python build, test and type-check artifacts
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.nox/
+.tox/
+.coverage
+coverage.xml
+htmlcov/
+.venv/
+venv/
+
+# Frontend sources and build output (the wheel ships the API only; build the
+# SPA separately and mount it via TASKFLOW_WEBADMIN_WEB_DIST)
+web/
+**/node_modules/
+
+# Not needed to build the wheel
+tests/
+docs/
+examples/
+deploy/
+scripts/
+noxfile.py
+AGENTS.md
+CLAUDE.md
+CHANGELOG.md
+CODE_OF_CONDUCT.md
+CONTRIBUTING.md
+DELIVERY.md
+SECURITY.md
+SUPPORT.md
+
+# Local state and secrets
+.env
+.env.*
+data/
+*.db
+*.sqlite3
