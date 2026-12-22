@@ -159,3 +159,29 @@ jobs:
             /tmp/prefix/bin/taskflow --version
           '
 
+  docker:
+    # Packaging gate: the image builds, the compose file is valid and the
+    # console answers its health check. Nothing is pushed to a registry.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose file
+        run: docker compose config --quiet
+      - name: Build image
+        run: docker build --tag taskflow:ci .
+      - name: Smoke test the console
+        run: |
+          docker run --detach --name taskflow-ci --publish 8000:8000 taskflow:ci
+          trap 'docker rm --force taskflow-ci' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8000/api/health; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs taskflow-ci
+          exit 1
+      - name: Image size
+        if: always()
+        run: docker image inspect taskflow:ci --format 'image size {{.Size}} bytes'

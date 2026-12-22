@@ -1,0 +1,20 @@
+# Worker configuration for the reference compose stack.
+#
+# The SQLite database is the same file the `web` service uses (the
+# `taskflow-data` volume), so this worker executes runs scheduled by the
+# console. The scheduler engine stays off here: `web` owns firing schedules,
+# the worker only claims and executes queued invocations.
+
+[taskflow]
+backend = "sqlite"
+sqlite_path = "/data/taskflow.sqlite3"
+default_queue = "default"
+engine_enabled = false
+tick_interval = 0.5
+
+# Endpoints for application code that composes the PostgreSQL and Redis
+# backends directly (the `taskflow` CLI currently wires SQLite only). The
+# compose services use throwaway demo credentials - replace them for anything
+# real.
+postgres_dsn = "postgresql://taskflow:taskflow@postgres:5432/taskflow"
+redis_url = "redis://redis:6379/0"
