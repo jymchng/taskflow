@@ -121,6 +121,16 @@ introspection, `taskflow remote cancel`, and the web console test harness.
 
 Requires **Python 3.12–3.15**. The core has no runtime dependencies.
 
+No Python yet? The installer bootstraps `uv`, fetches a managed Python 3.12
+and installs the `taskflow` CLI - no root needed:
+
+```bash
+git clone https://github.com/jymchng/taskflow.git && cd taskflow
+./scripts/install.sh                 # see --help for flags
+```
+
+With a Python 3.12+ environment already set up:
+
 ```bash
 pip install -e .                     # zero-dependency core (memory + SQLite)
 pip install -e ".[redis]"            # Redis queue, coordination and result backends
@@ -137,6 +147,9 @@ pip install -e ".[dev]"              # tests, linting and type checking
 
 `sqlite` is an (empty) extra because SQLite ships with Python. From PyPI,
 replace `-e .` with the package name, e.g. `pip install "taskflow[web]"`.
+
+The installer's flags, what it puts where, and uninstall steps are documented
+in [docs/installation.md](docs/installation.md).
 
 ## Quickstart
 

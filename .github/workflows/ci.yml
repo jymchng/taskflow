@@ -129,3 +129,33 @@ jobs:
       - name: Lighthouse budget (dashboard)
         working-directory: web
         run: npm run lighthouse
+
+  installer:
+    # scripts/install.sh must work on a machine with no Python at all, so the
+    # smoke test runs inside a bare Debian container without an interpreter.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shellcheck
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          shellcheck scripts/install.sh
+      - name: Dry run (flags parse, no changes)
+        run: |
+          ./scripts/install.sh --from-source . --prefix "$RUNNER_TEMP/tf-prefix" \
+            --dry-run --no-uv
+      - name: No-Python container smoke test
+        run: |
+          docker run --rm -v "$PWD:/src" debian:stable-slim bash -c '
+            set -e
+            command -v python3 || echo "no python3 in the container (expected)"
+            apt-get update -qq
+            apt-get install -y -qq curl ca-certificates >/dev/null
+            /src/scripts/install.sh --from-source /src --prefix /tmp/prefix
+            /tmp/prefix/bin/taskflow --version
+          '
+
