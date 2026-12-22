@@ -4,9 +4,11 @@ The web console for taskflow: a Vite + React 18 + TypeScript + Tailwind app that
 talks to the FastAPI admin service under `/api`.
 
 The console covers the whole operator loop: dashboard, schedules (list, create,
-detail, edit, pause/resume, run now, delete), runs (history and detail) and
-settings. Feature notes live in [`docs/`](docs/) (`schedules.md`, `runs.md`) and
-the manual QA record in [`docs/qa.md`](docs/qa.md).
+detail, edit, pause/resume, run now, delete), runs (history and detail),
+submissions (submit, page, inspect, cancel) and settings (including the
+webadmin API token). Feature notes live in [`docs/`](docs/) (`schedules.md`,
+`runs.md`, `submissions.md`) and the manual QA record in
+[`docs/qa.md`](docs/qa.md).
 
 ## Quick start
 
@@ -49,14 +51,17 @@ web/
       dashboard/             health strip, counters, upcoming runs,
                              recent activity, backend panel
       common/                ErrorState
+      auth/                  API token card, 401 reconnect banner
     features/
       schedules/             list, create, detail, trigger editor, mutations
       runs/                  history table, filters, run detail, polling
+      submissions/           submit form, offset pager, detail, cancel
     pages/                   one component per route
     api/
       schema.d.ts            generated from ../openapi.json (do not edit)
     lib/
       api.ts                 typed fetch client + error normalization
+      api-token.ts           API token storage + "auth required" signal
       queries.ts             query keys and read hooks (TanStack Query)
       format.ts              dates, durations, trigger labels
       status.ts              status -> badge tone mapping

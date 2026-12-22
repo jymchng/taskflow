@@ -44,6 +44,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Workers
+         * @description Live worker pool metrics: concurrency, counters, queue depth, p95.
+         */
+        get: operations["list_workers_api_workers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/schedules": {
         parameters: {
             query?: never;
@@ -196,6 +216,118 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workflows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Workflows
+         * @description One page of recorded workflow executions, newest first, filterable by status.
+         */
+        get: operations["list_workflows_api_workflows_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/workflows/{workflow_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Workflow
+         * @description One workflow execution with its per-step state map.
+         */
+        get: operations["get_workflow_api_workflows__workflow_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/workflows/{workflow_id}/graph": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Workflow Graph
+         * @description Serializable DAG view (nodes, edges, statuses) of one workflow execution.
+         */
+        get: operations["get_workflow_graph_api_workflows__workflow_id__graph_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/submissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Submissions
+         * @description Recent submissions, newest first, filterable by status and task name.
+         *
+         *     ``limit``/``offset`` window the list; the response is a bare array, so a
+         *     caller pages by asking for ``limit`` items at ``offset`` until a short page
+         *     comes back.
+         */
+        get: operations["list_submissions_api_submissions_get"];
+        put?: never;
+        /**
+         * Create Submission
+         * @description Submit a task for remote execution (``201``; ``200`` on idempotent replay).
+         */
+        post: operations["create_submission_api_submissions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/submissions/{submission_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Submission
+         * @description One submission with its status, result/error and timestamps.
+         */
+        get: operations["get_submission_api_submissions__submission_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Cancel Submission
+         * @description Cancel a pending submission (``409`` once it is terminal or running).
+         */
+        delete: operations["cancel_submission_api_submissions__submission_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/stats": {
         parameters: {
             query?: never;
@@ -208,6 +340,46 @@ export interface paths {
          * @description Schedule and run counters plus the upcoming fires.
          */
         get: operations["stats_api_stats_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/scheduler": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Scheduler Info
+         * @description Engine counters, tick timing and the effective tuning knobs.
+         */
+        get: operations["scheduler_info_api_scheduler_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/scheduler/next-runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Next Runs
+         * @description Preview the next N fire times of every schedule (debug, no dispatch).
+         */
+        get: operations["next_runs_api_scheduler_next_runs_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -237,6 +409,44 @@ export interface components {
              * @default UTC
              */
             timezone: string;
+        };
+        /**
+         * EngineCounters
+         * @description Cumulative engine counters (mirrors ``SchedulerEngine.snapshot``).
+         */
+        EngineCounters: {
+            /** Ticks */
+            ticks: number;
+            /** Ticks Failed */
+            ticks_failed: number;
+            /** Due Schedules */
+            due_schedules: number;
+            /** Fires Dispatched */
+            fires_dispatched: number;
+            /** Schedules Processed */
+            schedules_processed: number;
+            /** Late Fires */
+            late_fires: number;
+            /** Misfires */
+            misfires: number;
+            /** Overlap Deferrals */
+            overlap_deferrals: number;
+            /** Overlap Skips */
+            overlap_skips: number;
+            /** Stale Revisions */
+            stale_revisions: number;
+            /** Leases Recovered */
+            leases_recovered: number;
+            /** Lost Workers Detected */
+            lost_workers_detected: number;
+            /** Skipped By Reason */
+            skipped_by_reason: {
+                [key: string]: number;
+            };
+            /** Late By Policy */
+            late_by_policy: {
+                [key: string]: number;
+            };
         };
         /** ErrorDetail */
         ErrorDetail: {
@@ -285,6 +495,35 @@ export interface components {
              * @default true
              */
             fixed_rate: boolean;
+        };
+        /** LastTickInfo */
+        LastTickInfo: {
+            /** At */
+            at?: string | null;
+            /** Duration Ms */
+            duration_ms: number;
+            /** Due */
+            due: number;
+            /** Dispatched */
+            dispatched: number;
+            /** Skipped */
+            skipped: number;
+            /** Deferred */
+            deferred: number;
+            /** Stale */
+            stale: number;
+        };
+        /** NextRunsInfo */
+        NextRunsInfo: {
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Occurrences */
+            occurrences: number;
+            /** Schedules */
+            schedules: components["schemas"]["ScheduleNextRuns"][];
         };
         /** OnceTriggerIn */
         OnceTriggerIn: {
@@ -411,6 +650,19 @@ export interface components {
             description?: string | null;
             stats: components["schemas"]["ScheduleStats"];
         };
+        /** ScheduleNextRuns */
+        ScheduleNextRuns: {
+            /** Schedule Id */
+            schedule_id: string;
+            /** Task Name */
+            task_name: string;
+            /** Status */
+            status: string;
+            /** Next Fire At */
+            next_fire_at?: string | null;
+            /** Upcoming */
+            upcoming: string[];
+        };
         /**
          * SchedulePage
          * @description One page of schedules plus pagination metadata.
@@ -442,12 +694,95 @@ export interface components {
             /** Last Fire At */
             last_fire_at?: string | null;
         };
+        /**
+         * SchedulerInfo
+         * @description Engine introspection plus the effective tuning knobs.
+         */
+        SchedulerInfo: {
+            /** Running */
+            running: boolean;
+            /** Tick Interval */
+            tick_interval: number;
+            /** Dispatch Batch Size */
+            dispatch_batch_size: number;
+            counters?: components["schemas"]["EngineCounters"] | null;
+            tick_timing?: components["schemas"]["TickTiming"] | null;
+            last_tick?: components["schemas"]["LastTickInfo"] | null;
+        };
         /** StatsInfo */
         StatsInfo: {
             schedules: components["schemas"]["ScheduleCounters"];
             runs: components["schemas"]["RunCounters"];
             /** Upcoming */
             upcoming: components["schemas"]["UpcomingRun"][];
+        };
+        /**
+         * SubmissionCreate
+         * @description One remote task submission.
+         *
+         *     ``args``/``kwargs`` are validated against the registered task's signature
+         *     before the invocation is queued; the remaining fields map onto the
+         *     scheduler's dispatch options (``queue``, ``priority``, ``delay`` and
+         *     ``idempotency_key``).
+         */
+        SubmissionCreate: {
+            /** Task Name */
+            task_name: string;
+            /** Args */
+            args?: unknown[];
+            /** Kwargs */
+            kwargs?: {
+                [key: string]: unknown;
+            };
+            /** Queue */
+            queue?: string | null;
+            /** Priority */
+            priority?: number | null;
+            /** Delay */
+            delay?: number | null;
+            /** Idempotency Key */
+            idempotency_key?: string | null;
+        };
+        /**
+         * SubmissionInfo
+         * @description A submitted invocation as seen through the remote API.
+         *
+         *     ``id`` is the submission identifier; it currently equals
+         *     ``invocation_id`` because one submission maps one-to-one onto one task
+         *     invocation (no extra table is needed). Both are returned so clients can
+         *     depend on the submission vocabulary while the invocation id stays
+         *     available for taskflow's own inspection commands.
+         */
+        SubmissionInfo: {
+            /** Id */
+            id: string;
+            /** Invocation Id */
+            invocation_id: string;
+            /** Task Name */
+            task_name: string;
+            /** Status */
+            status: string;
+            /** Queue */
+            queue: string;
+            /** Priority */
+            priority: number;
+            /** Submitted At */
+            submitted_at?: string | null;
+            /** Scheduled At */
+            scheduled_at?: string | null;
+            /** Started At */
+            started_at?: string | null;
+            /** Finished At */
+            finished_at?: string | null;
+            /**
+             * Attempts
+             * @default 0
+             */
+            attempts: number;
+            /** Result */
+            result?: unknown | null;
+            /** Error */
+            error?: string | null;
         };
         /** TaskInfo */
         TaskInfo: {
@@ -457,6 +792,15 @@ export interface components {
             queue: string;
             /** Description */
             description?: string | null;
+        };
+        /** TickTiming */
+        TickTiming: {
+            /** Last Ms */
+            last_ms: number;
+            /** Avg Ms */
+            avg_ms: number;
+            /** Max Ms */
+            max_ms: number;
         };
         /** UpcomingRun */
         UpcomingRun: {
@@ -482,6 +826,200 @@ export interface components {
             input?: unknown;
             /** Context */
             ctx?: Record<string, never>;
+        };
+        /**
+         * WorkerAdaptiveInfo
+         * @description Adaptive concurrency controller state for one worker pool.
+         */
+        WorkerAdaptiveInfo: {
+            /** Enabled */
+            enabled: boolean;
+            /** Limit */
+            limit: number;
+            /** Min Concurrency */
+            min_concurrency: number;
+            /** Max Concurrency */
+            max_concurrency: number;
+            /** Target Latency Ms */
+            target_latency_ms: number;
+            /** P95 Latency Ms */
+            p95_latency_ms?: number | null;
+            /** Samples */
+            samples: number;
+            /** Increases */
+            increases: number;
+            /** Decreases */
+            decreases: number;
+            /** Errors */
+            errors: number;
+            /** Last Reason */
+            last_reason?: string | null;
+        };
+        /**
+         * WorkerPoolInfo
+         * @description Live metrics of one worker pool (concurrency, counters, depth, p95).
+         */
+        WorkerPoolInfo: {
+            /** Worker Id */
+            worker_id: string;
+            /** State */
+            state: string;
+            /** Queues */
+            queues: string[];
+            /** Concurrency */
+            concurrency: number;
+            /** Active */
+            active: number;
+            /** Claimed */
+            claimed: number;
+            /** Executed */
+            executed: number;
+            /** Failed */
+            failed: number;
+            /** Queue Depth */
+            queue_depth: number;
+            /** Queue Depths */
+            queue_depths: {
+                [key: string]: number;
+            };
+            /** P95 Latency Ms */
+            p95_latency_ms?: number | null;
+            adaptive: components["schemas"]["WorkerAdaptiveInfo"];
+        };
+        /**
+         * WorkflowDetail
+         * @description A workflow summary plus its per-step state map.
+         */
+        WorkflowDetail: {
+            /** Id */
+            id: string;
+            /** Name */
+            name?: string | null;
+            /** Version */
+            version?: number | null;
+            /** Status */
+            status: string;
+            /** Step Count */
+            step_count: number;
+            /** Steps By Status */
+            steps_by_status: {
+                [key: string]: number;
+            };
+            /** Steps */
+            steps: {
+                [key: string]: components["schemas"]["WorkflowStepState"];
+            };
+        };
+        /**
+         * WorkflowFanoutState
+         * @description One member of a map-over step's fan-out.
+         */
+        WorkflowFanoutState: {
+            /** Name */
+            name: string;
+            /** Status */
+            status: string;
+            /** Invocation Id */
+            invocation_id?: string | null;
+        };
+        /**
+         * WorkflowGraphEdge
+         * @description A dependency edge (``from`` -> ``to``) of the workflow DAG.
+         */
+        WorkflowGraphEdge: {
+            /** From */
+            from: string;
+            /** To */
+            to: string;
+        };
+        /**
+         * WorkflowGraphInfo
+         * @description Serializable DAG view of one workflow execution.
+         */
+        WorkflowGraphInfo: {
+            /** Workflow Id */
+            workflow_id: string;
+            /** Name */
+            name?: string | null;
+            /** Version */
+            version?: number | null;
+            /** Status */
+            status: string;
+            /** Nodes */
+            nodes: components["schemas"]["WorkflowGraphNode"][];
+            /** Edges */
+            edges: components["schemas"]["WorkflowGraphEdge"][];
+        };
+        /**
+         * WorkflowGraphNode
+         * @description One node of the serializable workflow DAG.
+         */
+        WorkflowGraphNode: {
+            /** Name */
+            name: string;
+            /** Task */
+            task?: string | null;
+            /** Status */
+            status: string;
+            /** Depends On */
+            depends_on?: string[];
+            /** On Failure */
+            on_failure?: string | null;
+            /** Error */
+            error?: string | null;
+            /** Compensation */
+            compensation?: string | null;
+            /** Compensation Status */
+            compensation_status?: string | null;
+            /** Wait For Event */
+            wait_for_event?: string | null;
+            /** Fanout */
+            fanout?: components["schemas"]["WorkflowFanoutState"][];
+        };
+        /**
+         * WorkflowInfo
+         * @description Summary of one workflow execution (from its persisted document).
+         */
+        WorkflowInfo: {
+            /** Id */
+            id: string;
+            /** Name */
+            name?: string | null;
+            /** Version */
+            version?: number | null;
+            /** Status */
+            status: string;
+            /** Step Count */
+            step_count: number;
+            /** Steps By Status */
+            steps_by_status: {
+                [key: string]: number;
+            };
+        };
+        /**
+         * WorkflowPage
+         * @description One page of workflows plus pagination metadata.
+         */
+        WorkflowPage: {
+            /** Data */
+            data: components["schemas"]["WorkflowInfo"][];
+            meta: components["schemas"]["PageMeta"];
+        };
+        /**
+         * WorkflowStepState
+         * @description Persisted state of one workflow step.
+         */
+        WorkflowStepState: {
+            /** Status */
+            status: string;
+            /** Invocation Id */
+            invocation_id?: string | null;
+            /** Error */
+            error?: string | null;
+            /** Compensation Status */
+            compensation_status?: string | null;
+            /** Fanout */
+            fanout?: components["schemas"]["WorkflowFanoutState"][];
         };
     };
     responses: never;
@@ -528,6 +1066,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TaskInfo"][];
+                };
+            };
+        };
+    };
+    list_workers_api_workers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkerPoolInfo"][];
                 };
             };
         };
@@ -890,6 +1448,277 @@ export interface operations {
             };
         };
     };
+    list_workflows_api_workflows_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                /** @description Maximum number of items to return (1..500). */
+                limit?: number;
+                /** @description Number of items to skip before the page starts. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowPage"];
+                };
+            };
+            /** @description Invalid request or state. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected server error. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_workflow_api_workflows__workflow_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workflow_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowDetail"];
+                };
+            };
+            /** @description Resource not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Unexpected server error. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_workflow_graph_api_workflows__workflow_id__graph_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workflow_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowGraphInfo"];
+                };
+            };
+            /** @description Resource not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Unexpected server error. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_submissions_api_submissions_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                task?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmissionInfo"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_submission_api_submissions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmissionCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmissionInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_submission_api_submissions__submission_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmissionInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_submission_api_submissions__submission_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                submission_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubmissionInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     stats_api_stats_get: {
         parameters: {
             query?: never;
@@ -906,6 +1735,58 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StatsInfo"];
+                };
+            };
+        };
+    };
+    scheduler_info_api_scheduler_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SchedulerInfo"];
+                };
+            };
+        };
+    };
+    next_runs_api_scheduler_next_runs_get: {
+        parameters: {
+            query?: {
+                occurrences?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NextRunsInfo"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -182,10 +182,11 @@ python scripts/export_openapi.py   # FastAPI app -> web/openapi.json
 cd web && npm run generate:api     # openapi-typescript -> src/api/schema.d.ts
 ```
 
-`web/src/types/api.ts` re-exports the generated schemas and
-`web/src/lib/api.ts` is the thin typed fetch client the console uses, so a
-backend contract change becomes a TypeScript error instead of a runtime
-surprise.
+`web/src/types/api.ts` re-exports the generated schemas (the submission types
+are derived directly from `SubmissionInfo`, `SubmissionCreate` and the
+`GET /api/submissions` query parameters) and `web/src/lib/api.ts` is the thin
+typed fetch client the console uses, so a backend contract change becomes a
+TypeScript error instead of a runtime surprise.
 
 ### Worker pool metrics
 

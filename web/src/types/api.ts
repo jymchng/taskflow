@@ -206,47 +206,20 @@ export interface RegisteredTask {
 }
 
 /**
- * A task submitted over the remote submission API. A submission is a task
- * invocation: `id` is the submission id and currently equals `invocation_id`.
- * `status` is the same invocation state a run reports, so it stays open to
- * unknown values from a newer backend.
+ * The remote submission API's shapes, derived from the regenerated OpenAPI
+ * document. A submission is a task invocation: `id` is the submission id and
+ * currently equals `invocation_id`; `status` is the same invocation state a
+ * run reports (`RunStatus` lists the known values).
  */
-export interface Submission {
-  id: string;
-  invocation_id: string;
-  task_name: string;
-  status: RunStatus | string;
-  queue: string;
-  priority: number;
-  submitted_at?: string | null;
-  scheduled_at?: string | null;
-  started_at?: string | null;
-  finished_at?: string | null;
-  attempts: number;
-  /** Decoded return value for a successful submission. */
-  result?: unknown;
-  /** Exception message when the invocation failed. */
-  error?: string | null;
-}
+export type Submission = Schemas["SubmissionInfo"];
 
 /** Body accepted by POST /api/submissions. Only `task_name` is required. */
-export interface SubmissionCreate {
-  task_name: string;
-  args?: unknown[];
-  kwargs?: Record<string, unknown>;
-  queue?: string | null;
-  priority?: number | null;
-  /** Seconds (>= 0) before the invocation becomes ready. */
-  delay?: number | null;
-  idempotency_key?: string | null;
-}
+export type SubmissionCreate = Schemas["SubmissionCreate"];
 
-/** Query parameters accepted by GET /api/submissions. */
-export interface SubmissionFilters {
-  status?: string;
-  task?: string;
-  limit?: number;
-}
+/** Query parameters accepted by GET /api/submissions (status, task, limit, offset). */
+export type SubmissionFilters = NonNullable<
+  paths["/api/submissions"]["get"]["parameters"]["query"]
+>;
 
 export interface ApiErrorShape {
   code: string;

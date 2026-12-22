@@ -196,6 +196,37 @@ def test_list_filters(client: TestClient) -> None:
     assert invalid.json()["error"]["code"] == "invalid_status"
 
 
+def test_list_offset_pages_through_submissions(client: TestClient) -> None:
+    ids = []
+    for index in range(3):
+        response = client.post(
+            "/api/submissions",
+            json={"task_name": "echo", "args": [f"item-{index}"]},
+            headers=AUTH,
+        )
+        assert response.status_code == 201, response.text
+        ids.append(response.json()["id"])
+
+    first = client.get("/api/submissions?limit=2&offset=0", headers=AUTH)
+    second = client.get("/api/submissions?limit=2&offset=2", headers=AUTH)
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+
+    first_ids = [item["id"] for item in first.json()]
+    second_ids = [item["id"] for item in second.json()]
+    assert len(first_ids) == 2
+    assert len(second_ids) == 1
+    assert not set(first_ids) & set(second_ids)
+    assert set(first_ids) | set(second_ids) == set(ids)
+
+    beyond = client.get("/api/submissions?limit=2&offset=10", headers=AUTH)
+    assert beyond.status_code == 200
+    assert beyond.json() == []
+
+    negative = client.get("/api/submissions?offset=-1", headers=AUTH)
+    assert negative.status_code == 422
+
+
 def test_cancel_pending_submission(client: TestClient) -> None:
     response = client.post(
         "/api/submissions",

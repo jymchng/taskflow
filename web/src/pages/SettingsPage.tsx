@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 
+import { ApiTokenCard } from "@/components/auth/ApiTokenCard";
 import { ErrorState } from "@/components/common/ErrorState";
 import { PageHeader } from "@/components/layout/PageHeader";
 import {
@@ -238,12 +239,13 @@ function DataCard() {
             </span>
           </InfoRow>
           <InfoRow label="Console storage">
-            <span className="text-xs">Theme preference only</span>
+            <span className="text-xs">Theme preference and API token</span>
           </InfoRow>
         </dl>
         <p className="mt-3 text-xs text-muted">
           The console keeps no task or schedule data in the browser; everything
-          is read from the API.
+          is read from the API. The API token stays in sessionStorage unless you
+          opt into remembering it on this device.
         </p>
       </CardContent>
     </Card>
@@ -312,6 +314,7 @@ export function SettingsPage() {
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)] lg:items-start">
         <div className="flex min-w-0 flex-col gap-5">
           <ConnectionCard />
+          <ApiTokenCard />
           <DataCard />
         </div>
         <div className="flex min-w-0 flex-col gap-5">
