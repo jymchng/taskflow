@@ -103,6 +103,26 @@ taskflow scheduler start --app myapp.tasks
 
 Runs the scheduler until Ctrl+C, then drains with a grace period.
 
+### `web serve`
+
+```bash
+taskflow web serve                          # http://127.0.0.1:8000
+taskflow web serve --host 0.0.0.0 --port 9000
+```
+
+Starts the web console (the FastAPI app in `taskflow.webadmin`) with uvicorn,
+the same service `python -m taskflow.webadmin` runs. It requires the `web`
+extra; without it the command prints an `error:`/`hint:` pair and exits `1`.
+
+- `--host` binds the server (default `127.0.0.1`).
+- `--port` binds the server (default `8000`).
+- `--config PATH` is accepted for parity with the global option; the console
+  itself reads its settings from `TASKFLOW_WEBADMIN_*` environment variables
+  (see [web-console.md](web-console.md)).
+
+The command runs until Ctrl+C, so it does not support `--json`. Remote clients
+can then submit work with `taskflow remote` (see below).
+
 ### `task`
 
 | Command | Purpose |
