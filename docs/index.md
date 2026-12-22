@@ -6,6 +6,7 @@ Everything in this directory, grouped by purpose. Start with
 delivery semantics in production.
 
 ## Getting started
+- [Installation](installation.md) — the installer (works with no Python), its flags, prefixes, uninstall and troubleshooting.
 - [Getting started](getting_started.md) — install, first in-process task, scheduling basics, and running a separate worker against SQLite, Redis or PostgreSQL.
 
 ## Guides
