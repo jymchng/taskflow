@@ -1001,6 +1001,10 @@ class RedisPersistence(_RedisBase):
     # -- schedules ------------------------------------------------------------
     async def save_schedule(self, record: ScheduleRecord) -> None:
         key = self.key("sch", record.id)
+        existing = await self.client.hget(key, "revision")
+        if existing is not None and record.revision == int(json.loads(existing)):
+            # Mutation without an explicit revision bump: bump for the caller.
+            record.revision += 1
         mapping = {
             "id": record.id,
             "task_name": record.task_name,
@@ -1617,18 +1621,23 @@ class RedisPersistence(_RedisBase):
                     sent_at=None,
                     claimed_by=claimed_by,
                     lease_expires_at=from_epoch(now_ts + lease_seconds) if lease_seconds else None,
+                    attempts=int(data.get("attempts", 0)),
+                    last_error=data.get("last_error"),
                 )
             )
         return records
 
     async def mark_outbox_sent(self, outbox_ids: list[str] | tuple[str, ...]) -> None:
-        members = await self.client.lrange(self.key("outbox", "processing"), 0, -1)
         wanted = set(outbox_ids)
-        for raw in members:
-            data = json.loads(raw)
-            if data.get("id") in wanted:
-                await self.client.lrem(self.key("outbox", "processing"), 1, raw)
-                await self.client.hdel(self.key("outbox", "claims"), data["id"])
+        # A recovered (expired) claim is back in the pending list, so clear the
+        # id from both lists rather than only the in-flight one.
+        for list_key in (self.key("outbox", "processing"), self.key("outbox")):
+            members = await self.client.lrange(list_key, 0, -1)
+            for raw in members:
+                data = json.loads(raw)
+                if data.get("id") in wanted:
+                    await self.client.lrem(list_key, 1, raw)
+                    await self.client.hdel(self.key("outbox", "claims"), data["id"])
 
     async def record_outbox_failure(self, outbox_ids: Sequence[str], error: str) -> None:
         members = await self.client.lrange(self.key("outbox", "processing"), 0, -1)

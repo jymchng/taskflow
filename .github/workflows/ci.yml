@@ -35,12 +35,54 @@ jobs:
       - name: Type check
         run: uv run --no-sync mypy src/taskflow
       - name: Test
-        # Redis contract tests need Lua scripting (fakeredis[lua]) and the
-        # PostgreSQL contract tests need a live server; both are covered when
-        # those services are available. Everything else runs here.
-        run: uv run --no-sync python -m pytest -k "not redis and not postgres" --cov=src/taskflow --cov-report=term-missing
+        # Hermetic backends run everywhere. The live PostgreSQL/Redis contract
+        # variants skip unless their URLs are set; the `contract-services` job
+        # below provides both, and fakeredis runs the Redis suite with Lua.
+        run: uv run --no-sync python -m pytest --cov=src/taskflow --cov-report=term-missing
       - name: Benchmarks (recorded, not gating)
         run: uv run --no-sync python -m pytest -m perf -s || true
+
+  contract-services:
+    # The v2/queue/persistence contract suites against real PostgreSQL and
+    # Redis. Fixtures skip when the URLs are unset, so this job is the place
+    # that actually exercises those backends.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: taskflow
+          POSTGRES_PASSWORD: taskflow
+          POSTGRES_DB: taskflow_contract
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U taskflow -d taskflow_contract"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TASKFLOW_TEST_POSTGRES_URL: postgresql://taskflow:taskflow@localhost:5432/taskflow_contract
+      TASKFLOW_TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Create environment
+        run: uv venv
+      - name: Install
+        run: uv pip install -e ".[dev,postgres,redis]"
+      - name: Contract tests (PostgreSQL + Redis)
+        run: uv run --no-sync python -m pytest tests/contract -q
 
   package:
     runs-on: ubuntu-latest

@@ -16,21 +16,25 @@ pytest --cov=src/taskflow --cov-report=term
 |---|---|---|
 | `tests/unit/` | subsystems in isolation (states, decorators, registry, serialization, cron, interval, calendar, misfires, retry, routing, middleware, events, executors, config, limits, context) | seconds |
 | `tests/integration/` | real component combinations: memory/SQLite end-to-end, scheduling, retries/timeouts, cancellation, workflows, admin APIs | ~20s |
-| `tests/contract/` | backend conformance suites, parametrized over memory/sqlite/redis(fakeredis) | ~10s |
+| `tests/contract/` | backend conformance suites, parametrized over memory/sqlite/redis(fakeredis), plus live PostgreSQL/Redis when configured | ~10s |
 | `tests/reliability/` | failure injection: abandoned claims, duplicate delivery, stale ownership, lease expiry, dual schedulers, shutdown under load | ~10s |
 | `tests/performance/` | benchmarks marked `perf`; print numbers, sanity floors only | ~3s |
 | `tests/fixtures/helpers.py` | `Sandbox` (scheduler+worker lifecycle), `fast_config` | — |
 
 ## Optional live services
 
+The contract suite accepts live backends through environment variables:
+
 ```bash
-TASKFLOW_TEST_REDIS_URL=redis://localhost:6379/0 pytest -m redis
-TASKFLOW_TEST_POSTGRES_URL=postgresql://... pytest -m postgres
+TASKFLOW_TEST_REDIS_URL=redis://localhost:6379/0 \
+TASKFLOW_TEST_POSTGRES_URL=postgresql://taskflow:taskflow@localhost:5432/taskflow_contract \
+pytest tests/contract
 ```
 
-Without them, Redis contract tests run against `fakeredis` (with Lua via
-lupa); PostgreSQL tests skip and are documented as not executed in
-`DELIVERY.md`.
+Without them the PostgreSQL and live-Redis variants skip; Redis contract
+tests still run against `fakeredis` (with Lua via `lupa`). Point both URLs at
+disposable instances: the fixtures truncate the `tf_*` tables and delete the
+keys they create. CI runs this combination in the `contract-services` job.
 
 ## Writing tests
 

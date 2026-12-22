@@ -41,6 +41,16 @@ versions follow [Semantic Versioning](https://semver.org).
   `taskflow[web]` / `taskflow[tracing]` install hints. Missing optional
   integrations remain non-fatal.
 
+### Fixed
+
+- PostgreSQL backend parity found by running the contract suites against a
+  live server: rows are now mapped to dictionaries consistently, delayed
+  messages become claimable when due, the transactional outbox insert matches
+  its placeholders, and `PostgresCoordination` gained `connect()`/`now()`.
+- Redis backend parity: `save_schedule` bumps the revision like the other
+  backends, outbox records expose `attempts`/`last_error`, and
+  `mark_outbox_sent` also clears recovered (pending) outbox entries.
+
 ### Performance
 
 - The #13 scheduler tick benchmark is reused as a regression test with a
