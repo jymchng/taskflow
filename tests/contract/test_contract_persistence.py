@@ -3,6 +3,12 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from tests.contract.services import (
+    fake_redis_client,
+    live_redis_client,
+    require_postgres,
+    reset_postgres,
+)
 
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.states import ExecutionStatus, TaskState
@@ -14,10 +20,32 @@ from taskflow.persistence.models import (
 )
 from taskflow.results.protocols import ResultRecord
 
+STACK_BACKENDS = [
+    "memory",
+    "sqlite",
+    "redis",
+    pytest.param("redis-live", marks=pytest.mark.redis),
+    pytest.param("postgres", marks=pytest.mark.postgres),
+]
+
 
 @pytest.fixture
-def stack(request, tmp_path):
+async def stack(request, tmp_path):
     param = request.param
+    if param == "redis-live":
+        from taskflow.backends.redis import (
+            RedisCoordination,
+            RedisPersistence,
+            RedisResultStore,
+        )
+
+        async with live_redis_client() as (client, prefix):
+            yield (
+                RedisPersistence(client=client, prefix=prefix),
+                RedisResultStore(client=client, prefix=prefix),
+                RedisCoordination(client=client, prefix=prefix),
+            )
+        return
     if param == "memory":
         from taskflow.backends.memory import (
             MemoryCoordination,
@@ -25,8 +53,8 @@ def stack(request, tmp_path):
             MemoryResultStore,
         )
 
-        return (MemoryPersistence(), MemoryResultStore(), MemoryCoordination())
-    if param == "sqlite":
+        stack = (MemoryPersistence(), MemoryResultStore(), MemoryCoordination())
+    elif param == "sqlite":
         from taskflow.backends.sqlite import (
             SQLiteCoordination,
             SQLitePersistence,
@@ -34,19 +62,33 @@ def stack(request, tmp_path):
         )
 
         path = tmp_path / "contract.sqlite3"
-        return (SQLitePersistence(path), SQLiteResultStore(path), SQLiteCoordination(path))
-    if param == "redis":
-        fakeredis = pytest.importorskip("fakeredis")
+        stack = (SQLitePersistence(path), SQLiteResultStore(path), SQLiteCoordination(path))
+    elif param == "redis":
         from taskflow.backends.redis import (
             RedisCoordination,
             RedisPersistence,
             RedisResultStore,
         )
 
-        server = fakeredis.FakeServer()
-        client = fakeredis.FakeAsyncRedis(server=server, decode_responses=True)
-        return (RedisPersistence(client=client), RedisResultStore(client=client), RedisCoordination(client=client))
-    raise ValueError(param)
+        client = fake_redis_client()
+        stack = (
+            RedisPersistence(client=client),
+            RedisResultStore(client=client),
+            RedisCoordination(client=client),
+        )
+    elif param == "postgres":
+        from taskflow.backends.postgres import (
+            PostgresCoordination,
+            PostgresPersistence,
+            PostgresResultStore,
+        )
+
+        dsn = require_postgres()
+        await reset_postgres(dsn)
+        stack = (PostgresPersistence(dsn), PostgresResultStore(dsn), PostgresCoordination(dsn))
+    else:
+        raise ValueError(param)
+    yield stack
 
 
 def make_invocation(invocation_id: str, status: TaskState = TaskState.QUEUED) -> TaskInvocation:
@@ -63,7 +105,7 @@ def make_invocation(invocation_id: str, status: TaskState = TaskState.QUEUED) ->
     )
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_invocation_roundtrip(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -78,7 +120,7 @@ async def test_invocation_roundtrip(stack):
     assert loaded.tags == ("alpha",)
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_cas_transitions(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -104,7 +146,7 @@ async def test_cas_transitions(stack):
     assert ok is not None and ok.status is TaskState.SUCCEEDED
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_execution_fence_rejects_stale_owner(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -131,7 +173,7 @@ async def test_execution_fence_rejects_stale_owner(stack):
     assert history.total == 2
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_schedule_claim_is_exclusive_and_releases(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -163,7 +205,7 @@ async def test_schedule_claim_is_exclusive_and_releases(stack):
     assert wrong_owner is False
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_expired_schedule_claim_is_stealable(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -186,7 +228,7 @@ async def test_expired_schedule_claim_is_stealable(stack):
     assert reclaimed[0].locked_by == "live-sched"
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_idempotency_dedup(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -202,7 +244,7 @@ async def test_idempotency_dedup(stack):
     assert await persistence.get_invocation("idem-2") is None
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_outbox_flow(stack):
     persistence, _results, _coord = stack
     if not persistence.capabilities().outbox:
@@ -218,7 +260,7 @@ async def test_outbox_flow(stack):
     assert len(await persistence.consume_outbox(limit=10)) == 0
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_dead_letters(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -233,7 +275,7 @@ async def test_dead_letters(stack):
     assert await persistence.resolve_dead_letter("d1", now=datetime.now(tz=UTC)) is False
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_workers_and_lost_detection(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -248,7 +290,7 @@ async def test_workers_and_lost_detection(stack):
     assert not await persistence.heartbeat_worker("ghost", at=now)
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_workflow_documents(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -260,7 +302,7 @@ async def test_workflow_documents(stack):
     assert page.total >= 1
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_result_store(stack):
     _persistence, results, _coord = stack
     await results.connect()
@@ -276,7 +318,7 @@ async def test_result_store(stack):
     assert await results.get_result("r1") is None
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_coordination_locks_with_fencing(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()
@@ -296,7 +338,7 @@ async def test_coordination_locks_with_fencing(stack):
     assert token_c is not None and token_c.fence == 2
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_coordination_lock_expiry_steal(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()
@@ -309,7 +351,7 @@ async def test_coordination_lock_expiry_steal(stack):
     assert stolen is not None
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_coordination_counters(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()
@@ -329,7 +371,7 @@ async def test_coordination_counters(stack):
     assert allowed2 is False
 
 
-@pytest.mark.parametrize("stack", ["memory", "sqlite", "redis"], indirect=True)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_coordination_lease_sets(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()

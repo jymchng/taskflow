@@ -340,12 +340,19 @@ class _PGBase:
         if self._pool is not None:
             return self._pool
         try:
+            from psycopg.rows import dict_row
             from psycopg_pool import AsyncConnectionPool
         except ImportError as exc:
             raise BackendUnavailableError(
                 "the postgres backend requires psycopg: pip install taskflow[postgres]"
             ) from exc
-        pool = AsyncConnectionPool(self._dsn, min_size=1, max_size=self._pool_size, open=False)
+        pool = AsyncConnectionPool(
+            self._dsn,
+            min_size=1,
+            max_size=self._pool_size,
+            open=False,
+            kwargs={"row_factory": dict_row},
+        )
         try:
             await pool.open(wait=True, timeout=15.0)
         except Exception as exc:
@@ -515,7 +522,7 @@ class PostgresQueue(_PGBase):
                        fence = m.fence + 1, delivery_count = m.delivery_count + 1
                    WHERE m.id = (
                        SELECT id FROM tf_messages
-                       WHERE state='ready' AND queue = ANY(%s)
+                       WHERE state IN ('ready', 'delayed') AND queue = ANY(%s)
                          AND (ready_at IS NULL OR ready_at <= (SELECT EXTRACT(EPOCH FROM now())))
                        ORDER BY priority DESC, id LIMIT 1
                        FOR UPDATE SKIP LOCKED)
@@ -681,7 +688,12 @@ class PostgresPersistence(_PGBase):
         assigns = ", ".join(f"{c}=EXCLUDED.{c}" for c in columns if c != "id")
         values = list(row.values())
         if dispatch is not None:
-            values_with_outbox = values + [new_id("out"), message_to_json(dispatch), utcnow().timestamp()]
+            values_with_outbox = values + [
+                new_id("out"),
+                dispatch.invocation_id,
+                message_to_json(dispatch),
+                utcnow().timestamp(),
+            ]
             await self._transaction(
                 _write_invocation_with_outbox(columns, placeholders, assigns, values_with_outbox)
             )
@@ -959,6 +971,7 @@ class PostgresPersistence(_PGBase):
             await cursor.execute("SELECT revision FROM tf_schedules WHERE id=%s", (record.id,))
             existing = await cursor.fetchone()
             if existing is not None and record.revision == int(existing["revision"]):
+                # Mutation without an explicit revision bump: bump for the caller.
                 record.revision = int(existing["revision"]) + 1
             row = _schedule_to_row(record, self._serializer)
             columns = list(row)
@@ -1571,6 +1584,14 @@ class PostgresCoordination(_PGBase):
     def capabilities(self) -> dict[str, Any]:
         return {"distributed": True}
 
+    async def connect(self) -> None:
+        pool = await self._connect_pool()
+        await _PGSchema.ensure(pool)
+
+    async def now(self) -> datetime:
+        row = await self._fetchone("SELECT EXTRACT(EPOCH FROM now()) AS ts")
+        return from_epoch(float(row["ts"])) if row else utcnow()
+
     async def health(self) -> dict[str, Any]:
         try:
             row = await self._fetchone("SELECT 1 AS ok")
@@ -1748,6 +1769,8 @@ def psycopg_binary(payload: bytes) -> Any:
 def _describe(cursor: Any, row: Any) -> dict[str, Any]:
     if row is None:
         return {}
+    if isinstance(row, dict):
+        return row
     return {desc.name: row[index] for index, desc in enumerate(cursor.description)}
 
 

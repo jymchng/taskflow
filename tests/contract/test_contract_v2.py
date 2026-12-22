@@ -11,6 +11,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from tests.contract.services import (
+    fake_redis_client,
+    live_redis_client,
+    require_postgres,
+    reset_postgres,
+)
 
 
 def _deadline(seconds: float = 5.0) -> datetime:
@@ -33,12 +39,45 @@ def _sqlite_persistence(tmp_path):
     return SQLitePersistence(tmp_path / "contract.sqlite3")
 
 
-@pytest.fixture(params=["memory", "sqlite"])
+PERSISTENCE_BACKENDS = [
+    "memory",
+    "sqlite",
+    "redis",
+    pytest.param("redis-live", marks=pytest.mark.redis),
+    pytest.param("postgres", marks=pytest.mark.postgres),
+]
+
+
+@pytest.fixture(params=PERSISTENCE_BACKENDS)
 async def persistence(request, tmp_path):
-    if request.param == "memory":
+    param = request.param
+    if param == "redis-live":
+        from taskflow.backends.redis import RedisPersistence
+
+        async with live_redis_client() as (client, prefix):
+            backend = RedisPersistence(client=client, prefix=prefix)
+            await backend.connect()
+            yield backend
+            await backend.close()
+        return
+    if param == "memory":
         backend = _memory_persistence()
-    else:
+    elif param == "sqlite":
         backend = _sqlite_persistence(tmp_path)
+    elif param == "redis":
+        from taskflow.backends.redis import RedisPersistence
+
+        backend = RedisPersistence(client=fake_redis_client())
+        await backend.connect()
+    elif param == "postgres":
+        from taskflow.backends.postgres import PostgresPersistence
+
+        dsn = require_postgres()
+        await reset_postgres(dsn)
+        backend = PostgresPersistence(dsn)
+        await backend.connect()
+    else:
+        raise ValueError(f"unknown persistence backend {param}")
     yield backend
     await backend.close()
 

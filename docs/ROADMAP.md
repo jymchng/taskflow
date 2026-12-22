@@ -113,11 +113,14 @@ against the protocols and conformance suites (see
 - **Durable workflow execution.** Workflow state is persisted, but
   continuation depends on a running scheduler. taskflow is not a
   durable-execution engine.
-- **v2 contract coverage on Redis/PostgreSQL.** The implementations follow the
-  same protocols, but the v2 contract suite runs on memory and SQLite in the
-  reference environment; the PostgreSQL contract suite is gated on a live
-  server and was not executed there. Run it against your instance before
-  production use.
+- **v2 contract coverage on Redis/PostgreSQL (narrowed).** The v2, queue and
+  persistence contract suites now also run against PostgreSQL 16 and Redis 7
+  in CI (the `contract-services` job uses service containers) and against
+  `fakeredis` with Lua. What remains unverified is everything beyond a
+  single-node reference setup: replication, failover, connection limits and
+  managed-service behaviour. Run the suites against your own instance with
+  `TASKFLOW_TEST_POSTGRES_URL` / `TASKFLOW_TEST_REDIS_URL` before production
+  use.
 - **Poison-signature collisions.** Detection keys on exception type plus a
   normalized message; distinct transient errors that serialize identically
   could trip it. Thresholds are configurable per task or globally.
