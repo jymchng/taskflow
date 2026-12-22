@@ -54,6 +54,7 @@ examples:
   taskflow doctor --config taskflow.toml --json
   taskflow --config taskflow.toml worker start --app myapp.tasks --queues default,reports
   taskflow scheduler start --app myapp.tasks
+  taskflow web serve --host 127.0.0.1 --port 8000
   taskflow task list --status failed --json
   taskflow task inspect <task-id>
   taskflow queue inspect default --json
@@ -108,6 +109,26 @@ def _build_parser() -> argparse.ArgumentParser:
     scheduler_sub = scheduler_parser.add_subparsers(dest="action", required=True)
     scheduler_start = scheduler_sub.add_parser("start", help="start a scheduler process")
     scheduler_start.add_argument("--app", help="module with tasks/schedules to register", default=None)
+
+    # web console
+    web_parser = sub.add_parser("web", help="web console operations")
+    web_sub = web_parser.add_subparsers(dest="action", required=True)
+    web_serve = web_sub.add_parser("serve", help="serve the web console (requires the web extra)")
+    web_serve.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="bind host (default: 127.0.0.1; TASKFLOW_WEBADMIN_HOST configures the app)",
+    )
+    web_serve.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="bind port (default: 8000; TASKFLOW_WEBADMIN_PORT configures the app)",
+    )
+    # SUPPRESS keeps the global --config value when this local alias is not used.
+    web_serve.add_argument(
+        "--config", default=argparse.SUPPRESS, help="path to taskflow.toml/json config"
+    )
 
     # task
     task_parser = sub.add_parser("task", help="task operations")
@@ -472,6 +493,9 @@ async def _run_command(args: argparse.Namespace) -> int:
     if args.command == "remote":
         return _run_remote(args)
 
+    if args.command == "web":
+        return _run_web(args)
+
     if args.command == "worker" and args.action == "start":
         module = _import_app(args.app)
         config = _load_config(args)
@@ -577,6 +601,26 @@ def _run_remote(args: argparse.Namespace) -> int:
     except RemoteError as exc:
         return _fail(str(exc), hint=exc.hint)
     _emit(args, submission.as_dict())
+    return 0
+
+
+def _run_web(args: argparse.Namespace) -> int:
+    """Serve the web console with uvicorn (``web`` extra required)."""
+    try:
+        import uvicorn
+
+        import taskflow.webadmin  # noqa: F401  (fail early when fastapi is missing)
+    except ImportError:
+        return _fail(
+            "the web console requires the 'web' extra",
+            hint="pip install 'taskflow[web]'",
+        )
+    uvicorn.run(
+        "taskflow.webadmin:create_app",
+        factory=True,
+        host=args.host,
+        port=args.port,
+    )
     return 0
 
 

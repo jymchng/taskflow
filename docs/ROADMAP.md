@@ -99,11 +99,12 @@ against the protocols and conformance suites (see
 
 ### Documented gaps and partials
 
-- **Runtime-mutable workflow steps (WF-009, PARTIAL).** Workflow steps are
-  constructed at definition time. Declarative graphs are preserved and
-  inspectable; runtime-added steps are not supported.
-- **Workflow visualizer UI.** The web console covers the dashboard,
-  schedules, runs and settings; a graphical workflow DAG view is still open.
+- **Runtime-mutable workflow steps (WF-009, PARTIAL).** Steps can be appended
+  to a running workflow (`WorkflowHandle.add_step`), DAG-validated and
+  persisted. Editing or removing existing steps is not supported; declarative
+  graphs are preserved and inspectable.
+- **Workflow visualizer UI.** The web console covers the dashboard, schedules,
+  runs and settings; a graphical workflow DAG view is still open.
   `workflow_graph()` (JSON) and the CLI's ASCII rendering provide the data
   layer.
 - **Distributed circuit-breaker state.** Not implemented; breakers are

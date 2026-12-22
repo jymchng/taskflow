@@ -11,6 +11,7 @@ in `taskflow.webadmin` is imported unless you use it.
 ```bash
 pip install -e ".[web]"      # fastapi + uvicorn[standard]
 python -m taskflow.webadmin # http://127.0.0.1:8000 (API docs at /api/docs)
+taskflow web serve          # same server, launched from the CLI
 ```
 
 ## Architecture
@@ -79,6 +80,9 @@ before serving traffic.
 ```bash
 # from an installed package
 python -m taskflow.webadmin
+
+# or through the taskflow CLI (same server; --host/--port override the bind address)
+taskflow web serve --host 127.0.0.1 --port 8000
 
 # or with uvicorn directly (factory)
 uvicorn --factory taskflow.webadmin:create_app --host 127.0.0.1 --port 8000

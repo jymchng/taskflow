@@ -203,10 +203,11 @@ See [docs/remote-submission.md](docs/remote-submission.md).
 
 ```bash
 pip install -e ".[web]"
-python -m taskflow.webadmin          # API on http://127.0.0.1:8000
+taskflow web serve                    # API on http://127.0.0.1:8000
+# or: python -m taskflow.webadmin
 
 cd web && npm install && npm run build
-TASKFLOW_WEBADMIN_WEB_DIST=web/dist python -m taskflow.webadmin
+TASKFLOW_WEBADMIN_WEB_DIST=web/dist taskflow web serve
 ```
 
 The console (Vite + React + TypeScript) shows the dashboard, schedules, runs
@@ -285,7 +286,7 @@ option, exit code and JSON mode.
 
 | Group | Commands |
 |---|---|
-| Process | `worker start`, `scheduler start` |
+| Process | `worker start`, `scheduler start`, `web serve` |
 | Inspect | `task list/inspect/history`, `queue list/inspect`, `schedule list/preview`, `workflow list/inspect/graph`, `dead-letter list/inspect` |
 | Act | `task cancel/retry`, `schedule pause/resume/disable/enable/clone/recalc/delete`, `workflow cancel/retry`, `dead-letter retry/archive/discard/export`, `events replay` |
 | Operate | `diagnose`, `doctor`, `audit list`, `events list`, `config show/validate`, `backend health/capabilities`, `plugins` |

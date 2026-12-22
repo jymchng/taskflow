@@ -51,7 +51,8 @@ Any scalar `SchedulerConfig` field can be overridden:
 
 ```bash
 pip install -e ".[web]"
-python -m taskflow.webadmin                 # API + built-in worker on :8000
+taskflow web serve                          # API + built-in worker on :8000
+# or: python -m taskflow.webadmin
 
 cd web && npm install && npm run dev        # Vite dev server on :5173, proxies /api
 ```
@@ -61,7 +62,7 @@ it:
 
 ```bash
 cd web && npm run build
-TASKFLOW_WEBADMIN_WEB_DIST=web/dist python -m taskflow.webadmin
+TASKFLOW_WEBADMIN_WEB_DIST=web/dist taskflow web serve
 ```
 
 See [../web-console.md](../web-console.md) for settings and endpoints, and

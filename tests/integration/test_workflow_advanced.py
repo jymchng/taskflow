@@ -3,9 +3,12 @@ visualization (PRD 6 / WF-001..009)."""
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from taskflow import Step, Workflow
+from taskflow.exceptions import ConfigurationError
 
 
 @pytest.mark.integration
@@ -203,6 +206,100 @@ async def test_workflow_graph_reflects_state(memory_sandbox) -> None:
     assert node_names == {"alpha", "beta"}
     edges = {(edge["from"], edge["to"]) for edge in graph["edges"]}
     assert edges == {("alpha", "beta")}
+
+
+@pytest.mark.integration
+async def test_runtime_added_step_runs_after_dependencies(memory_sandbox) -> None:
+    """WF-009: a step appended at runtime runs after its deps and shows in the graph."""
+    scheduler = memory_sandbox.scheduler
+    gate = asyncio.Event()
+    seen: list[str] = []
+
+    @scheduler.task()
+    async def first() -> str:
+        await gate.wait()
+        return "first-result"
+
+    @scheduler.task()
+    async def added(prev: str) -> str:
+        seen.append(prev)
+        return "added-result"
+
+    workflow = Workflow(steps=[Step(task=first, name="first")])
+    handle = await scheduler.run_workflow(workflow)
+    assert await handle.add_step(Step(task=added, name="added", depends_on=("first",))) is True
+    gate.set()
+    state = await handle.wait(timeout=15, poll=0.05)
+    assert state["status"] == "completed"
+    # The added step ran after its dependency and received its result.
+    assert seen == ["first-result"]
+    assert state["state"]["steps"]["added"]["status"] == "succeeded"
+
+    graph = await scheduler.workflow_graph(handle.id)
+    assert graph is not None
+    assert {node["name"] for node in graph["nodes"]} == {"first", "added"}
+    assert {(edge["from"], edge["to"]) for edge in graph["edges"]} == {("first", "added")}
+
+
+@pytest.mark.integration
+async def test_runtime_added_step_duplicate_name_rejected(memory_sandbox) -> None:
+    """WF-009: appending a step with an existing name is rejected, document unchanged."""
+    scheduler = memory_sandbox.scheduler
+    gate = asyncio.Event()
+
+    @scheduler.task()
+    async def blocker() -> str:
+        await gate.wait()
+        return "ok"
+
+    workflow = Workflow(steps=[Step(task=blocker, name="blocker")])
+    handle = await scheduler.run_workflow(workflow)
+    with pytest.raises(ConfigurationError, match="duplicate step names"):
+        await handle.add_step(Step(task=blocker, name="blocker", depends_on=("blocker",)))
+    document = await scheduler.get_workflow(handle.id)
+    assert [step["name"] for step in document["definition"]["steps"]] == ["blocker"]
+    gate.set()
+    state = await handle.wait(timeout=15, poll=0.05)
+    assert state["status"] == "completed"
+
+
+@pytest.mark.integration
+async def test_runtime_added_step_cycle_rejected(memory_sandbox) -> None:
+    """WF-009: a self-referencing step would create a cycle and is rejected."""
+    scheduler = memory_sandbox.scheduler
+    gate = asyncio.Event()
+
+    @scheduler.task()
+    async def blocker() -> str:
+        await gate.wait()
+        return "ok"
+
+    workflow = Workflow(steps=[Step(task=blocker, name="blocker")])
+    handle = await scheduler.run_workflow(workflow)
+    with pytest.raises(ConfigurationError, match="depends on itself"):
+        await handle.add_step(Step(task=blocker, name="loop", depends_on=("loop",)))
+    with pytest.raises(ConfigurationError, match="unknown step"):
+        await handle.add_step(Step(task=blocker, name="orphan", depends_on=("missing",)))
+    gate.set()
+    await handle.wait(timeout=15, poll=0.05)
+
+
+@pytest.mark.integration
+async def test_runtime_added_step_rejects_terminal_workflow(memory_sandbox) -> None:
+    """WF-009: terminal workflows reject new steps instead of resurrecting."""
+    scheduler = memory_sandbox.scheduler
+
+    @scheduler.task()
+    async def trivial() -> str:
+        return "ok"
+
+    workflow = Workflow(steps=[Step(task=trivial, name="only")])
+    handle = await scheduler.run_workflow(workflow)
+    state = await handle.wait(timeout=15, poll=0.05)
+    assert state["status"] == "completed"
+    assert await handle.add_step(Step(task=trivial, name="late", depends_on=("only",))) is False
+    document = await scheduler.get_workflow(handle.id)
+    assert [step["name"] for step in document["definition"]["steps"]] == ["only"]
 
 
 @pytest.mark.integration
