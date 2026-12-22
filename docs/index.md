@@ -16,6 +16,7 @@ delivery semantics in production.
 - [Advanced reliability](guides/advanced-reliability.md) — circuit breakers, poison messages, dead-letter management, audit log, RBAC and diagnostics.
 - [Workflows](guides/workflows.md) — sequential and parallel steps, explicit DAG dependencies, failure handling, inspection and cancellation.
 - [Application events](guides/events.md) — durable events, handler routing, deduplication, replay, event-triggered schedules and workflow suspension.
+- [Notifications](notifications.md) — Discord, email and Telegram delivery for lifecycle events: settings, routing, templates, retries and security notes.
 - [Extensions and plugins](guides/plugins.md) — packaging an extension with a `taskflow.plugins` entry point, the payload contract, explicit discovery/loading and the `taskflow plugins` CLI.
 
 ## Architecture
