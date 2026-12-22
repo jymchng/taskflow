@@ -96,8 +96,9 @@ describe("SubmissionsPage list", () => {
     await user.selectOptions(screen.getByLabelText("Page size"), "100");
     await waitFor(() => {
       const last = seen.at(-1) ?? "";
+      // A new page size starts from the first page; offset 0 is still sent.
       expect(last).toContain("limit=100");
-      expect(last).not.toContain("offset=");
+      expect(last).toContain("offset=0");
     });
   });
 
