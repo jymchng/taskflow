@@ -74,9 +74,36 @@ await scheduler.get_workflow(id) / cancel_workflow(id) / list_workflows(...)
 
 # extension points
 scheduler.add_middleware(mw, task=..., queue=...)
-scheduler.on(EventType, handler) -> unsubscribe
+scheduler.on(EventType, handler) -> Subscription       # exact type (legacy spelling)
+scheduler.subscribe(handler, EventType | "task.*", where=..., replay=...) -> Subscription
+scheduler.unsubscribe(subscription)
+scheduler.events              # EventBus: history(), drain(), pending_count, ...
 scheduler.metrics            # InMemoryMetricsCollector snapshot
 ```
+
+## In-process events
+
+`scheduler.subscribe` is the unified public subscription API for lifecycle
+notifications (scheduler/task/worker/schedule/workflow events plus the
+application-event bridge). Handles are callable, have `.unsubscribe()` and work
+as context managers. Wildcards match dotted topics (`TaskSucceeded` ->
+`task.succeeded`), and filters are plain predicates.
+
+```python
+from taskflow.events import TaskSucceeded, WorkflowStepFailed
+
+with scheduler.subscribe(handle_success, TaskSucceeded) as sub:
+    ...
+sub.active  # False after the with block
+
+scheduler.subscribe(log_event, "task.*", where=lambda e: e.task_name.startswith("billing."))
+scheduler.subscribe(log_event, "workflow.step.*", replay=10)  # bounded in-memory replay
+scheduler.subscribe(alert, "worker.lost")                     # async listeners supported
+```
+
+History/replay is an in-process bounded buffer only; the durable log remains
+`ApplicationEventEngine` (`scheduler.emit_event`, `list_events`, `replay`). See
+[../guides/events.md](../guides/events.md) for the full catalog and semantics.
 
 ## Protocols (extension surface)
 
