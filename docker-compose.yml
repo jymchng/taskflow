@@ -1,0 +1,115 @@
+# Reference Docker Compose stack for the taskflow web console.
+#
+#   docker compose up --build
+#   open http://localhost:8000/api/docs   (or / when a built SPA is mounted)
+#
+# This is a demo/reference deployment, not a hardened one:
+#   * the console and the worker share one SQLite database on a named volume;
+#   * PostgreSQL and Redis run with throwaway demo credentials and are
+#     provisioned (with health checks) for applications that compose those
+#     backends through the Python API - the `taskflow` CLI currently composes
+#     the SQLite backend only;
+#   * the API is open unless TASKFLOW_WEBADMIN_API_TOKEN is set.
+# See docs/deployment/docker.md for the production checklist.
+
+name: taskflow
+
+x-image: &image
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      # `web` is all the console needs. Workers that import the Redis or
+      # PostgreSQL drivers should build with TASKFLOW_EXTRAS=web,redis,postgres.
+      TASKFLOW_EXTRAS: web
+  image: taskflow:local
+  restart: unless-stopped
+
+x-webadmin-environment: &webadmin-environment
+  TASKFLOW_WEBADMIN_HOST: 0.0.0.0
+  TASKFLOW_WEBADMIN_PORT: "8000"
+  TASKFLOW_WEBADMIN_DATA_DIR: /data
+  TASKFLOW_WEBADMIN_DATABASE: /data/taskflow.sqlite3
+  # Empty means "unset" and keeps the documented open localhost default.
+  TASKFLOW_WEBADMIN_API_TOKEN: ${TASKFLOW_WEBADMIN_API_TOKEN:-}
+  TASKFLOW_WEBADMIN_TITLE: ${TASKFLOW_WEBADMIN_TITLE:-taskflow web console}
+  # Mount a built SPA (web/dist) into the container and point this at it when
+  # you want the console UI served by the same process:
+  # TASKFLOW_WEBADMIN_WEB_DIST: /app/web-dist
+
+services:
+  web:
+    <<: *image
+    command: ["python", "-m", "taskflow.webadmin"]
+    ports:
+      - "8000:8000"
+    environment:
+      <<: *webadmin-environment
+    volumes:
+      - taskflow-data:/data
+
+  worker:
+    <<: *image
+    # Same image, different entry point: a task worker instead of the console.
+    command:
+      - taskflow
+      - --config
+      - /etc/taskflow/taskflow.toml
+      - worker
+      - start
+      - --app
+      - taskflow.webadmin.tasks
+      - --queues
+      - default
+      - --concurrency
+      - "4"
+    volumes:
+      - taskflow-data:/data
+      - ./deploy/compose/taskflow.toml:/etc/taskflow/taskflow.toml:ro
+    depends_on:
+      web:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # The image health check probes the web console; a worker has no HTTP
+    # server, so check that the CLI is usable instead.
+    healthcheck:
+      test: ["CMD", "taskflow", "version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    # SIGTERM drains in-flight tasks; keep this above WorkerConfig.drain_grace.
+    stop_grace_period: 40s
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: taskflow
+      POSTGRES_PASSWORD: taskflow
+      POSTGRES_DB: taskflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskflow -d taskflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    # never evict task keys; persist across restarts
+    command: ["redis-server", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  taskflow-data: {}
+  postgres-data: {}
+  redis-data: {}
