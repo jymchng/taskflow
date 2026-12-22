@@ -1,5 +1,5 @@
 import { useIsFetching, useQueryClient } from "@tanstack/react-query";
-import { Plus, RefreshCw } from "lucide-react";
+import { Plus, RefreshCw, Send } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { BackendPanel } from "@/components/dashboard/BackendPanel";
@@ -33,6 +33,13 @@ export function DashboardPage() {
               )}
               Refresh
             </Button>
+            <Link
+              to="/submissions"
+              className={buttonStyles({ variant: "secondary" })}
+            >
+              <Send aria-hidden="true" className="size-4" />
+              Submissions
+            </Link>
             <Link
               to="/schedules/new"
               className={buttonStyles({ variant: "primary" })}

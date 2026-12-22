@@ -25,6 +25,8 @@ function buildCrumbs(pathname: string): Crumb[] {
       label = "Schedules";
     } else if (segment === "runs") {
       label = "Runs";
+    } else if (segment === "submissions") {
+      label = "Submissions";
     } else if (segment === "settings") {
       label = "Settings";
     } else if (segment === "new") {

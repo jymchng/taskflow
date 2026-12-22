@@ -3,6 +3,7 @@ import {
   History,
   LayoutDashboard,
   Plus,
+  Send,
   Settings2,
   type LucideIcon,
 } from "lucide-react";
@@ -36,6 +37,12 @@ export const primaryNav: NavItem[] = [
     label: "Runs",
     description: "Executions and their outcomes",
     icon: History,
+  },
+  {
+    to: "/submissions",
+    label: "Submissions",
+    description: "Submit tasks remotely and follow their status",
+    icon: Send,
   },
 ];
 

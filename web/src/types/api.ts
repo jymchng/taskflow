@@ -205,6 +205,49 @@ export interface RegisteredTask {
   schedules?: number;
 }
 
+/**
+ * A task submitted over the remote submission API. A submission is a task
+ * invocation: `id` is the submission id and currently equals `invocation_id`.
+ * `status` is the same invocation state a run reports, so it stays open to
+ * unknown values from a newer backend.
+ */
+export interface Submission {
+  id: string;
+  invocation_id: string;
+  task_name: string;
+  status: RunStatus | string;
+  queue: string;
+  priority: number;
+  submitted_at?: string | null;
+  scheduled_at?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  attempts: number;
+  /** Decoded return value for a successful submission. */
+  result?: unknown;
+  /** Exception message when the invocation failed. */
+  error?: string | null;
+}
+
+/** Body accepted by POST /api/submissions. Only `task_name` is required. */
+export interface SubmissionCreate {
+  task_name: string;
+  args?: unknown[];
+  kwargs?: Record<string, unknown>;
+  queue?: string | null;
+  priority?: number | null;
+  /** Seconds (>= 0) before the invocation becomes ready. */
+  delay?: number | null;
+  idempotency_key?: string | null;
+}
+
+/** Query parameters accepted by GET /api/submissions. */
+export interface SubmissionFilters {
+  status?: string;
+  task?: string;
+  limit?: number;
+}
+
 export interface ApiErrorShape {
   code: string;
   message: string;
