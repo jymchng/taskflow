@@ -2,24 +2,49 @@
 
 Reproducible microbenchmarks live in `tests/performance/test_benchmarks.py`
 (markers: `perf`); they **record** throughput numbers rather than assert on
-them (PRD 22.4: do not optimize from synthetic numbers alone).
+them (PRD 22.4: do not optimize from synthetic numbers alone). Every number
+on this page is **machine-dependent** and was measured on a shared CI sandbox:
+use it for regression tracking, never for capacity planning.
 
 ## Environment
 
 | Item | Value |
 |---|---|
 | CPU | shared CI sandbox (2 vCPU class) |
-| Python | 3.12.16 (CPython, uv-managed) |
+| Python | 3.12.16 (CPython, uv-managed) for the 0.2.0 recorded run; later runs may use a different interpreter |
 | OS | Linux x86_64 |
 | Backend | in-memory / SQLite `:memory:`-style file per benchmark |
 
-## Results (2026-12-01, taskflow 0.2.0)
+## Recorded results
+
+The tables below reproduce numbers recorded in `DELIVERY.md`, the changelog
+and the test output of their respective runs. They are historical snapshots,
+not promises about your hardware.
+
+### 0.2.0 delivery (2026-12-01)
 
 | Benchmark | Throughput |
 |---|---|
 | Memory queue enqueue | ~133,000 msg/s |
 | SQLite enqueue (WAL, transactional outbox write) | ~10,500 msg/s |
 | Memory worker claim+execute+ack (trivial task) | ~4,150 tasks/s |
+
+### 0.3.0 changes (2026-12-21)
+
+Paired A/B measurements from the 0.3.0 changelog, same machine within a run:
+
+| Benchmark | Before | After |
+|---|---|---|
+| Memory queue direct enqueue | 0.96 µs/msg | 0.24 µs/msg (~4x) |
+| End-to-end enqueue (paired A-B) | — | ~20% faster |
+| JSON serializer encode | — | ~245k payloads/s |
+| JSON serializer decode | — | ~275k payloads/s |
+| Scheduler engine, 1,000 schedules (CPU/tick) | 6.35 ms | 5.45 ms (~1.20x) |
+| Worker CPU per task (paired) | — | ~9–11% lower |
+
+The official worker throughput benchmark is poll-interval saturated and showed
+no significant wall-clock change in 0.3.0; the CPU-per-task figure is the
+meaningful one there.
 
 ## Scheduler tick regression check
 

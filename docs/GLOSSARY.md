@@ -36,8 +36,8 @@ taskflow validates critical capabilities at startup and raises
 persistence backend.
 
 **Circuit breaker.** A CLOSED/OPEN/HALF_OPEN guard around a repeatedly failing
-dependency; open circuits fail fast with `CircuitOpenError`. Process-local in
-0.2.0, with a pluggable state core ([ADR 0007](adr/0007-circuit-breakers-process-local.md)).
+dependency; open circuits fail fast with `CircuitOpenError`. Process-local,
+with a pluggable state core ([ADR 0007](adr/0007-circuit-breakers-process-local.md)).
 
 **Claim.** The atomic act of taking ownership of a message (worker) or a due
 schedule (scheduler engine), recorded under a lease.
@@ -119,6 +119,11 @@ timezone, misfire and overlap policies, lifecycle status, tenant and revision.
 validates the revision it claimed before advancing, so stale advancements from
 a concurrent pause or update are discarded.
 
+**Submission.** A task invocation accepted over HTTP by `taskflow.webadmin`.
+The submission id currently equals the invocation id; the `taskflow remote`
+CLI and `taskflow.remote.RemoteClient` are its clients
+([remote submission](remote-submission.md)).
+
 **Soft timeout.** A warning-only deadline that logs and emits
 `TaskSoftTimedOut` without cancelling the task.
 
@@ -147,3 +152,7 @@ unacknowledged messages, deregister.
 `ParallelGroup`) with persisted per-step state, conditions, cancellation,
 retry and compensation. Suspension parks a `wait_for_event` step without
 occupying a worker until a matching event is emitted or an operator resumes.
+
+**Web console.** The Vite/React admin UI under `web/`, backed by the
+`taskflow.webadmin` FastAPI service (`[web]` extra). It manages schedules and
+runs and exposes remote submission ([web console](web-console.md)).

@@ -46,3 +46,24 @@ Any scalar `SchedulerConfig` field can be overridden:
 - Use `MemoryQueue` for unit-test-like runs, SQLite when testing restarts.
 - Kill workers with SIGTERM to exercise graceful shutdown on every iteration.
 - Keep `tick_interval` small (0.2–0.5) locally for snappy schedules.
+
+## Web console locally
+
+```bash
+pip install -e ".[web]"
+python -m taskflow.webadmin                 # API + built-in worker on :8000
+
+cd web && npm install && npm run dev        # Vite dev server on :5173, proxies /api
+```
+
+For a single production-style process build the SPA and point the service at
+it:
+
+```bash
+cd web && npm run build
+TASKFLOW_WEBADMIN_WEB_DIST=web/dist python -m taskflow.webadmin
+```
+
+See [../web-console.md](../web-console.md) for settings and endpoints, and
+[../remote-submission.md](../remote-submission.md) for submitting tasks over
+HTTP.

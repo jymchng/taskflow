@@ -26,8 +26,9 @@ claims about the internals of those other frameworks.
 
 ## Which Python versions are supported?
 
-Python 3.12 and newer. `pyproject.toml` declares `requires-python = ">=3.12"`,
-classifiers list 3.12 through 3.15, and CI runs the quality gate on all four.
+Python 3.12 through 3.15. `pyproject.toml` declares
+`requires-python = ">=3.12"`, classifiers list 3.12, 3.13, 3.14 and 3.15, and
+CI runs the quality gate on the full matrix.
 
 ## Which backends are supported?
 
@@ -41,7 +42,8 @@ query support, and the Redis integration requires Redis 6+ with Lua scripting.
 
 No. `pip install taskflow` installs a zero-dependency core with in-memory and
 SQLite support; `Scheduler()` defaults to memory backends. Redis, PostgreSQL,
-croniter, PyYAML, pydantic, Prometheus and OpenTelemetry are opt-in extras.
+croniter, PyYAML, pydantic, Prometheus, OpenTelemetry, and FastAPI/uvicorn (the
+web console) are opt-in extras.
 
 ## What does "backend-agnostic" mean in practice?
 
@@ -144,23 +146,35 @@ horizontal scaling needs no coordination. Workers drain on SIGTERM, so the
 platform's stop timeout must exceed `drain_grace`. See
 [deployment/](deployment/docker.md) and [guides/workers.md](guides/workers.md).
 
+## Is there a web UI or an HTTP API?
+
+Yes. `taskflow.webadmin` (the `[web]` extra) is a FastAPI service exposing an
+admin API under `/api`, and the `web/` directory is a Vite/React console over
+it. The same service accepts remote task submissions, which the
+`taskflow remote` CLI and `taskflow.remote.RemoteClient` wrap. See
+[web-console.md](web-console.md) and [remote-submission.md](remote-submission.md).
+It is a single-user console with an optional shared API token, not a
+multi-user authenticated product.
+
 ## How is it packaged?
 
 As the `taskflow` distribution (wheel/sdist), MIT licensed, with `py.typed`,
-extras (`redis`, `postgres`, `cron`, `yaml`, `pydantic`, `metrics`, `tracing`,
-`all`, `dev`) and a `taskflow` console entry point. Python 3.12+ is required.
+extras (`cron`, `redis`, `postgres`, `sqlite`, `yaml`, `pydantic`, `metrics`,
+`tracing`, `web`, `all`, `dev`) and a `taskflow` console entry point.
+Python 3.12+ is required.
 
-## What is the status of 0.2.0?
+## What is the current release status?
 
-0.2.0 is the "Advanced Features and Platform Enhancement" release, strictly
-additive over 0.1.0. The delivery report records 359 passing tests, a clean
-mypy run and clean ruff checks. The acceptance matrix has 65 of 67 criteria
-PASS and two PARTIAL (hybrid scheduler optimization, runtime-mutable workflow
-steps). Known limits are documented, not hidden: PostgreSQL's contract suite
-was not executed in the reference environment, circuit breakers are
-process-local, and broker integrations and the web dashboard are not
-implemented. Packaging metadata marks the project Beta (pre-1.0), so evaluate
-the documented limitations against your production requirements.
+The current release is **0.3.0** (ergonomics and performance), strictly
+additive over **0.2.0** (advanced features) and **0.1.0** (the base
+framework). [CHANGELOG.md](../CHANGELOG.md) is the source of truth for what
+each release added and [acceptance.md](acceptance.md) for criterion-level
+status: of the 67 numbered criteria, 66 are PASS and 1 is PARTIAL (WF-009,
+runtime-added workflow steps). A separate table lists documented non-goals and
+not-implemented items (external brokers, distributed circuit-breaker state,
+dynamic workflow steps). The project is pre-1.0 and marked Beta, so evaluate
+the documented limitations against your production requirements. Test counts
+are deliberately not quoted here; CI on `main` is the authority.
 
 ## Where do I go next?
 

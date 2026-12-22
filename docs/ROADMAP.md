@@ -64,6 +64,26 @@ the changelog:
 
 Criterion-level result: of 67 numbered criteria in
 [acceptance.md](acceptance.md), 66 are PASS and 1 is PARTIAL (WF-009 below).
+SCH-011 (the hybrid min-heap scheduler index) was recorded PARTIAL at 0.2.0
+delivery and is now implemented and PASS.
+
+## 0.3.0 — ergonomics and performance
+
+Strictly additive over 0.2.0; the 0.2.0 suite passes unchanged. From the
+changelog:
+
+- **Ergonomics** — `taskflow.managed` (async scope for a scheduler),
+  `run_task`, `gather`, `as_completed` and `wait_all`; awaitable `TaskHandle`
+  with `done()` and `map()`; `TaskContext` logging and deadline/retry helpers;
+  `taskflow version`, `taskflow doctor`, `taskflow config validate`, `--json`
+  and documented exit codes; structured `hint`/`context` on errors and
+  aggregated configuration validation; Python 3.14 and 3.15 support.
+- **Performance** — measured improvements in the memory queue, JSON
+  serializer, scheduler engine and worker; throughput numbers are recorded in
+  [benchmarks.md](benchmarks.md) and are machine-dependent.
+- **Web and tooling** (post-0.3.0, changelog "Unreleased") — due-schedule
+  min-heap index, pluggable poison signatures, scheduler introspection,
+  `taskflow remote cancel`, and the web console Vitest harness.
 
 ## Open items
 
@@ -82,7 +102,8 @@ against the protocols and conformance suites (see
 - **Runtime-mutable workflow steps (WF-009, PARTIAL).** Workflow steps are
   constructed at definition time. Declarative graphs are preserved and
   inspectable; runtime-added steps are not supported.
-- **Web dashboard / workflow visualizer UI.** Not implemented.
+- **Workflow visualizer UI.** The web console covers the dashboard,
+  schedules, runs and settings; a graphical workflow DAG view is still open.
   `workflow_graph()` (JSON) and the CLI's ASCII rendering provide the data
   layer.
 - **Distributed circuit-breaker state.** Not implemented; breakers are

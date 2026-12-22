@@ -2,15 +2,23 @@
 
 ## Requirements
 
-- Python 3.12+
-- Optional: Redis 6+ (`taskflow[redis]`), PostgreSQL 14+ (`taskflow[postgres]`)
+- Python 3.12–3.15
+- Optional: Redis 6+ (`taskflow[redis]`), PostgreSQL 14+ (`taskflow[postgres]`),
+  FastAPI + uvicorn for the web console (`taskflow[web]`)
 
 ## Install
 
 ```bash
-pip install taskflow                 # core: memory + SQLite, no dependencies
-pip install "taskflow[all]"          # every integration
+pip install -e .                     # core: memory + SQLite, no dependencies
+pip install -e ".[all]"              # every runtime integration
+pip install -e ".[web]"              # web console / remote submission API
+pip install -e ".[dev]"              # tests, linting, type checking
 ```
+
+From PyPI use the package name instead of `.`, e.g.
+`pip install "taskflow[web]"`. The full extras list (`cron`, `redis`,
+`postgres`, `sqlite`, `yaml`, `pydantic`, `metrics`, `tracing`, `web`, `all`,
+`dev`) is in [pyproject.toml](../pyproject.toml).
 
 ## Your first task (in-process)
 
@@ -134,5 +142,7 @@ differs (that is the point of backend agnosticism).
 - [Guides: scheduling](guides/scheduling.md)
 - [Guides: workers](guides/workers.md)
 - [Guides: reliability](guides/reliability.md)
+- [Web console](web-console.md) and [remote submission](remote-submission.md) —
+  run the FastAPI admin API, the React console, and submit tasks over HTTP.
 - [Architecture: guarantees](architecture/guarantees.md) — read before relying
   on delivery semantics in production.
