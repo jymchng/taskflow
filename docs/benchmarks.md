@@ -79,6 +79,40 @@ per tick, so schedules are due every tick and the claim still runs. The win is
 the common idle case, where a full due scan over the schedule table is
 skipped entirely.
 
+## Import and CLI startup (TF-NEXT-9)
+
+`src/taskflow/__init__.py` resolves the public API lazily with PEP 562
+module `__getattr__`, so `import taskflow` no longer pulls in the scheduler,
+admin, app-events, authz or persistence stacks. `__version__` lives in
+`taskflow._version`, which the CLI imports directly.
+
+`tests/test_import_time_regression.py` is the pass/fail guard. It runs
+`import taskflow` in a child process that measures its own `process_time`
+around the import (so interpreter startup is excluded and shared-host load
+does not move the number) and asserts the **median stays below 60 ms CPU**.
+The ceiling is ~20x the lazy measurement and still below the eager
+baseline's incremental cost, so it catches a return to eager root imports
+without being flaky on CI.
+
+Measured on this sandbox (Python 3.13.5, median CPU per child process,
+before = `origin/main` 5e8d734, after = this branch):
+
+| Command | Before | After |
+|---|---|---|
+| `import taskflow` | ~142 ms | ~16 ms |
+| `taskflow version` | ~158 ms | ~88 ms |
+| `taskflow --help` | ~175 ms | ~91 ms |
+
+Interpretation: the eager baseline spends ~130 ms of CPU above plain
+interpreter startup just importing the package root; the lazy import spends
+only a few ms. Wall-clock times on this shared host are much larger and
+noisy (process startup plus scheduling), so the table uses CPU time. The CLI
+figures are approximate medians: after the change the CLI still imports
+`argparse`, `json` and the config/exception modules it needs, so it is not
+at the interpreter floor. `from taskflow import Scheduler` and other
+individual names still pay their subsystem's import cost on first access,
+exactly as before.
+
 ## Interpretation notes
 
 - Enqueue numbers measure the full production path: argument serialization,

@@ -30,79 +30,71 @@ Compose infrastructure explicitly::
 
 The same task definitions run unchanged on any backend combination
 (backend-agnostic by design; see docs/architecture/overview.md).
+
+The public API is resolved lazily (PEP 562): importing ``taskflow`` only
+loads this module and the version, while each name below is imported from
+its subsystem on first access. ``__all__`` is unchanged, so
+``from taskflow import *`` and type checkers still see the full API.
 """
 
 from __future__ import annotations
 
-from taskflow.admin import AdminAPI
-from taskflow.app_events import (
-    AppHandlerSpec,
-    ApplicationEvent,
-    ApplicationEventEngine,
-    event_handler,
-)
-from taskflow.authz import (
-    AuthorizationError,
-    Authorizer,
-    DefaultAuthorizer,
-    Permission,
-    Principal,
-    Role,
-)
-from taskflow.checkpoints import Checkpoint, CheckpointError, CheckpointManager
-from taskflow.clock import Clock, FakeClock, SystemClock
-from taskflow.config.settings import AdaptiveConcurrencyConfig, SchedulerConfig, WorkerConfig
-from taskflow.core.context import TaskContext, get_current_context
-from taskflow.core.handle import TaskHandle
-from taskflow.core.registry import TaskRegistry
-from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState, WorkerState
-from taskflow.core.task import CallableKind, CircuitBreakerSpec, RateLimitSpec, TaskDefinition
+import importlib
+import sys
+import types
+from typing import TYPE_CHECKING, Any
 
-# NOTE: decorators are imported under aliases and re-bound at the very end
-# of this module: submodule imports above (taskflow.middleware, taskflow.worker)
-# overwrite same-named attributes on the package, so the public decorator names
-# must be assigned last (PRD 4 public API: task, schedule, middleware, worker).
-from taskflow.decorators import (
-    middleware as _middleware_decorator,
-)
-from taskflow.decorators import (
-    on_event,
-)
-from taskflow.decorators import (
-    schedule as _schedule_decorator,
-)
-from taskflow.decorators import (
-    task as _task_decorator,
-)
-from taskflow.decorators import (
-    worker as _worker_decorator,
-)
-from taskflow.exceptions import (
-    BackendError,
-    BackpressureError,
-    ConfigurationError,
-    LeaseLostError,
-    QueueFullError,
-    TaskExecutionError,
-    TaskflowError,
-    UnsupportedCapabilityError,
-)
-from taskflow.reliability.circuit import (
-    CircuitBreaker,
-    CircuitBreakerRegistry,
-    CircuitOpenError,
-    CircuitState,
-)
-from taskflow.scheduler.composite import CompositeTrigger
-from taskflow.scheduler.event_trigger import EventTrigger
-from taskflow.scheduler.scheduler import Scheduler
-from taskflow.scheduler.schedules import Schedule, ScheduleSpec
-from taskflow.secrets import SecretRef
-from taskflow.shortcuts import as_completed, gather, managed, run_task, wait_all
-from taskflow.worker.worker import Worker
-from taskflow.workflow.workflow import ParallelGroup, Step, Workflow, WorkflowHandle
+from taskflow._version import __version__ as __version__
 
-__version__ = "0.3.0"
+if TYPE_CHECKING:
+    from taskflow.admin import AdminAPI
+    from taskflow.app_events import (
+        AppHandlerSpec,
+        ApplicationEvent,
+        ApplicationEventEngine,
+        event_handler,
+    )
+    from taskflow.authz import (
+        AuthorizationError,
+        Authorizer,
+        DefaultAuthorizer,
+        Permission,
+        Principal,
+        Role,
+    )
+    from taskflow.checkpoints import Checkpoint, CheckpointError, CheckpointManager
+    from taskflow.clock import Clock, FakeClock, SystemClock
+    from taskflow.config.settings import AdaptiveConcurrencyConfig, SchedulerConfig, WorkerConfig
+    from taskflow.core.context import TaskContext, get_current_context
+    from taskflow.core.handle import TaskHandle
+    from taskflow.core.registry import TaskRegistry
+    from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState, WorkerState
+    from taskflow.core.task import CallableKind, CircuitBreakerSpec, RateLimitSpec, TaskDefinition
+    from taskflow.decorators import middleware, on_event, schedule, task, worker
+    from taskflow.exceptions import (
+        BackendError,
+        BackpressureError,
+        ConfigurationError,
+        LeaseLostError,
+        QueueFullError,
+        TaskExecutionError,
+        TaskflowError,
+        UnsupportedCapabilityError,
+    )
+    from taskflow.reliability.circuit import (
+        CircuitBreaker,
+        CircuitBreakerRegistry,
+        CircuitOpenError,
+        CircuitState,
+    )
+    from taskflow.scheduler.composite import CompositeTrigger
+    from taskflow.scheduler.event_trigger import EventTrigger
+    from taskflow.scheduler.scheduler import Scheduler
+    from taskflow.scheduler.schedules import Schedule, ScheduleSpec
+    from taskflow.secrets import SecretRef
+    from taskflow.shortcuts import as_completed, gather, managed, run_task, wait_all
+    from taskflow.worker.worker import Worker
+    from taskflow.workflow.workflow import ParallelGroup, Step, Workflow, WorkflowHandle
 
 __all__ = [
     "AdaptiveConcurrencyConfig",
@@ -172,8 +164,111 @@ __all__ = [
     "worker",
 ]
 
-# Final public decorator bindings (see note above).
-task = _task_decorator
-schedule = _schedule_decorator
-middleware = _middleware_decorator
-worker = _worker_decorator
+#: Public name -> (defining module, attribute). Every entry in ``__all__``
+#: must appear here (or be defined eagerly above, like ``__version__``).
+_LAZY_ATTRIBUTES: dict[str, tuple[str, str]] = {
+    "AdaptiveConcurrencyConfig": ("taskflow.config.settings", "AdaptiveConcurrencyConfig"),
+    "AdminAPI": ("taskflow.admin", "AdminAPI"),
+    "AppHandlerSpec": ("taskflow.app_events", "AppHandlerSpec"),
+    "ApplicationEvent": ("taskflow.app_events", "ApplicationEvent"),
+    "ApplicationEventEngine": ("taskflow.app_events", "ApplicationEventEngine"),
+    "AuthorizationError": ("taskflow.authz", "AuthorizationError"),
+    "Authorizer": ("taskflow.authz", "Authorizer"),
+    "BackendError": ("taskflow.exceptions", "BackendError"),
+    "BackpressureError": ("taskflow.exceptions", "BackpressureError"),
+    "CallableKind": ("taskflow.core.task", "CallableKind"),
+    "Checkpoint": ("taskflow.checkpoints", "Checkpoint"),
+    "CheckpointError": ("taskflow.checkpoints", "CheckpointError"),
+    "CheckpointManager": ("taskflow.checkpoints", "CheckpointManager"),
+    "CircuitBreaker": ("taskflow.reliability.circuit", "CircuitBreaker"),
+    "CircuitBreakerRegistry": ("taskflow.reliability.circuit", "CircuitBreakerRegistry"),
+    "CircuitBreakerSpec": ("taskflow.core.task", "CircuitBreakerSpec"),
+    "CircuitOpenError": ("taskflow.reliability.circuit", "CircuitOpenError"),
+    "CircuitState": ("taskflow.reliability.circuit", "CircuitState"),
+    "Clock": ("taskflow.clock", "Clock"),
+    "CompositeTrigger": ("taskflow.scheduler.composite", "CompositeTrigger"),
+    "ConfigurationError": ("taskflow.exceptions", "ConfigurationError"),
+    "DefaultAuthorizer": ("taskflow.authz", "DefaultAuthorizer"),
+    "EventTrigger": ("taskflow.scheduler.event_trigger", "EventTrigger"),
+    "ExecutionStatus": ("taskflow.core.states", "ExecutionStatus"),
+    "FakeClock": ("taskflow.clock", "FakeClock"),
+    "LeaseLostError": ("taskflow.exceptions", "LeaseLostError"),
+    "ParallelGroup": ("taskflow.workflow.workflow", "ParallelGroup"),
+    "Permission": ("taskflow.authz", "Permission"),
+    "Principal": ("taskflow.authz", "Principal"),
+    "QueueFullError": ("taskflow.exceptions", "QueueFullError"),
+    "RateLimitSpec": ("taskflow.core.task", "RateLimitSpec"),
+    "Role": ("taskflow.authz", "Role"),
+    "Schedule": ("taskflow.scheduler.schedules", "Schedule"),
+    "ScheduleSpec": ("taskflow.scheduler.schedules", "ScheduleSpec"),
+    "ScheduleStatus": ("taskflow.core.states", "ScheduleStatus"),
+    "Scheduler": ("taskflow.scheduler.scheduler", "Scheduler"),
+    "SchedulerConfig": ("taskflow.config.settings", "SchedulerConfig"),
+    "SecretRef": ("taskflow.secrets", "SecretRef"),
+    "Step": ("taskflow.workflow.workflow", "Step"),
+    "SystemClock": ("taskflow.clock", "SystemClock"),
+    "TaskContext": ("taskflow.core.context", "TaskContext"),
+    "TaskDefinition": ("taskflow.core.task", "TaskDefinition"),
+    "TaskExecutionError": ("taskflow.exceptions", "TaskExecutionError"),
+    "TaskHandle": ("taskflow.core.handle", "TaskHandle"),
+    "TaskRegistry": ("taskflow.core.registry", "TaskRegistry"),
+    "TaskState": ("taskflow.core.states", "TaskState"),
+    "TaskflowError": ("taskflow.exceptions", "TaskflowError"),
+    "UnsupportedCapabilityError": ("taskflow.exceptions", "UnsupportedCapabilityError"),
+    "Worker": ("taskflow.worker.worker", "Worker"),
+    "WorkerConfig": ("taskflow.config.settings", "WorkerConfig"),
+    "WorkerState": ("taskflow.core.states", "WorkerState"),
+    "Workflow": ("taskflow.workflow.workflow", "Workflow"),
+    "WorkflowHandle": ("taskflow.workflow.workflow", "WorkflowHandle"),
+    "as_completed": ("taskflow.shortcuts", "as_completed"),
+    "event_handler": ("taskflow.app_events", "event_handler"),
+    "gather": ("taskflow.shortcuts", "gather"),
+    "get_current_context": ("taskflow.core.context", "get_current_context"),
+    "managed": ("taskflow.shortcuts", "managed"),
+    "middleware": ("taskflow.decorators", "middleware"),
+    "on_event": ("taskflow.decorators", "on_event"),
+    "run_task": ("taskflow.shortcuts", "run_task"),
+    "schedule": ("taskflow.decorators", "schedule"),
+    "task": ("taskflow.decorators", "task"),
+    "wait_all": ("taskflow.shortcuts", "wait_all"),
+    "worker": ("taskflow.decorators", "worker"),
+}
+
+#: Public names that also exist as submodules of this package.
+#:
+#: NOTE: importing ``taskflow.middleware`` or ``taskflow.worker`` (directly or
+#: through any other module) sets a same-named attribute on the package, which
+#: would hide the public decorator. The package used to re-bind these names at
+#: the end of this module after eagerly importing everything; the module type
+#: below keeps that guarantee without the eager imports (PRD 4 public API:
+#: task, schedule, middleware, worker).
+_DECORATOR_NAMES = frozenset({"middleware", "schedule", "task", "worker"})
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve a public API name on first access (PEP 562)."""
+    target = _LAZY_ATTRIBUTES.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attribute = target
+    value = getattr(importlib.import_module(module_name), attribute)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
+
+class _PublicAPIModule(types.ModuleType):
+    """Module type that keeps decorator names ahead of same-named submodules."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in _DECORATOR_NAMES:
+            from taskflow import decorators
+
+            return getattr(decorators, name)
+        return types.ModuleType.__getattribute__(self, name)
+
+
+sys.modules[__name__].__class__ = _PublicAPIModule
