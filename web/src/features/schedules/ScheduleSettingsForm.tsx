@@ -16,7 +16,13 @@ import {
 } from "@/components/ui";
 import { api, normalizeError } from "@/lib/api";
 import { queryKeys } from "@/lib/queries";
-import type { ApiErrorShape, Schedule, ScheduleUpdate } from "@/types/api";
+import type {
+  ApiErrorShape,
+  Schedule,
+  SchedulePage,
+  ScheduleUpdate,
+} from "@/types/api";
+import { updateScheduleInPage } from "@/features/schedules/cache";
 import { Fact } from "@/features/schedules/Fact";
 import { TriggerEditor } from "@/features/schedules/TriggerEditor";
 import { focusFirstInvalid } from "@/features/schedules/focus";
@@ -92,10 +98,10 @@ export function ScheduleSettingsForm({ schedule }: { schedule: Schedule }) {
       api.schedules.update(schedule.id, input),
     onSuccess: (updated) => {
       queryClient.setQueryData(queryKeys.schedule(schedule.id), updated);
-      queryClient.setQueryData<Schedule[]>(
+      queryClient.setQueryData<SchedulePage>(
         queryKeys.schedules(),
         (current) =>
-          current?.map((item) => (item.id === updated.id ? updated : item)),
+          updateScheduleInPage(current, updated.id, () => updated),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.stats });
       toast({

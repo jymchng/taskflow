@@ -53,9 +53,9 @@ function CounterBlock({
   return (
     <section aria-labelledby={headingId} className="flex flex-col gap-2">
       <div className="flex items-baseline justify-between gap-3">
-        <h4 id={headingId} className="text-sm font-medium text-ink">
+        <h3 id={headingId} className="text-sm font-medium text-ink">
           {title}
-        </h4>
+        </h3>
         <span
           className="text-2xl font-semibold tracking-tight text-ink"
           data-numeric

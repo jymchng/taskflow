@@ -4,13 +4,18 @@ import { useToast } from "@/components/ui";
 import { api, normalizeError } from "@/lib/api";
 import { queryKeys } from "@/lib/queries";
 import { shortId } from "@/lib/format";
-import type { Run, Schedule } from "@/types/api";
+import type { RunPage, Schedule, SchedulePage } from "@/types/api";
+import {
+  prependRunToPage,
+  removeScheduleFromPage,
+  updateScheduleInPage,
+} from "@/features/schedules/cache";
 
 /** Page size used by the schedule detail run history, shared with mutations. */
 export const SCHEDULE_RUNS_LIMIT = 20;
 
 interface ScheduleSnapshot {
-  list?: Schedule[];
+  list?: SchedulePage;
   detail?: Schedule;
 }
 
@@ -36,12 +41,9 @@ export function useScheduleActions(
   const { toast } = useToast();
 
   const apply = (updater: (schedule: Schedule) => Schedule) => {
-    queryClient.setQueryData<Schedule[]>(
+    queryClient.setQueryData<SchedulePage>(
       queryKeys.schedules(),
-      (current) =>
-        current?.map((schedule) =>
-          schedule.id === scheduleId ? updater(schedule) : schedule,
-        ),
+      (current) => updateScheduleInPage(current, scheduleId, updater),
     );
     queryClient.setQueryData<Schedule>(
       queryKeys.schedule(scheduleId),
@@ -50,7 +52,7 @@ export function useScheduleActions(
   };
 
   const snapshot = (): ScheduleSnapshot => ({
-    list: queryClient.getQueryData<Schedule[]>(queryKeys.schedules()),
+    list: queryClient.getQueryData<SchedulePage>(queryKeys.schedules()),
     detail: queryClient.getQueryData<Schedule>(
       queryKeys.schedule(scheduleId),
     ),
@@ -116,13 +118,12 @@ export function useScheduleActions(
   const runNow = useMutation({
     mutationFn: () => api.schedules.runNow(scheduleId),
     onSuccess: (run) => {
-      queryClient.setQueryData<Run[]>(
+      queryClient.setQueryData<RunPage>(
         queryKeys.runs({
           schedule_id: scheduleId,
           limit: SCHEDULE_RUNS_LIMIT,
         }),
-        (current) =>
-          current ? [run, ...current].slice(0, SCHEDULE_RUNS_LIMIT) : current,
+        (current) => prependRunToPage(current, run, SCHEDULE_RUNS_LIMIT),
       );
       toast({
         title: "Run dispatched",
@@ -153,10 +154,9 @@ export function useScheduleActions(
     onMutate: async () => {
       await queryClient.cancelQueries({ queryKey: queryKeys.schedules() });
       const context = snapshot();
-      queryClient.setQueryData<Schedule[]>(
+      queryClient.setQueryData<SchedulePage>(
         queryKeys.schedules(),
-        (current) =>
-          current?.filter((schedule) => schedule.id !== scheduleId),
+        (current) => removeScheduleFromPage(current, scheduleId),
       );
       return context;
     },

@@ -27,6 +27,7 @@ export function Topbar({ onOpenNav, onOpenCommand }: TopbarProps) {
           type="button"
           onClick={onOpenCommand}
           title="Command palette (Ctrl or Cmd + K)"
+          aria-label="Open command palette"
           className="inline-flex h-8 items-center gap-2 rounded-md border border-line bg-surface px-2.5 text-sm text-muted transition-colors hover:border-line-strong hover:text-ink"
         >
           <Search aria-hidden="true" className="size-3.5" />
