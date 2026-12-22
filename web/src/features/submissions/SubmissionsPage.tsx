@@ -16,6 +16,7 @@ import { isSubmissionActive } from "@/features/submissions/lib/status";
 import { SubmissionDetailDialog } from "@/features/submissions/SubmissionDetailDialog";
 import { SubmissionForm } from "@/features/submissions/SubmissionForm";
 import { SubmissionsFilters } from "@/features/submissions/SubmissionsFilters";
+import { SubmissionsPagination } from "@/features/submissions/SubmissionsPagination";
 import { SubmissionsTable } from "@/features/submissions/SubmissionsTable";
 import { useSubmissionsQuery } from "@/features/submissions/queries";
 import { useSubmissionFilters } from "@/features/submissions/useSubmissionFilters";
@@ -100,7 +101,8 @@ export function SubmissionsPage() {
             </span>
           </p>
           <p className="text-xs text-subtle">
-            Newest first · window of {filters.limit}
+            Newest first · page size {filters.limit}
+            {filters.offset > 0 ? ` · from ${filters.offset}` : ""}
           </p>
         </div>
 
@@ -146,6 +148,17 @@ export function SubmissionsPage() {
             onRequestCancel={setCancelTarget}
           />
         )}
+
+        {!submissionsQuery.isLoading &&
+          !error &&
+          (submissions.length > 0 || filters.offset > 0) && (
+            <SubmissionsPagination
+              limit={filters.limit}
+              offset={filters.offset}
+              rowCount={submissions.length}
+              onChange={update}
+            />
+          )}
       </Card>
 
       <SubmissionDetailDialog

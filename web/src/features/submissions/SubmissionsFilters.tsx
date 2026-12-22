@@ -2,10 +2,7 @@ import { X } from "lucide-react";
 
 import { Button, Select } from "@/components/ui";
 import { SUBMISSION_STATUS_OPTIONS } from "@/features/submissions/lib/status";
-import {
-  SUBMISSION_LIMIT_OPTIONS,
-  type SubmissionFilterState,
-} from "@/features/submissions/useSubmissionFilters";
+import { type SubmissionFilterState } from "@/features/submissions/useSubmissionFilters";
 import type { RegisteredTask } from "@/types/api";
 
 export interface SubmissionsFiltersProps {
@@ -18,7 +15,7 @@ export interface SubmissionsFiltersProps {
 
 /**
  * Filter bar for the submission list. Status and task go to the API; the
- * limit control sets the size of the fetched window.
+ * page size and offset live in the table's pager.
  */
 export function SubmissionsFilters({
   filters,
@@ -37,7 +34,7 @@ export function SubmissionsFilters({
       aria-label="Submission filters"
       className="flex flex-col gap-3 rounded-lg border border-line bg-surface px-4 py-3"
     >
-      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_9rem_auto] sm:items-end">
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
         <Select
           label="Status"
           value={filters.status}
@@ -60,17 +57,6 @@ export function SubmissionsFilters({
           {taskOptions.map((name) => (
             <option key={name} value={name}>
               {name}
-            </option>
-          ))}
-        </Select>
-        <Select
-          label="Limit"
-          value={String(filters.limit)}
-          onChange={(event) => onChange({ limit: Number(event.target.value) })}
-        >
-          {SUBMISSION_LIMIT_OPTIONS.map((limit) => (
-            <option key={limit} value={limit}>
-              {limit}
             </option>
           ))}
         </Select>

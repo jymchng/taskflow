@@ -2,6 +2,7 @@ import { X } from "lucide-react";
 import { Suspense, useEffect, useRef, useState } from "react";
 import { Outlet, useLocation } from "react-router-dom";
 
+import { AuthRequiredBanner } from "@/components/auth/AuthRequiredBanner";
 import { CommandPalette } from "@/components/layout/CommandPalette";
 import { RouteFallback } from "@/components/layout/RouteFallback";
 import { Sidebar } from "@/components/layout/Sidebar";
@@ -97,8 +98,9 @@ export function AppShell() {
         <main
           id="main"
           tabIndex={-1}
-          className="mx-auto w-full max-w-content flex-1 px-4 py-6 focus:outline-none sm:px-6 lg:px-8 lg:py-8"
+          className="mx-auto flex w-full max-w-content flex-1 flex-col gap-4 px-4 py-6 focus:outline-none sm:px-6 lg:px-8 lg:py-8"
         >
+          <AuthRequiredBanner />
           <Suspense fallback={<RouteFallback />}>
             <Outlet />
           </Suspense>
