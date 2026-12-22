@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import sys
 
 import pytest
 
@@ -168,3 +169,66 @@ def test_config_validate_json(capsys):
     code, out, _ = _run(capsys, "config", "validate", "--json")
     assert code == 0
     assert json.loads(out) == {"valid": True}
+
+
+def test_web_serve_parser_wiring():
+    parser = cli_module._build_parser()
+    args = parser.parse_args(["web", "serve"])
+    assert args.command == "web"
+    assert args.action == "serve"
+    assert args.host == "127.0.0.1"
+    assert args.port == 8000
+    assert args.config is None
+
+
+def test_web_serve_parser_accepts_options():
+    parser = cli_module._build_parser()
+    args = parser.parse_args(
+        ["web", "serve", "--host", "0.0.0.0", "--port", "9000", "--config", "taskflow.toml"]
+    )
+    assert args.host == "0.0.0.0"
+    assert args.port == 9000
+    assert args.config == "taskflow.toml"
+
+
+def test_web_serve_help_works_without_web_extra(capsys):
+    # argparse handles --help before any uvicorn/webadmin import happens.
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main(["web", "serve", "--help"])
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "--host" in out
+    assert "--port" in out
+    assert "--config" in out
+
+
+def test_web_serve_missing_extra_has_hint(capsys, monkeypatch):
+    monkeypatch.setitem(sys.modules, "uvicorn", None)
+    code, out, err = _run(capsys, "web", "serve")
+    assert code == 1
+    assert out == ""
+    assert err.startswith("error:")
+    assert "pip install 'taskflow[web]'" in err
+    assert "Traceback" not in err
+
+
+def test_web_serve_invokes_uvicorn_factory(capsys, monkeypatch):
+    import uvicorn
+
+    calls = {}
+
+    def fake_run(app, **kwargs):
+        calls["app"] = app
+        calls.update(kwargs)
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    code, out, err = _run(capsys, "web", "serve", "--host", "0.0.0.0", "--port", "9000")
+    assert code == 0
+    assert out == ""
+    assert err == ""
+    assert calls == {
+        "app": "taskflow.webadmin:create_app",
+        "factory": True,
+        "host": "0.0.0.0",
+        "port": 9000,
+    }
