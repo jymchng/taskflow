@@ -62,6 +62,14 @@ from taskflow.webadmin.schemas import (
     UpcomingRun,
     WorkerAdaptiveInfo,
     WorkerPoolInfo,
+    WorkflowDetail,
+    WorkflowFanoutState,
+    WorkflowGraphEdge,
+    WorkflowGraphInfo,
+    WorkflowGraphNode,
+    WorkflowInfo,
+    WorkflowPage,
+    WorkflowStepState,
 )
 from taskflow.webadmin.settings import Settings
 from taskflow.webadmin.tasks import DEMO_TASKS
@@ -73,6 +81,18 @@ logger = logging.getLogger("taskflow.webadmin")
 #: Tag stamped on invocations created through the remote submission API so
 #: ``GET /api/submissions`` lists submissions only, not schedule-fired runs.
 SUBMISSION_TAG = "submission"
+
+#: Statuses a persisted workflow execution can carry (documented vocabulary of
+#: the workflow runtime's document; used to validate the list filter).
+WORKFLOW_STATUSES = (
+    "running",
+    "suspended",
+    "compensating",
+    "completed",
+    "failed",
+    "cancelled",
+    "compensated",
+)
 
 #: Keyword names consumed by ``Scheduler.enqueue`` as dispatch options; a task
 #: parameter with one of these names must be passed positionally instead.
@@ -473,6 +493,106 @@ class WebAdminService:
         if schedule_id is None:
             schedule_id = (await self._schedule_id_index()).get(invocation.id)
         return self._run_info(invocation, execution=latest, schedule_id=schedule_id)
+
+    # ------------------------------------------------------------------ #
+    # Workflows
+    # ------------------------------------------------------------------ #
+    async def list_workflows(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> WorkflowPage:
+        """One page of persisted workflow executions, newest first."""
+        state = self._parse_workflow_status(status)
+        page = await self.scheduler.list_workflows(status=state, limit=limit, offset=offset)
+        return WorkflowPage(
+            data=[self._workflow_info(document) for document in page.items],
+            meta=PageMeta(limit=page.limit, offset=page.offset, total=page.total),
+        )
+
+    async def get_workflow(self, workflow_id: str) -> WorkflowDetail:
+        """One workflow execution with its per-step state map."""
+        document = await self._require_workflow(workflow_id)
+        info = self._workflow_info(document)
+        raw_steps = (document.get("state") or {}).get("steps") or {}
+        steps = {name: self._workflow_step_state(state) for name, state in raw_steps.items()}
+        return WorkflowDetail(**info.model_dump(), steps=steps)
+
+    async def workflow_graph(self, workflow_id: str) -> WorkflowGraphInfo:
+        """Serializable DAG (nodes, edges, statuses) of one workflow execution."""
+        graph = await self.scheduler.workflow_graph(workflow_id)
+        if graph is None:
+            raise self._workflow_not_found(workflow_id)
+        return WorkflowGraphInfo(
+            workflow_id=str(graph.get("workflow_id") or workflow_id),
+            name=graph.get("name"),
+            version=graph.get("version"),
+            status=str(graph.get("status") or "unknown"),
+            nodes=[WorkflowGraphNode(**node) for node in graph.get("nodes") or ()],
+            edges=[WorkflowGraphEdge(**edge) for edge in graph.get("edges") or ()],
+        )
+
+    async def _require_workflow(self, workflow_id: str) -> dict[str, Any]:
+        document = await self.scheduler.get_workflow(workflow_id)
+        if document is None:
+            raise self._workflow_not_found(workflow_id)
+        return document
+
+    @staticmethod
+    def _workflow_not_found(workflow_id: str) -> ApiError:
+        return ApiError(
+            404,
+            "workflow_not_found",
+            f"workflow {workflow_id!r} does not exist",
+            hint="GET /api/workflows lists recorded workflows",
+        )
+
+    def _parse_workflow_status(self, status: str | None) -> str | None:
+        if status is None:
+            return None
+        if status not in WORKFLOW_STATUSES:
+            valid = ", ".join(WORKFLOW_STATUSES)
+            raise ApiError(
+                422,
+                "invalid_status",
+                f"unknown workflow status {status!r}",
+                hint=f"valid statuses: {valid}",
+            )
+        return status
+
+    @staticmethod
+    def _workflow_info(document: dict[str, Any]) -> WorkflowInfo:
+        definition = document.get("definition") or {}
+        step_state = (document.get("state") or {}).get("steps") or {}
+        counts = Counter(info.get("status", "pending") for info in step_state.values())
+        return WorkflowInfo(
+            id=str(document.get("id") or ""),
+            name=definition.get("name"),
+            version=definition.get("version"),
+            status=str(document.get("status") or "unknown"),
+            step_count=len(step_state),
+            steps_by_status=dict(counts),
+        )
+
+    @staticmethod
+    def _workflow_step_state(state: dict[str, Any]) -> WorkflowStepState:
+        compensation = state.get("compensation") or {}
+        return WorkflowStepState(
+            status=state.get("status", "pending"),
+            invocation_id=state.get("invocation_id"),
+            error=state.get("error"),
+            compensation_status=compensation.get("status"),
+            fanout=[
+                WorkflowFanoutState(
+                    name=member.get("name", ""),
+                    status=member.get("status", "pending"),
+                    invocation_id=member.get("invocation_id"),
+                )
+                for member in state.get("fanout") or ()
+            ],
+        )
 
     # ------------------------------------------------------------------ #
     # Remote submissions

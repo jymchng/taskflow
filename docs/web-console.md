@@ -141,6 +141,9 @@ OpenAPI document: `/api/openapi.json`.
 | POST | `/api/schedules/{id}/run-now` | Dispatch immediately (`202`, returns the run) |
 | GET | `/api/runs?schedule_id=&status=&limit=&offset=` | One page of runs, newest first |
 | GET | `/api/runs/{id}` | One run, enriched with its latest execution |
+| GET | `/api/workflows?status=&limit=&offset=` | One page of workflow executions, newest first |
+| GET | `/api/workflows/{id}` | One workflow with its per-step state map |
+| GET | `/api/workflows/{id}/graph` | Serializable workflow DAG (nodes, edges, statuses) |
 | GET | `/api/stats` | Schedule/run counters and upcoming fires |
 | POST | `/api/submissions` | Submit a task remotely (`201`; see [remote-submission.md](remote-submission.md)) |
 | GET | `/api/submissions?status=&task=&limit=` | Recent submissions, newest first |
@@ -151,8 +154,9 @@ OpenAPI document: `/api/openapi.json`.
 
 ### Pagination
 
-`GET /api/schedules` and `GET /api/runs` are paginated. Both accept `limit`
-(`1..500`, default `50`) and `offset` (default `0`) and return one envelope:
+`GET /api/schedules`, `GET /api/runs` and `GET /api/workflows` are
+paginated. All accept `limit` (`1..500`, default `50`) and `offset` (default
+`0`) and return one envelope:
 
 ```json
 {
@@ -162,10 +166,10 @@ OpenAPI document: `/api/openapi.json`.
 ```
 
 `meta.total` is the number of matching records before pagination (after the
-`schedule_id`/`status` filters for runs). Out-of-range or non-numeric values
-return the standard error envelope with code `validation_error`. The remaining
-endpoints (`/api/tasks`, `/api/stats`, single-resource routes) keep their
-existing shapes.
+`schedule_id`/`status` filters for runs and the `status` filter for
+workflows). Out-of-range or non-numeric values return the standard error
+envelope with code `validation_error`. The remaining endpoints (`/api/tasks`,
+`/api/stats`, single-resource routes) keep their existing shapes.
 
 ### Typed TypeScript client
 

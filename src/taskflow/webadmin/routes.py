@@ -24,6 +24,9 @@ from taskflow.webadmin.schemas import (
     SubmissionInfo,
     TaskInfo,
     WorkerPoolInfo,
+    WorkflowDetail,
+    WorkflowGraphInfo,
+    WorkflowPage,
 )
 from taskflow.webadmin.service import WebAdminService
 
@@ -190,6 +193,44 @@ async def list_runs(
 async def get_run(run_id: str, service: ServiceDep) -> RunInfo:
     """One run by id, enriched with its latest execution attempt."""
     return await service.get_run(run_id)
+
+
+@router.get(
+    "/workflows",
+    response_model=WorkflowPage,
+    responses={**_INVALID, **_SERVER},
+    tags=["workflows"],
+)
+async def list_workflows(
+    service: ServiceDep,
+    status: str | None = None,
+    limit: LimitParam = 50,
+    offset: OffsetParam = 0,
+) -> WorkflowPage:
+    """One page of recorded workflow executions, newest first, filterable by status."""
+    return await service.list_workflows(status=status, limit=limit, offset=offset)
+
+
+@router.get(
+    "/workflows/{workflow_id}",
+    response_model=WorkflowDetail,
+    responses={**_NOT_FOUND, **_SERVER},
+    tags=["workflows"],
+)
+async def get_workflow(workflow_id: str, service: ServiceDep) -> WorkflowDetail:
+    """One workflow execution with its per-step state map."""
+    return await service.get_workflow(workflow_id)
+
+
+@router.get(
+    "/workflows/{workflow_id}/graph",
+    response_model=WorkflowGraphInfo,
+    responses={**_NOT_FOUND, **_SERVER},
+    tags=["workflows"],
+)
+async def get_workflow_graph(workflow_id: str, service: ServiceDep) -> WorkflowGraphInfo:
+    """Serializable DAG view (nodes, edges, statuses) of one workflow execution."""
+    return await service.workflow_graph(workflow_id)
 
 
 @submissions_router.post(
