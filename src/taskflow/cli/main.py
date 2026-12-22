@@ -233,6 +233,24 @@ def _build_parser() -> argparse.ArgumentParser:
     events_replay = events_sub.add_parser("replay", help="replay persisted events", parents=[common])
     events_replay.add_argument("--type", default=None)
     events_replay.add_argument("--dry-run", action="store_true")
+    notify_parser = sub.add_parser("notify", help="notification operations")
+    notify_sub = notify_parser.add_subparsers(dest="action", required=True)
+    notify_test = notify_sub.add_parser(
+        "test", help="send a test notification to one channel", parents=[common]
+    )
+    notify_test.add_argument(
+        "--channel", required=True, choices=("discord", "email", "telegram")
+    )
+    # SUPPRESS keeps the global --config value when this local alias is not used.
+    notify_test.add_argument(
+        "--config", default=argparse.SUPPRESS, help="path to taskflow.toml/json config"
+    )
+    notify_channels = notify_sub.add_parser(
+        "channels", help="list configured notification channels", parents=[common]
+    )
+    notify_channels.add_argument(
+        "--config", default=argparse.SUPPRESS, help="path to taskflow.toml/json config"
+    )
     config_parser = sub.add_parser("config", help="configuration operations")
     config_sub = config_parser.add_subparsers(dest="action", required=True)
     config_sub.add_parser("show", help="print effective configuration", parents=[common])
@@ -495,6 +513,9 @@ async def _run_command(args: argparse.Namespace) -> int:
     if args.command == "web":
         return _run_web(args)
 
+    if args.command == "notify":
+        return await _run_notify(args)
+
     if args.command == "worker" and args.action == "start":
         module = _import_app(args.app)
         config = _load_config(args)
@@ -623,6 +644,55 @@ def _run_web(args: argparse.Namespace) -> int:
         port=args.port,
     )
     return 0
+
+
+_NOTIFY_HINTS = {
+    "discord": "set TASKFLOW_NOTIFY_DISCORD_WEBHOOK_URL",
+    "email": (
+        "set TASKFLOW_NOTIFY_EMAIL_SMTP_HOST, TASKFLOW_NOTIFY_EMAIL_FROM and "
+        "TASKFLOW_NOTIFY_EMAIL_TO (plus credentials when the server needs them)"
+    ),
+    "telegram": (
+        "set TASKFLOW_NOTIFY_TELEGRAM_BOT_TOKEN and TASKFLOW_NOTIFY_TELEGRAM_CHAT_ID"
+    ),
+}
+
+
+async def _run_notify(args: argparse.Namespace) -> int:
+    from taskflow.notifications import (
+        Notification,
+        NotificationSettings,
+        build_notifiers,
+    )
+
+    settings = NotificationSettings.load(getattr(args, "config", None))
+    notifiers = build_notifiers(settings)
+    if args.action == "channels":
+        _emit(
+            args,
+            {
+                "channels": list(notifiers),
+                "routing": [rule.to_dict() for rule in settings.routing],
+            },
+        )
+        return 0
+    if args.action == "test":
+        notifier = notifiers.get(args.channel)
+        if notifier is None:
+            return _fail(
+                f"channel {args.channel!r} is not configured",
+                hint=_NOTIFY_HINTS.get(args.channel),
+            )
+        notification = Notification(
+            event="NotificationTest",
+            title="taskflow notification test",
+            body=f"Test notification from taskflow for the {args.channel} channel.",
+            severity="info",
+        )
+        result = await notifier.send(notification)
+        _emit(args, result.to_dict())
+        return 0 if result.ok else 1
+    return _fail(f"unknown notify action: {args.action}", code=2)
 
 
 async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:

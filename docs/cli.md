@@ -205,6 +205,21 @@ taskflow config validate --json      # {"valid": true}
 taskflow --config taskflow.toml config validate
 ```
 
+### `notify`
+
+```bash
+taskflow notify channels                    # configured channels + routing
+taskflow notify channels --json
+taskflow notify test --channel discord
+taskflow notify test --channel email --config taskflow.toml
+taskflow notify test --channel telegram --json
+```
+
+Reads `TASKFLOW_NOTIFY_*` environment variables and/or a `[notifications]`
+section from `--config`. `notify channels` never contacts a provider;
+`notify test` exits `1` when the channel is not configured or delivery fails.
+See [notifications.md](notifications.md).
+
 ### `backend`
 
 ```bash
