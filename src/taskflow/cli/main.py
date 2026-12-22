@@ -513,6 +513,9 @@ async def _run_command(args: argparse.Namespace) -> int:
     if args.command == "web":
         return _run_web(args)
 
+    if args.command == "notify":
+        return await _run_notify(args)
+
     if args.command == "worker" and args.action == "start":
         module = _import_app(args.app)
         config = _load_config(args)
@@ -996,9 +999,6 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
             result = await scheduler.event_engine.replay(event_type=args.type, dry_run=args.dry_run)
             _emit(args, result)
             return 0
-
-    if args.command == "notify":
-        return await _run_notify(args)
 
     if args.command == "config":
         from dataclasses import asdict
