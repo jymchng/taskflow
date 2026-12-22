@@ -24,11 +24,12 @@ route table. The page is also linked from the sidebar and the dashboard.
 web/src/features/submissions/
   lib/status.ts                 terminal/active states, duration, status options
   queries.ts                    useSubmissionsQuery, useSubmissionQuery (+ polling)
-  useSubmissionFilters.ts       URL state for status, task and limit
+  useSubmissionFilters.ts       URL state for status, task, limit and offset
   useSubmissionMutations.ts     submit + optimistic cancel with rollback
   SubmissionStatusBadge.tsx     status pill
   SubmissionForm.tsx            task picker, args/kwargs, delivery options
-  SubmissionsFilters.tsx        status / task / limit controls
+  SubmissionsFilters.tsx        status / task controls
+  SubmissionsPagination.tsx     previous/next + page size (offset pager)
   SubmissionsTable.tsx          recent submissions with row actions
   SubmissionDetailDialog.tsx    GET /api/submissions/{id} in a dialog
   CancelSubmissionDialog.tsx    confirmation before DELETE
@@ -40,18 +41,44 @@ web/src/features/submissions/
 
 - `POST /api/submissions` - `{task_name, args, kwargs, queue, priority, delay, idempotency_key}`
   (`201`, or `200` on an idempotent replay)
-- `GET /api/submissions?status=&task=&limit=` - recent submissions, newest first
-  (a bare array, not a paginated envelope)
+- `GET /api/submissions?status=&task=&limit=&offset=` - recent submissions,
+  newest first (a bare array, not a paginated envelope)
 - `GET /api/submissions/{id}` - status, result/error and timestamps
 - `DELETE /api/submissions/{id}` - cancel; `409 not_cancellable` once terminal
 - `GET /api/tasks` - the task picker
 - Errors use `{"error": {"code", "message", "hint"?}}`, normalized by
   `lib/api.ts`.
 
-The list endpoint has no offset, so the console pages with a `limit` control
-(25–500) instead of an offset pager. While a visible submission is active
+The list is offset-paginated: Previous/Next move by the page size and the page
+size control offers 25–500. `limit` and `offset` live in the URL next to the
+status/task filters, and changing a filter or the page size returns to the
+first page. The API returns no total, so Next is enabled while a page is full.
+While a visible submission is active
 (pending/scheduled/queued/claimed/running/retrying) TanStack Query refetches
 every 5 s; polling stops once everything is terminal and pauses on a hidden tab.
+
+## API token
+
+`TASKFLOW_WEBADMIN_API_TOKEN` guards the submission endpoints. Settings → API
+access has a token field: it is stored in `sessionStorage` for the current tab
+by default, and the "Remember on this device" checkbox opts into
+`localStorage` (with a warning, since any user of that browser could then read
+it). The client sends `Authorization: Bearer <token>` on every request and
+never logs the value. A 401 (or a 403 `invalid_token`) shows a reconnect banner
+with a link back to Settings; the next successful request clears it. Use Clear
+token to forget it.
+
+## Types
+
+`web/openapi.json` now includes the submission endpoints.
+`web/src/types/api.ts` derives `Submission`, `SubmissionCreate` and
+`SubmissionFilters` from the generated `src/api/schema.d.ts`, so a backend
+contract change is a TypeScript error. Regenerate after an API change:
+
+```bash
+python scripts/export_openapi.py   # repo root -> web/openapi.json
+cd web && npm run generate:api     # -> src/api/schema.d.ts
+```
 
 The args/kwargs editor and JSON parser are shared with the schedules feature
 (`features/schedules/JsonField.tsx`, `json.ts`).
@@ -68,9 +95,8 @@ npm install
 npm run dev                         # http://localhost:5173, /api proxied to :8000
 ```
 
-Set `TASKFLOW_WEBADMIN_API_TOKEN` on the backend to require a token; this build
-has no token UI and relies on the same-origin deployment (or a proxy that adds
-the header).
+Set `TASKFLOW_WEBADMIN_API_TOKEN` on the backend to require a token, then paste
+it into Settings → API access in the console.
 
 ## Manual checklist
 
@@ -164,12 +190,15 @@ npm run build   # typecheck + production build (local sanity check)
 `test-utils.tsx` wraps components in `QueryClientProvider`, `ToastProvider` and
 `MemoryRouter`, and routes the stubbed `fetch` by method and path.
 
+## Screenshots
+
+`web/docs/screenshots/submissions/` holds `/submissions` at 390 px and 1440 px
+in light and dark themes, captured with headless Chromium.
+
 ## Known gaps
 
-- No auth UI: when `TASKFLOW_WEBADMIN_API_TOKEN` is set, the console relies on a
-  same-origin deployment or a proxy that injects the header.
-- The list has no offset pagination (the API exposes only `limit`), so older
-  submissions are reached by narrowing filters or raising the limit.
+- The list API returns no total, so the pager cannot show a page count and
+  enables Next whenever the current page is full.
 - The task filter is a select over registered tasks; a submission for a task
   that was unregistered later is still shown and its name is kept as an option.
 - Results are displayed as returned by the API; there is no structured viewer
