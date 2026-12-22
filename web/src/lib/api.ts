@@ -11,6 +11,9 @@ import type {
   SchedulePage,
   ScheduleUpdate,
   Stats,
+  Submission,
+  SubmissionCreate,
+  SubmissionFilters,
 } from "@/types/api";
 
 /**
@@ -236,6 +239,31 @@ export const api = {
 
     get: (id: string, signal?: AbortSignal) =>
       request<Run>(`/runs/${resourceId(id)}`, { signal }),
+  },
+
+  submissions: {
+    /** Recent submissions, newest first. The API returns a bare array. */
+    list: (filters: SubmissionFilters = {}, signal?: AbortSignal) =>
+      request<Submission[]>("/submissions", {
+        query: {
+          status: filters.status,
+          task: filters.task,
+          limit: filters.limit,
+        },
+        signal,
+      }),
+
+    get: (id: string, signal?: AbortSignal) =>
+      request<Submission>(`/submissions/${resourceId(id)}`, { signal }),
+
+    submit: (input: SubmissionCreate) =>
+      request<Submission>("/submissions", { method: "POST", body: input }),
+
+    /** Cancel a submission that has not started; a terminal one is 409. */
+    cancel: (id: string) =>
+      request<Submission>(`/submissions/${resourceId(id)}`, {
+        method: "DELETE",
+      }),
   },
 };
 
