@@ -256,9 +256,17 @@ async def list_submissions(
     status: str | None = None,
     task: str | None = None,
     limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> list[SubmissionInfo]:
-    """Recent submissions, newest first, filterable by status and task name."""
-    return await service.list_submissions(status=status, task=task, limit=limit)
+    """Recent submissions, newest first, filterable by status and task name.
+
+    ``limit``/``offset`` window the list; the response is a bare array, so a
+    caller pages by asking for ``limit`` items at ``offset`` until a short page
+    comes back.
+    """
+    return await service.list_submissions(
+        status=status, task=task, limit=limit, offset=offset
+    )
 
 
 @submissions_router.get("/{submission_id}", response_model=SubmissionInfo)

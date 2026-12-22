@@ -661,6 +661,7 @@ class WebAdminService:
         status: str | None = None,
         task: str | None = None,
         limit: int = 50,
+        offset: int = 0,
     ) -> list[SubmissionInfo]:
         state = self._parse_status(status)
         page = await self.scheduler.persistence.list_invocations(
@@ -670,6 +671,7 @@ class WebAdminService:
                 tags=(SUBMISSION_TAG,),
             ),
             limit=limit,
+            offset=offset,
         )
         return [await self._submission_info(invocation) for invocation in page.items]
 
