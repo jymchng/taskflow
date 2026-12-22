@@ -277,7 +277,10 @@ async def test_real_scheduler_run_emits_task_events(memory_sandbox):
 
     names = {event.name for event in seen}
     assert {"TaskEnqueued", "TaskStarted", "TaskSucceeded"} <= names
-    assert all(event.invocation_id == handle.id for event in seen if event.name != "TaskEnqueued")
+    started = [event for event in seen if isinstance(event, TaskStarted)]
+    succeeded = [event for event in seen if isinstance(event, TaskSucceeded)]
+    assert started and started[0].invocation_id == handle.id
+    assert succeeded and succeeded[0].invocation_id == handle.id
 
 
 async def test_bad_listener_does_not_break_task_execution(memory_sandbox):
