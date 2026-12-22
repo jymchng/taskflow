@@ -11,7 +11,6 @@ Exit codes: ``0`` success, ``1`` operational error, ``2`` usage error,
 from __future__ import annotations
 
 import argparse
-import asyncio
 import importlib.util
 import json
 import os
@@ -19,7 +18,7 @@ import platform
 import sys
 from typing import Any
 
-from taskflow import __version__
+from taskflow._version import __version__
 from taskflow.config.settings import SchedulerConfig, WorkerConfig, load_config_file
 from taskflow.exceptions import (
     BackendUnavailableError,
@@ -504,6 +503,8 @@ async def _run_command(args: argparse.Namespace) -> int:
         scheduler = await _build_scheduler(args)
         if module is not None:
             scheduler.register_module(module)
+        import asyncio
+
         from taskflow.worker.shutdown import install_signal_handlers
 
         stop = asyncio.Event()
@@ -941,6 +942,8 @@ def _print_workflow_graph(graph: dict[str, Any]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
+    import asyncio
+
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
