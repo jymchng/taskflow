@@ -34,6 +34,13 @@ from typing import Any
 
 from taskflow._utils import new_id
 from taskflow.core.states import TaskState
+from taskflow.events.events import (
+    WorkflowStepCancelled,
+    WorkflowStepFailed,
+    WorkflowStepSkipped,
+    WorkflowStepStarted,
+    WorkflowStepSucceeded,
+)
 from taskflow.exceptions import TaskflowError
 from taskflow.workflow.graph import validate_dependency_graph
 from taskflow.workflow.workflow import (
@@ -148,7 +155,7 @@ class WorkflowRuntime:
         steps = document["definition"]["steps"]
         step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
 
-        await self._sync_invocation_statuses(steps, step_state)
+        await self._sync_invocation_statuses(workflow_id, steps, step_state)
         if document.get("status") == "compensating":
             await self._settle_compensations(workflow_id, document, steps, step_state)
             return
@@ -157,7 +164,7 @@ class WorkflowRuntime:
         if document["status"] == "compensating":
             await self._scheduler.persistence.save_workflow_state(workflow_id, document)
             return
-        await self._skip_unsatisfiable_steps(steps, step_state)
+        await self._skip_unsatisfiable_steps(workflow_id, steps, step_state)
         await self._suspend_on_wait_steps(document, steps, step_state)
         if document["status"] == "suspended":
             await self._scheduler.persistence.save_workflow_state(workflow_id, document)
@@ -217,6 +224,7 @@ class WorkflowRuntime:
             and step_state[step["name"]]["compensation"].get("status") is None
         ]
         # Skip/cancel everything not yet terminal.
+        workflow_id = document.get("id") or ""
         for step in steps:
             info = step_state[step["name"]]
             if info["status"] not in _TERMINAL_STEP_STATUSES:
@@ -227,6 +235,9 @@ class WorkflowRuntime:
                     except Exception:
                         logger.debug("cancel during failure propagation failed", exc_info=True)
                 info["status"] = "cancelled"
+                self._emit(
+                    WorkflowStepCancelled(workflow_id=workflow_id, step_name=step["name"])
+                )
             for member in info.get("fanout") or ():
                 if member["status"] not in _TERMINAL_STEP_STATUSES:
                     member["status"] = "cancelled"
@@ -237,6 +248,9 @@ class WorkflowRuntime:
                 if step.get("condition", "all_success") == "all_success"
             ):
                 step_state[step["name"]]["status"] = "skipped"
+                self._emit(
+                    WorkflowStepSkipped(workflow_id=workflow_id, step_name=step["name"])
+                )
 
         if not compensable:
             document["status"] = "failed"
@@ -444,15 +458,20 @@ class WorkflowRuntime:
 
     # ------------------------------------------------------------------ #
     async def _sync_invocation_statuses(
-        self, steps: list[dict[str, Any]], step_state: dict[str, dict[str, Any]]
+        self,
+        workflow_id: str,
+        steps: list[dict[str, Any]],
+        step_state: dict[str, dict[str, Any]],
     ) -> None:
         for step in steps:
             info = step_state[step["name"]]
+            previous = info["status"]
             invocation_id = info.get("invocation_id")
             if not invocation_id or info["status"] in _TERMINAL_STEP_STATUSES:
                 # Map steps: aggregate fanout members.
                 if info.get("fanout") and info["status"] != "succeeded":
                     await self._sync_fanout(info)
+                self._emit_step_transition(workflow_id, step, info, previous)
                 continue
             invocation = await self._scheduler.persistence.get_invocation(invocation_id)
             if invocation is None:
@@ -462,6 +481,7 @@ class WorkflowRuntime:
                 info["error"] = invocation.last_error
             if info.get("fanout"):
                 await self._sync_fanout(info)
+            self._emit_step_transition(workflow_id, step, info, previous)
 
     async def _sync_fanout(self, info: dict[str, Any]) -> None:
         members = info.get("fanout") or []
@@ -507,6 +527,13 @@ class WorkflowRuntime:
                 continue
             if step.get("map_over") is not None:
                 await self._enqueue_map_step(workflow_id, document, step, info)
+                self._emit(
+                    WorkflowStepStarted(
+                        workflow_id=workflow_id,
+                        step_name=step["name"],
+                        task_name=step.get("task") or "",
+                    )
+                )
                 changed = True
                 continue
             succeeded_parents = [
@@ -545,6 +572,14 @@ class WorkflowRuntime:
             handle = await self._scheduler.enqueue(step["task"], *args, **kwargs, **invoke_kwargs)
             info["invocation_id"] = handle.id
             info["status"] = "running"
+            self._emit(
+                WorkflowStepStarted(
+                    workflow_id=workflow_id,
+                    step_name=step["name"],
+                    task_name=step.get("task") or "",
+                    invocation_id=handle.id,
+                )
+            )
             changed = True
         if changed:
             await self._scheduler.persistence.save_workflow_state(workflow_id, document)
@@ -594,7 +629,10 @@ class WorkflowRuntime:
         return all(status == "succeeded" for status in statuses)
 
     async def _skip_unsatisfiable_steps(
-        self, steps: list[dict[str, Any]], step_state: dict[str, dict[str, Any]]
+        self,
+        workflow_id: str,
+        steps: list[dict[str, Any]],
+        step_state: dict[str, dict[str, Any]],
     ) -> None:
         """Mark steps whose dependencies are terminal but unsatisfied as skipped."""
         for step in steps:
@@ -607,6 +645,9 @@ class WorkflowRuntime:
             if all(step_state[d]["status"] in _TERMINAL_STEP_STATUSES for d in deps):
                 if not self._deps_satisfied(step, step_state):
                     info["status"] = "skipped"
+                    self._emit(
+                        WorkflowStepSkipped(workflow_id=workflow_id, step_name=step["name"])
+                    )
 
     async def _maybe_complete(
         self,
@@ -621,6 +662,46 @@ class WorkflowRuntime:
         # Blocking failures (recorded by _apply_failures) fail the workflow;
         # non-blocking (on_failure="continue") failures only taint steps.
         document["status"] = "failed" if document["state"].get("failed_by") else "completed"
+
+    # ------------------------------------------------------------------ #
+    # Lifecycle event emission (best-effort; never affects execution)
+    # ------------------------------------------------------------------ #
+    def _emit(self, event: Any) -> None:
+        bus = getattr(self._scheduler, "events", None)
+        if bus is not None:
+            bus.emit(event)
+
+    def _emit_step_transition(
+        self,
+        workflow_id: str,
+        step: dict[str, Any],
+        info: dict[str, Any],
+        previous: str,
+    ) -> None:
+        current = info["status"]
+        if current == previous:
+            return
+        name = step["name"]
+        invocation_id = info.get("invocation_id")
+        if current == "succeeded":
+            self._emit(
+                WorkflowStepSucceeded(
+                    workflow_id=workflow_id, step_name=name, invocation_id=invocation_id
+                )
+            )
+        elif current == "failed":
+            self._emit(
+                WorkflowStepFailed(
+                    workflow_id=workflow_id,
+                    step_name=name,
+                    invocation_id=invocation_id,
+                    error=info.get("error") or "",
+                )
+            )
+        elif current == "skipped":
+            self._emit(WorkflowStepSkipped(workflow_id=workflow_id, step_name=name))
+        elif current == "cancelled":
+            self._emit(WorkflowStepCancelled(workflow_id=workflow_id, step_name=name))
 
 
 def _map_status(state: TaskState) -> str:

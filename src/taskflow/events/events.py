@@ -7,12 +7,16 @@ lifecycle outcomes; delivery failures are logged.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any, ClassVar
 
 from taskflow._utils import utcnow
 
 __all__ = [
+    "ApplicationEventEmitted",
     "BackendDisconnected",
     "BackendReconnected",
     "Event",
@@ -20,6 +24,8 @@ __all__ = [
     "ScheduleFired",
     "SchedulePaused",
     "ScheduleResumed",
+    "SchedulerStarted",
+    "SchedulerStopped",
     "TaskCancelled",
     "TaskClaimed",
     "TaskDeadLettered",
@@ -35,18 +41,40 @@ __all__ = [
     "WorkerLost",
     "WorkerStarted",
     "WorkerStopped",
+    "WorkflowStepCancelled",
+    "WorkflowStepFailed",
+    "WorkflowStepSkipped",
+    "WorkflowStepStarted",
+    "WorkflowStepSucceeded",
 ]
+
+#: Insert a separator before each interior capital: ``TaskSucceeded`` ->
+#: ``task.succeeded``, ``WorkflowStepStarted`` -> ``workflow.step.started``.
+_TOPIC_BOUNDARY = re.compile(r"(?<!^)(?=[A-Z])")
 
 
 @dataclass(frozen=True, slots=True)
 class Event:
-    """Base class for all events."""
+    """Base class for all events.
+
+    Every event has a stable dotted ``topic`` (derived from its class name, or
+    from ``event_topic`` when a class needs to override it) used by wildcard
+    subscriptions such as ``"task.*"``.
+    """
 
     timestamp: datetime = field(default_factory=utcnow, init=False)
+    event_topic: ClassVar[str | None] = None
 
     @property
     def name(self) -> str:
         return type(self).__name__
+
+    @property
+    def topic(self) -> str:
+        explicit = type(self).event_topic
+        if explicit:
+            return explicit
+        return _TOPIC_BOUNDARY.sub(".", type(self).__name__).lower()
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,3 +228,78 @@ class BackendDisconnected(Event):
 class BackendReconnected(Event):
     backend: str = ""
     detail: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Scheduler lifecycle
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True, slots=True)
+class SchedulerStarted(Event):
+    """The scheduler finished starting (engine and optional worker are up)."""
+
+    scheduler_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SchedulerStopped(Event):
+    """The scheduler is shutting down; backends are still open when emitted."""
+
+    scheduler_id: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Workflow step lifecycle
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True, slots=True)
+class WorkflowStepStarted(Event):
+    workflow_id: str = ""
+    step_name: str = ""
+    task_name: str = ""
+    invocation_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowStepSucceeded(Event):
+    workflow_id: str = ""
+    step_name: str = ""
+    invocation_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowStepFailed(Event):
+    workflow_id: str = ""
+    step_name: str = ""
+    invocation_id: str | None = None
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowStepSkipped(Event):
+    workflow_id: str = ""
+    step_name: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowStepCancelled(Event):
+    workflow_id: str = ""
+    step_name: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Bridge from the durable application-event log
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True, slots=True)
+class ApplicationEventEmitted(Event):
+    """In-process notification for an application event.
+
+    This mirrors an event that was also persisted in the durable application
+    event log; it is a *notification*, not a second copy of the log. Use
+    :class:`taskflow.ApplicationEventEngine` for history, replay and delivery
+    guarantees.
+    """
+
+    event_type: str = ""
+    event_id: str = ""
+    payload: Mapping[str, Any] = field(default_factory=dict)
+    tenant: str | None = None
+    correlation_id: str | None = None
