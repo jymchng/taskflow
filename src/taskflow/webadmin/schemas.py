@@ -44,6 +44,14 @@ __all__ = [
     "UpcomingRun",
     "WorkerAdaptiveInfo",
     "WorkerPoolInfo",
+    "WorkflowDetail",
+    "WorkflowFanoutState",
+    "WorkflowGraphEdge",
+    "WorkflowGraphInfo",
+    "WorkflowGraphNode",
+    "WorkflowInfo",
+    "WorkflowPage",
+    "WorkflowStepState",
 ]
 
 MisfirePolicy = Literal["skip", "fire_once", "fire_latest", "fire_all"]
@@ -230,6 +238,86 @@ class RunPage(BaseModel):
 
     data: list[RunInfo]
     meta: PageMeta
+
+
+# --------------------------------------------------------------------- #
+# Workflows (read-only views over persisted execution documents)
+# --------------------------------------------------------------------- #
+class WorkflowInfo(BaseModel):
+    """Summary of one workflow execution (from its persisted document)."""
+
+    id: str
+    name: str | None = None
+    version: int | None = None
+    status: str
+    step_count: int
+    steps_by_status: dict[str, int]
+
+
+class WorkflowFanoutState(BaseModel):
+    """One member of a map-over step's fan-out."""
+
+    name: str
+    status: str
+    invocation_id: str | None = None
+
+
+class WorkflowStepState(BaseModel):
+    """Persisted state of one workflow step."""
+
+    status: str
+    invocation_id: str | None = None
+    error: str | None = None
+    compensation_status: str | None = None
+    fanout: list[WorkflowFanoutState] = Field(default_factory=list)
+
+
+class WorkflowDetail(WorkflowInfo):
+    """A workflow summary plus its per-step state map."""
+
+    steps: dict[str, WorkflowStepState]
+
+
+class WorkflowPage(BaseModel):
+    """One page of workflows plus pagination metadata."""
+
+    data: list[WorkflowInfo]
+    meta: PageMeta
+
+
+class WorkflowGraphNode(BaseModel):
+    """One node of the serializable workflow DAG."""
+
+    name: str
+    task: str | None = None
+    status: str
+    depends_on: list[str] = Field(default_factory=list)
+    on_failure: str | None = None
+    error: str | None = None
+    compensation: str | None = None
+    compensation_status: str | None = None
+    wait_for_event: str | None = None
+    fanout: list[WorkflowFanoutState] = Field(default_factory=list)
+
+
+class WorkflowGraphEdge(BaseModel):
+    """A dependency edge (``from`` -> ``to``) of the workflow DAG."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    source: str = Field(alias="from")
+    target: str = Field(alias="to")
+
+
+class WorkflowGraphInfo(BaseModel):
+    """Serializable DAG view of one workflow execution."""
+
+    workflow_id: str
+    name: str | None = None
+    version: int | None = None
+    status: str
+    nodes: list[WorkflowGraphNode]
+    edges: list[WorkflowGraphEdge]
 
 
 class SubmissionInfo(BaseModel):
