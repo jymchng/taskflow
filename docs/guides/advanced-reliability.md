@@ -1,6 +1,6 @@
 # Advanced reliability guide
 
-This guide covers the 0.2.0 reliability additions: circuit breakers, poison
+This guide covers the advanced reliability layer: circuit breakers, poison
 messages, dead-letter management, the audit log and RBAC. The base
 mechanics (retries, leases, fencing, dead letters, idempotency) are in
 [reliability.md](reliability.md).

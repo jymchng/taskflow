@@ -87,5 +87,9 @@ scheduler.metrics            # InMemoryMetricsCollector snapshot
 `RetryPolicy` (custom strategies) · `MetricsCollector` (structural: `incr`,
 `observe`, `gauge`).
 
-Stability: names and signatures above are the 0.1.x compatibility contract;
-internal modules (leading underscore or not exported here) may change.
+Stability: the names and signatures above form the public compatibility
+contract and follow Semantic Versioning; internal modules (leading underscore
+or not exported here) may change. The 0.3.0 ergonomics helpers are documented
+separately in [ergonomics.md](ergonomics.md), and the web console / remote
+submission surfaces are in [../web-console.md](../web-console.md) and
+[../remote-submission.md](../remote-submission.md).

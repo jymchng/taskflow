@@ -24,6 +24,7 @@ infrastructure implements framework protocols.
 | Workflows | dependency orchestration | `WorkflowRuntime` | sequential/parallel/DAG |
 | Observability | logs, metrics, traces, health | collector/protocol | stdlib logging, in-memory metrics, optional prometheus/otel |
 | Configuration | typed settings + precedence | — | TOML/JSON/YAML/env |
+| Web console | HTTP admin API + SPA host | FastAPI app factory | `taskflow.webadmin`, React console in `web/` |
 
 ## Data flow (happy path)
 
@@ -56,8 +57,9 @@ due schedules → resolve fires via the schedule's misfire policy → dispatch
 invocations → advance `next_run_at` and release claims → drain the outbox →
 periodically recover expired queue leases, requeue lost claims, mark lost
 workers, run backend cleanup. Multiple engines may run concurrently; claim
-atomicity prevents duplicate fires. See [coordinator](../scheduler/coordinator.py)
-and [misfires](misfires.md).
+atomicity prevents duplicate fires. See the
+[coordinator source](../../src/taskflow/scheduler/coordinator.py) and the
+[misfire policies](../guides/scheduling.md#misfire-handling).
 
 ## What is intentionally NOT here
 

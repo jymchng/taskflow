@@ -30,6 +30,10 @@ delivery semantics in production.
 - [Redis](backends/redis.md) — distributed queue and persistence with Lua atomicity.
 - [PostgreSQL](backends/postgres.md) — the richest durable backend with `SKIP LOCKED` claims and indexed admin queries.
 
+## Web console and remote submission
+- [Web console backend](web-console.md) — the `taskflow.webadmin` FastAPI service, its `/api` endpoints, the React console and deployment.
+- [Remote submission](remote-submission.md) — submitting tasks over HTTP with the `taskflow remote` CLI or `taskflow.remote.RemoteClient`.
+
 ## Deployment
 - [Local development](deployment/local.md) — in-memory and SQLite loops, environment overrides and reload tips.
 - [Docker and Compose](deployment/docker.md) — worker/scheduler/Redis/Postgres topology and graceful shutdown.
@@ -51,7 +55,7 @@ delivery semantics in production.
 - [FAQ](FAQ.md) — common questions answered from the codebase, not marketing.
 - [Glossary](GLOSSARY.md) — task, lease, fencing, outbox, saga, tenant and the rest of the vocabulary.
 - [Releases](RELEASES.md) — release and tag history, with highlights drawn from the changelog.
-- [Roadmap and status](ROADMAP.md) — what 0.1.0 and 0.2.0 delivered and what remains open, without dates or promises.
+- [Roadmap and status](ROADMAP.md) — what each release delivered and what remains open, without dates or promises.
 - [Benchmarks](benchmarks.md) — recorded microbenchmark numbers and how to read them.
 
 ## Architecture decision records (ADRs)

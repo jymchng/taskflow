@@ -51,11 +51,12 @@ live server:
 TASKFLOW_TEST_POSTGRES_URL=postgresql://... pytest tests/contract -k postgres
 ```
 
-**This release's reference environment did not include a live PostgreSQL
+**The 0.2.0 delivery environment did not include a live PostgreSQL
 server**, so the backend's contract suite was not executed there; the code is
 complete and the SQL follows the same tested patterns as the SQLite backend.
-Run the gated suite against your instance before production use (DELIVERY.md
-records this limitation).
+The v2 contract suite runs on memory and SQLite by default. Run the gated
+suite against your instance before production use (DELIVERY.md records this
+limitation).
 
 ## Operational notes
 

@@ -91,7 +91,7 @@ page = await scheduler.list_schedules(status="active")
 Persisted schedules survive restarts (durable backends): on startup the engine
 re-claims due schedules and applies misfire policies to the paused window.
 
-## Advanced triggers and policies (0.2.0)
+## Advanced triggers and policies
 
 ### Jitter and aligned intervals
 

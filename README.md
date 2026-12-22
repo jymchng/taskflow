@@ -11,17 +11,17 @@
   <a href="https://github.com/jymchng/taskflow/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/jymchng/taskflow/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/jymchng/taskflow/releases"><img alt="Release" src="https://img.shields.io/github/v/release/jymchng/taskflow?include_prereleases&amp;sort=semver"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
-  <a href="pyproject.toml"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&amp;logoColor=white"></a>
   <a href="pyproject.toml"><img alt="Python 3.12 to 3.15" src="https://img.shields.io/badge/python-3.12%20--%203.15-3776AB?logo=python&amp;logoColor=white"></a>
   <a href="docs/development/testing.md"><img alt="mypy strict" src="https://img.shields.io/badge/mypy-strict-blue"></a>
   <a href="docs/development/testing.md"><img alt="Code style: ruff" src="https://img.shields.io/badge/code%20style-ruff-000000"></a>
   <a href="docs/development/testing.md"><img alt="pytest" src="https://img.shields.io/badge/tests-pytest-0A9EDC?logo=pytest&amp;logoColor=white"></a>
   <a href="docs/architecture/overview.md"><img alt="asyncio" src="https://img.shields.io/badge/built%20for-asyncio-3776AB"></a>
   <a href="pyproject.toml"><img alt="Zero-dependency core" src="https://img.shields.io/badge/core-zero%20dependencies-2E8B57"></a>
-  <a href="docs/backends/"><img alt="Backends" src="https://img.shields.io/badge/backends-memory%20%7C%20sqlite%20%7C%20redis%20%7C%20postgres-4B8BBE"></a>
+  <a href="docs/backends/memory.md"><img alt="Backends" src="https://img.shields.io/badge/backends-memory%20%7C%20sqlite%20%7C%20redis%20%7C%20postgres-4B8BBE"></a>
   <a href="docs/guides/workflows.md"><img alt="Workflows" src="https://img.shields.io/badge/workflows-DAG%20%2B%20saga-8B5CF6"></a>
   <a href="docs/guides/events.md"><img alt="Events" src="https://img.shields.io/badge/events-durable%20log-F59E0B"></a>
   <a href="docs/deployment/docker.md"><img alt="Deploy" src="https://img.shields.io/badge/deploy-docker%20%7C%20k8s%20%7C%20systemd-2496ED"></a>
+  <a href="docs/web-console.md"><img alt="Web console" src="https://img.shields.io/badge/web%20console-React%20%2B%20FastAPI-61DAFB"></a>
   <a href="docs/"><img alt="Docs" src="https://img.shields.io/badge/docs-extensive-blue"></a>
   <a href="https://github.com/jymchng/taskflow/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/jymchng/taskflow?style=flat&amp;logo=github"></a>
   <a href="https://github.com/jymchng/taskflow/forks"><img alt="GitHub forks" src="https://img.shields.io/github/forks/jymchng/taskflow?style=flat&amp;logo=github"></a>
@@ -33,82 +33,118 @@
   <a href="https://github.com/jymchng/taskflow"><img alt="Repo size" src="https://img.shields.io/github/repo-size/jymchng/taskflow"></a>
 </p>
 
-**taskflow** is a production-grade, backend-agnostic Python task scheduling and
-execution framework. Define tasks once, run them on in-process memory, SQLite,
-Redis, or PostgreSQL — without changing application code.
+**taskflow** is a backend-agnostic, async-first Python task scheduling and
+execution framework. Define tasks once and run them on in-process memory,
+SQLite, Redis or PostgreSQL without changing application code.
 
 It combines the usability of APScheduler, the distributed execution of Celery
 and Dramatiq, the simplicity of RQ, and selected workflow orchestration ideas
-from Temporal — built on a modern, async-first, modular architecture, and **not**
-as a wrapper around any existing task queue.
+from Temporal. It is built on a modular, protocol-driven architecture and is
+**not** a wrapper around any existing task queue.
 
-## What's new in 0.2.0
+## Why taskflow
 
-The Advanced Features enhancement (see [docs/phase0-report.md](docs/phase0-report.md)
-and [docs/acceptance.md](docs/acceptance.md)) adds, on top of the 0.1.0 base:
+- **One API, any infrastructure.** Queue, persistence, results and
+  coordination are separate protocols. Swap `MemoryQueue` for `RedisQueue`
+  or `SQLitePersistence` for `PostgresPersistence` without touching task
+  definitions.
+- **Async-first, zero-dependency core.** Native asyncio execution; sync
+  functions run off-loop in threads or process pools. The base install needs
+  only the standard library.
+- **Scheduling, queueing, reliability and workflows in one system.** Cron,
+  intervals, calendars, composite and event triggers, retries, leases,
+  fencing, dead letters, sagas and a durable application-event log are part
+  of the same framework rather than separate libraries.
+- **Durable by design, honest about limits.** At-least-once delivery with
+  fenced writes; exactly-once is explicitly *not* claimed. See
+  [guarantees](docs/architecture/guarantees.md).
+- **Operable.** A CLI, a FastAPI admin API, and a React web console for
+  schedules and runs.
 
-- **Scheduling reliability** — schedule revisions that invalidate stale
-  advancements, overlap policies (`forbid` / `queue` / `coalesce` / `replace`),
-  composite and event-driven triggers, interval jitter and aligned grids,
-  schedule lifecycle ops (clone/disable/expire/recalculate), fire-time preview,
-  lease-based outbox dispatching with crash recovery, and an injectable clock.
-- **Advanced execution** — execution profiles and resource requirements routed
-  by worker capabilities, queue-wait deadlines, soft timeouts, opt-in durable
-  checkpoints, and autoscaling signals.
-- **Reliability** — circuit breakers, poison-message detection, classified
-  dead letters with retry-with-modified-args/archive/export, and an append-only
-  audit log for every manual intervention.
-- **Workflows** — saga compensation (reverse order, persisted), suspension on
-  external events with resume, failed-node retry, map fan-out/fan-in, recorded
-  definition versions, and a serializable DAG view.
-- **Events** — a durable, routed, replayable application event log with
-  dead-lettering and deduplication.
-- **Administration & security** — RBAC-guarded `AdminAPI`, tenant scoping,
-  payload redaction, diagnostics and autoscaling APIs, and an extended CLI.
+## Release highlights
+
+The current release is **0.3.0** (ergonomics and performance), strictly
+additive over **0.2.0** (advanced features). See
+[CHANGELOG.md](CHANGELOG.md) and [docs/RELEASES.md](docs/RELEASES.md) for the
+full history.
+
+- **0.3.0** added `taskflow.managed`, `run_task`, `gather`, `as_completed` and
+  `wait_all`; made `TaskHandle` awaitable with `done()` and `map()`; added
+  `TaskContext` logging/deadline helpers; added `taskflow version`,
+  `taskflow doctor`, `taskflow config validate`, `--json` output and
+  documented exit codes; added structured error `hint`/`context` and
+  aggregated configuration validation; and declared Python 3.14/3.15 support.
+  It also landed measured performance work in the memory queue, JSON
+  serializer, scheduler engine and worker (numbers are recorded in
+  [docs/benchmarks.md](docs/benchmarks.md)).
+- **0.2.0** added schedule revisions, overlap policies, composite/event
+  triggers, execution profiles, queue-wait deadlines, checkpoints, circuit
+  breakers, poison detection, dead-letter management, workflow sagas and
+  suspension, application events, RBAC-guarded `AdminAPI` and an extended CLI.
+
+Post-0.3.0 work on `main` (recorded under **Unreleased** in the changelog)
+adds the due-schedule min-heap index, pluggable poison signatures, scheduler
+introspection, `taskflow remote cancel`, and the web console test harness.
 
 ## Key features
 
-- **Backend agnostic** — swap `MemoryQueue` → `RedisQueue`, `SQLitePersistence` →
-  `PostgresPersistence` without touching task definitions or business logic.
-- **Async-first** — native asyncio execution; sync functions automatically run
-  off-loop (threads) or in process pools; graceful shutdown throughout.
+- **Backend agnostic** — memory, SQLite, Redis and PostgreSQL implement the
+  same queue, persistence, result and coordination protocols.
 - **Scheduling engine** — one-shot, interval (fixed-rate and fixed-delay),
-  five-field cron with timezone/DST handling, and pluggable calendar rules
-  (weekdays, first/last day of month, nth weekday, explicit dates).
-- **Reliability** — atomic task claiming, visibility leases with renewal,
-  fencing tokens, crash recovery, at-least-once delivery, idempotency keys,
-  dead-letter queue, transactional outbox, misfire policies.
+  five-field cron with timezone/DST handling, calendar rules, composite
+  (AND/OR) and event-driven triggers, jitter, aligned grids, misfire policies,
+  overlap policies, revisions and fire-time preview.
+- **Reliability** — atomic claims, visibility leases with renewal, fencing
+  tokens, crash recovery, at-least-once delivery, idempotency keys,
+  transactional outbox, dead letters, poison-message detection and circuit
+  breakers.
 - **Execution control** — retries (fixed/linear/exponential/jitter/custom),
-  timeouts, cooperative cancellation, task/queue/global concurrency limits,
-  rate limiting (fixed-window, sliding-window, token bucket).
-- **Extensibility** — every subsystem (queues, persistence, results,
-  coordination, executors, serializers, middleware, routing) is a protocol with
-  a documented conformance suite for third-party backends.
-- **Observability** — structured logging, metrics collector (+ optional
-  Prometheus), OpenTelemetry tracing hooks, health/readiness checks.
-- **Operational tooling** — CLI for workers, schedulers, inspection, and health;
-  Docker Compose, systemd and Kubernetes deployment assets.
-- **Zero-dependency core** — the base install uses only the standard library;
-  every integration (redis, psycopg, croniter, pydantic, prometheus,
-  opentelemetry) is an optional extra.
+  timeouts and soft timeouts, cooperative cancellation, task/queue/global
+  concurrency limits, rate limiting (fixed window, sliding window, token
+  bucket), execution profiles and resource routing.
+- **Workflows** — sequential and parallel steps, explicit DAG dependencies,
+  conditions, map fan-out/fan-in, saga compensation, suspension on events,
+  failed-node retry and versioned definitions.
+- **Application events** — a durable, routed, replayable log with
+  dead-lettering and consumer deduplication, distinct from the in-process
+  lifecycle bus.
+- **Observability** — structured logging, an in-memory metrics collector with
+  an optional Prometheus adapter, OpenTelemetry tracing hooks and
+  health/readiness checks.
+- **Operational tooling** — a CLI for workers, schedulers, inspection,
+  diagnosis and remote submission; a FastAPI admin API; a Vite/React web
+  console; Docker Compose, systemd and Kubernetes assets.
+- **Extensibility** — every subsystem is a protocol with a conformance suite,
+  plus `taskflow.plugins` entry-point discovery for third-party extensions.
 
 ## Installation
 
+Requires **Python 3.12–3.15**. The core has no runtime dependencies.
+
 ```bash
-pip install taskflow                  # zero-dependency core (memory + sqlite)
-pip install "taskflow[redis]"         # distributed queueing
-pip install "taskflow[postgres]"      # transactional persistence
-pip install "taskflow[cron]"          # extended (6-field) cron syntax
-pip install "taskflow[all]"           # everything
+pip install -e .                     # zero-dependency core (memory + SQLite)
+pip install -e ".[redis]"            # Redis queue, coordination and result backends
+pip install -e ".[postgres]"         # PostgreSQL persistence and queue backends
+pip install -e ".[cron]"             # extended (6-field) cron syntax via croniter
+pip install -e ".[yaml]"             # YAML configuration files
+pip install -e ".[pydantic]"         # pydantic model serialization
+pip install -e ".[metrics]"          # Prometheus metrics exporter
+pip install -e ".[tracing]"          # OpenTelemetry tracing
+pip install -e ".[web]"              # FastAPI + uvicorn web console / remote API
+pip install -e ".[all]"              # every runtime integration
+pip install -e ".[dev]"              # tests, linting and type checking
 ```
 
-Requires Python 3.12+.
+`sqlite` is an (empty) extra because SQLite ships with Python. From PyPI,
+replace `-e .` with the package name, e.g. `pip install "taskflow[web]"`.
 
-## Quick start
+## Quickstart
+
+### In-process scheduler
 
 ```python
 import asyncio
-from taskflow import Scheduler, task
+from taskflow import Scheduler, managed, task
 
 @task()
 async def send_email(user_id: int) -> dict:
@@ -116,18 +152,20 @@ async def send_email(user_id: int) -> dict:
     return {"user_id": user_id, "sent": True}
 
 async def main() -> None:
-    scheduler = Scheduler()          # in-memory backends; zero configuration
-    await scheduler.start()
-
-    handle = await scheduler.enqueue(send_email, user_id=123)
-    print(await handle.result())     # {"user_id": 123, "sent": True}
-
-    await scheduler.stop()
+    async with managed(Scheduler()) as scheduler:   # in-memory backends, zero config
+        handle = await scheduler.enqueue(send_email, user_id=123)
+        print(await handle.result())                # {"user_id": 123, "sent": True}
 
 asyncio.run(main())
 ```
 
-The same task, executed by distributed workers:
+`managed()` is the async-scope helper added in 0.3.0; the explicit
+`await scheduler.start()` / `await scheduler.stop()` pair works too (see
+[docs/api/ergonomics.md](docs/api/ergonomics.md)).
+
+### Distributed worker
+
+Point the app and a separate worker process at shared backends:
 
 ```python
 from taskflow import Scheduler
@@ -141,49 +179,62 @@ scheduler = Scheduler(
 )
 ```
 
-Run a worker process (separate from the app):
-
 ```bash
 taskflow --config taskflow.toml worker start --app myapp.tasks --queues default,reports
 ```
 
-## Scheduling
+### Remote submission
 
-```python
-from datetime import datetime
-from taskflow import schedule
+A producer can submit tasks over HTTP to a running web console backend
+without holding a database handle:
 
-# Decorators attach schedule specs, created on scheduler.start()
-@schedule(cron="0 */6 * * *", timezone="Asia/Singapore")
-async def periodic_cleanup(): ...
-
-@schedule(every=300.0)
-async def poll_api(): ...
-
-# Programmatic API
-schedule = await scheduler.schedule_interval(report_task, every=60.0, max_runs=10)
-cron     = await scheduler.schedule_cron(nightly_task, cron="0 2 * * *", timezone="UTC")
-handle   = await scheduler.schedule_once(report_task, run_at=datetime(...), report_id=1)
-handle   = await scheduler.enqueue_at(report_task, at=datetime(...), report_id=2)
-
-await schedule.pause()
-await schedule.resume()
+```bash
+taskflow remote submit reports.nightly --url http://127.0.0.1:8000 \
+  --arg 2026-12-21 --kwargs-json '{"format": "pdf"}' --idempotency-key nightly-1
+taskflow remote status <submission-id> --url http://127.0.0.1:8000
+taskflow remote list --status failed --url http://127.0.0.1:8000
+taskflow remote cancel <submission-id> --url http://127.0.0.1:8000
 ```
 
-Persisted schedules survive restarts; missed executions follow configurable
-misfire policies (`skip`, `fire_once`, `fire_latest`, `fire_all` with a
-catch-up limit).
+The same API is available from Python through `taskflow.remote.RemoteClient`.
+See [docs/remote-submission.md](docs/remote-submission.md).
 
-## Reliability semantics
+### Web console
 
-- Delivery is **at-least-once**: a task is acknowledged only after its result
-  is durably persisted. Exactly-once execution is *not* claimed — use
-  `idempotency_key=` for business-level deduplication (atomic where the
-  backend allows it).
-- Claims carry **leases with renewal**; crashed workers' tasks are recovered
-  and redelivered.
-- **Fencing tokens** reject writes from stale workers that lost ownership.
-- Full details: [docs/architecture/guarantees.md](docs/architecture/guarantees.md).
+```bash
+pip install -e ".[web]"
+taskflow web serve                    # API on http://127.0.0.1:8000
+# or: python -m taskflow.webadmin
+
+cd web && npm install && npm run build
+TASKFLOW_WEBADMIN_WEB_DIST=web/dist taskflow web serve
+```
+
+The console (Vite + React + TypeScript) shows the dashboard, schedules, runs
+and settings; the backend (`taskflow.webadmin`, FastAPI) serves both the JSON
+API under `/api` and the built SPA. See
+[docs/web-console.md](docs/web-console.md) and [web/README.md](web/README.md).
+
+## Feature map
+
+Honest status of the major areas, as of `main`:
+
+| Area | Status | Notes |
+|---|---|---|
+| Core scheduler, workers, retries, limits | Shipped | 0.1.0 base, still the core |
+| Memory / SQLite / Redis / PostgreSQL backends | Shipped | Compose freely; see the [backends table](#supported-backends) |
+| Cron, interval, calendar, composite, event triggers | Shipped | Five-field cron is in-tree; six-field needs `[cron]` |
+| Workflows (DAG, parallel, conditions, saga, suspend, retry, map) | Shipped | Runtime-added steps are not supported (WF-009 partial) |
+| Application event log + replay | Shipped | Durable; at-least-once with optional consumer dedup |
+| Admin API, RBAC, audit log, multi-tenancy | Shipped | Authentication is the embedding app's job |
+| CLI | Shipped | `taskflow --help` is the source of truth |
+| Web console + admin API | Shipped | `[web]` extra; no per-user auth UI |
+| Remote submission (`RemoteClient`, `taskflow remote`) | Shipped | Shared API token only |
+| Third-party plugin discovery | Shipped | `taskflow.plugins` entry points |
+| RabbitMQ / SQS / Kafka / Pub/Sub / K8s Jobs | Planned | Not implemented; see [ADR 0006](docs/adr/0006-external-integrations-planned.md) |
+| Distributed circuit-breaker state | Not implemented | Breakers are process-local by design ([ADR 0007](docs/adr/0007-circuit-breakers-process-local.md)) |
+| Durable workflow execution (Temporal-style) | Planned | Workflow state persists; continuation needs a running scheduler |
+| Exactly-once execution | Not a goal | Use at-least-once + idempotency |
 
 ## Supported backends
 
@@ -191,14 +242,13 @@ catch-up limit).
 |------------|:-----:|:-----------:|:-------:|:------------:|:-----------:|:-------:|
 | Memory     | ✓     | ✓           | ✓       | ✓            | ✗           | ✗       |
 | SQLite     | ✓     | ✓           | ✓       | ✓            | ✓ (1 host)  | ✓       |
-| Redis      | ✓     | ✓ (limited queries) | ✓ | ✓       | ✓           | ✓       |
+| Redis      | ✓     | ✓ (limited queries) | ✓ | ✓        | ✓           | ✓       |
 | PostgreSQL | ✓     | ✓           | ✓       | ✓            | ✓           | ✓       |
 
-Planned (design documented, not implemented): RabbitMQ, AWS SQS, Kafka, Google
-Cloud Pub/Sub, Kubernetes Jobs, container execution — see
-[docs/adr/0006-external-integrations.md](docs/adr/0006-external-integrations.md).
+Per-backend configuration, capabilities and limitations:
+[docs/backends/](docs/backends/memory.md).
 
-## Architecture overview
+## Architecture
 
 ```
 Application code
@@ -219,37 +269,69 @@ Engine         (routing,      (claims,      (concurrency,  (lifecycle hooks,
         Backend protocols (queue / persistence / results / coordination)
                          ▼
       Memory │ SQLite │ Redis │ PostgreSQL │ your backend
+
+   Web console:  React SPA  ──HTTP──►  taskflow.webadmin (FastAPI)
+                                          └── Scheduler + SQLite (default)
 ```
 
-Deeper dives: [docs/architecture/](docs/architecture/overview.md) (components),
-[lifecycle.md](docs/architecture/lifecycle.md) (state machines),
-[backends.md](docs/architecture/backends.md) (protocols & capabilities),
-[guarantees.md](docs/architecture/guarantees.md) (delivery semantics).
+Deeper dives: [architecture overview](docs/architecture/overview.md),
+[lifecycles](docs/architecture/lifecycle.md),
+[backend protocols](docs/architecture/backends.md),
+[guarantees](docs/architecture/guarantees.md).
+
+## CLI summary
+
+`taskflow --help` prints the full surface; [docs/cli.md](docs/cli.md) has every
+option, exit code and JSON mode.
+
+| Group | Commands |
+|---|---|
+| Process | `worker start`, `scheduler start`, `web serve` |
+| Inspect | `task list/inspect/history`, `queue list/inspect`, `schedule list/preview`, `workflow list/inspect/graph`, `dead-letter list/inspect` |
+| Act | `task cancel/retry`, `schedule pause/resume/disable/enable/clone/recalc/delete`, `workflow cancel/retry`, `dead-letter retry/archive/discard/export`, `events replay` |
+| Operate | `diagnose`, `doctor`, `audit list`, `events list`, `config show/validate`, `backend health/capabilities`, `plugins` |
+| Remote | `remote submit/status/list/cancel` |
+| Meta | `version`, `--version`, `--json` |
+
+Exit codes: `0` success, `1` operational error, `2` usage error, `130`
+interrupted.
+
+## Testing
+
+CI runs the suite on Python 3.12 through 3.15 (see
+[.github/workflows/ci.yml](.github/workflows/ci.yml)). Locally:
+
+```bash
+pip install -e ".[dev]"
+pytest                       # unit + integration + contract + reliability
+pytest -m perf -s            # benchmarks (recorded, not asserted)
+ruff check src tests         # lint
+mypy src/taskflow            # static types
+pytest --cov=src/taskflow     # coverage
+```
+
+Redis contract tests run against `fakeredis` by default; PostgreSQL contract
+tests need a live server and skip without one. The web console has its own
+Vitest suite (`cd web && npm test`). See
+[docs/development/testing.md](docs/development/testing.md).
 
 ## Documentation
 
 - [Getting started](docs/getting_started.md)
-- [Guides](docs/guides/) — tasks, scheduling, workers, middleware, workflows,
-  reliability, custom backends
-- [Backend reference](docs/backends/) — per-backend configuration, capabilities
-  and limitations
-- [Deployment](docs/deployment/) — local, Docker, systemd, Kubernetes, cloud
-- [API overview](docs/api/index.md)
-- [Development](docs/development/testing.md)
+- [Documentation hub](docs/index.md)
+- [Guides](docs/guides/tasks.md) — tasks, scheduling, workers, middleware,
+  reliability, workflows, application events
+- [Backend reference](docs/backends/memory.md)
+- [Web console](docs/web-console.md) and [remote submission](docs/remote-submission.md)
+- [Deployment](docs/deployment/local.md) — local, Docker, systemd, Kubernetes, cloud
+- [API overview](docs/api/index.md) and [ergonomics](docs/api/ergonomics.md)
+- [Errors](docs/errors.md), [FAQ](docs/FAQ.md), [glossary](docs/GLOSSARY.md)
+- [Roadmap](docs/ROADMAP.md), [releases](docs/RELEASES.md), [benchmarks](docs/benchmarks.md)
 
-## Development
+## Contributing
 
-```bash
-pip install -e ".[dev]"
-pytest                       # full suite (unit + integration + contract + reliability)
-pytest -m perf -s            # benchmarks
-ruff check src tests         # lint
-mypy src/taskflow            # static types (strict-ish; passes clean)
-python -m pytest --cov       # coverage
-```
-
-Tooling: `uv` for environments, `nox` sessions (`noxfile.py`), `prek`/pre-commit
-(`.pre-commit-config.yaml`).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md),
+[SECURITY.md](SECURITY.md) and [SUPPORT.md](SUPPORT.md).
 
 ## License
 

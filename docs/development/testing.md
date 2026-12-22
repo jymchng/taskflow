@@ -8,7 +8,14 @@ pytest                     # everything (unit, integration, contract, reliabilit
 pytest tests/unit -q       # fast loop
 pytest -m perf -s          # benchmarks (recorded, not asserted)
 pytest --cov=src/taskflow --cov-report=term
+
+# Web console (Vite/React) - separate Node toolchain
+cd web && npm ci && npm test && npm run build
 ```
+
+CI (`.github/workflows/ci.yml`) runs the Python suite on 3.12, 3.13, 3.14 and
+3.15, plus the web job (Node 22: tests, build, bundle and Lighthouse budgets).
+Pull requests should be gated by CI rather than a local full run.
 
 ## Suite layout
 
@@ -19,6 +26,7 @@ pytest --cov=src/taskflow --cov-report=term
 | `tests/contract/` | backend conformance suites, parametrized over memory/sqlite/redis(fakeredis) | ~10s |
 | `tests/reliability/` | failure injection: abandoned claims, duplicate delivery, stale ownership, lease expiry, dual schedulers, shutdown under load | ~10s |
 | `tests/performance/` | benchmarks marked `perf`; print numbers, sanity floors only | ~3s |
+| `tests/webadmin/` | FastAPI admin API and SPA serving via `TestClient` (temporary SQLite per test) | seconds |
 | `tests/fixtures/helpers.py` | `Sandbox` (scheduler+worker lifecycle), `fast_config` | — |
 
 ## Optional live services
@@ -46,7 +54,7 @@ lupa); PostgreSQL tests skip and are documented as not executed in
 2. Bump version in `src/taskflow/__init__.py` (semver), update CHANGELOG.
 3. `python -m build` → verify sdist/wheel; `twine check dist/*`.
 4. Tag `vX.Y.Z`, draft GitHub release with CHANGELOG notes.
-5. `pip publish`/`twine upload` to PyPI; confirm `pip install taskflow==X.Y.Z`
+5. `twine upload dist/*` to PyPI; confirm `pip install taskflow==X.Y.Z`
    in a clean venv and run the examples.
 6. Regenerate docs if API changed; update `docs/api/index.md`.
 
