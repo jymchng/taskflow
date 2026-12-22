@@ -3,8 +3,10 @@
 The web console for taskflow: a Vite + React 18 + TypeScript + Tailwind app that
 talks to the FastAPI admin service under `/api`.
 
-This is the **foundation** - design system, app shell, API client, dashboard and
-settings - plus the schedules and runs feature slices.
+The console covers the whole operator loop: dashboard, schedules (list, create,
+detail, edit, pause/resume, run now, delete), runs (history and detail) and
+settings. Feature notes live in [`docs/`](docs/) (`schedules.md`, `runs.md`) and
+the manual QA record in [`docs/qa.md`](docs/qa.md).
 
 ## Quick start
 
@@ -47,7 +49,9 @@ web/
       dashboard/             health strip, counters, upcoming runs,
                              recent activity, backend panel
       common/                ErrorState
-    features/                per-feature UI + hooks (runs: history, detail)
+    features/
+      schedules/             list, create, detail, trigger editor, mutations
+      runs/                  history table, filters, run detail, polling
     pages/                   one component per route
     api/
       schema.d.ts            generated from ../openapi.json (do not edit)
@@ -61,6 +65,7 @@ web/
       cn.ts                  clsx + tailwind-merge
     providers/theme.tsx      light/dark/system preference
     types/api.ts             API types re-exported from api/schema.d.ts
+  docs/                      feature notes, qa.md and QA screenshots
 ```
 
 ## Design system
@@ -129,19 +134,48 @@ changing them.
 
 ## Routes
 
-| Path | Page | State |
-| --- | --- | --- |
-| `/` | Dashboard | built |
-| `/schedules` | Schedule list | built |
-| `/schedules/new` | Schedule composer | built |
-| `/schedules/:id` | Schedule detail + editor | built |
-| `/runs` | Run list | built (`features/runs`) |
-| `/runs/:id` | Run detail | built (`features/runs`) |
-| `/settings` | Settings | built |
-| `*` | 404 | built |
+| Path | Page |
+| --- | --- |
+| `/` | Dashboard |
+| `/schedules` | Schedule list |
+| `/schedules/new` | Schedule composer |
+| `/schedules/:id` | Schedule detail + editor |
+| `/runs` | Run list (`features/runs`) |
+| `/runs/:id` | Run detail |
+| `/settings` | Settings |
+| `*` | 404 |
 
 Navigation lives in `src/lib/navigation.ts`; breadcrumbs are derived from the
-location in `components/layout/Breadcrumbs.tsx`.
+location in `components/layout/Breadcrumbs.tsx`. Cross-links keep the URL shape
+in one place (`features/runs/lib/links.ts`): schedule pages deep-link into
+`/runs?schedule_id=<id>`, run pages link back to their schedule, and the
+dashboard links into schedules, runs and settings.
+
+## Conventions
+
+- **TypeScript is strict** (`tsconfig.json`: `strict`, `noUnusedLocals`,
+  `noUnusedParameters`, `noFallthroughCasesInSwitch`). `npm run build` runs
+  `tsc --noEmit` before Vite, so a type error fails the build.
+- **Semantic tokens only.** Components use Tailwind names wired to
+  `tokens.css` (`bg-surface`, `text-muted`, `border-line`); no raw hex values,
+  and every new surface must be checked in both light and dark.
+- **One cache shape per key.** List queries cache the API envelope
+  (`SchedulePage`, `RunPage`), so optimistic updates go through
+  `features/schedules/cache.ts` (`updateScheduleInPage`,
+  `removeScheduleFromPage`, `prependRunToPage`) instead of replacing the cache
+  with a bare array. Replacing the envelope was the source of the QA bugs
+  fixed in `docs/qa.md`.
+- **Every page designs four states:** loading (skeleton), empty (actionable
+  `EmptyState`), error (`ErrorState` with retry from the normalized
+  `{code, message, hint}`) and success. Polling only runs while a run is active
+  and the tab is visible.
+- **Accessible by default:** one `h1` per page from `PageHeader`, cards as
+  `h2`, labelled inputs with `aria-describedby` errors, focus-trapped dialogs
+  and drawers that restore focus, a skip link, and a polite toast region.
+- **Responsive at 390 px and 320 px:** tables scroll horizontally rather than
+  widening the document, filters stack, and page actions wrap below the title.
+- Keep page-specific pieces next to the page or in the matching feature folder;
+  shared primitives belong in `components/ui`.
 
 ## Adding a feature page
 
@@ -227,14 +261,28 @@ npm run budget       # check dist/ against bundle-budget.json
 ```
 
 Tests live next to the code as `*.test.ts(x)` under `src/`; the setup file is
-`src/test/setup.ts`. The first suites cover the shared status mapping, the API
-client's error envelope and query serialization, and shared UI components
-(`ErrorState`, `EmptyState`, `RunStatusBadge`). The `web` job in
-`.github/workflows/ci.yml` (Node 22) runs `npm ci`, `npm test`, `npm run build`,
-the bundle budget and the Lighthouse budget.
+`src/test/setup.ts`. Suites cover the shared status mapping, the API client's
+error envelope and query serialization, shared UI components (`ErrorState`,
+`EmptyState`, `RunStatusBadge`) and the paginated cache helpers used by the
+schedule mutations. The `web` job in `.github/workflows/ci.yml` (Node 22) runs
+`npm ci`, `npm test`, `npm run build`, the bundle budget and the Lighthouse
+budget.
+
+This repository is CI-only for the test suite: do not run `npm test` locally on
+the shared machine; push a branch and let GitHub Actions be the gate. Manual
+browser checks (dev server or the built SPA served by `taskflow.webadmin`) are
+allowed and are recorded in [`docs/qa.md`](docs/qa.md).
 
 ## Known gaps
 
-- The console assumes the admin API is reachable and trusted (no auth UI).
-- Tests focus on shared helpers and components; page-level flows are still
-  checked manually (see `docs/schedules.md`).
+- The console assumes the admin API is reachable and trusted (no auth UI). The
+  remote submission endpoints are exercised with the CLI/client, not a console
+  page.
+- The run history pages client-side over the newest 100 runs (the API has
+  `limit`/`offset`, but the console currently fetches one window); the pagination
+  footer says how many were loaded.
+- `GET /api/schedules` reports `stats.run_count`/`last_fire_at` from the
+  persisted schedule record, which does not count `run-now` dispatches. The
+  detail page shows the backend value as-is next to the recent runs table.
+- The Lighthouse timing assertions can fail on a heavily loaded machine; CI
+  uses the defaults.

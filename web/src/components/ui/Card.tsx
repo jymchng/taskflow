@@ -28,7 +28,7 @@ export function CardHeader({
 
 export function CardTitle({
   className,
-  as: Heading = "h3",
+  as: Heading = "h2",
   ...props
 }: HTMLAttributes<HTMLHeadingElement> & {
   as?: "h2" | "h3" | "h4";

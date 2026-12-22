@@ -107,17 +107,19 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={value}>
       {children}
-      {createPortal(
-        <div
-          aria-label="Notifications"
-          className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2"
-        >
-          {toasts.map((record) => (
-            <ToastItem key={record.id} record={record} onDismiss={dismiss} />
-          ))}
-        </div>,
-        document.body,
-      )}
+      {toasts.length > 0 &&
+        createPortal(
+          <div
+            role="region"
+            aria-label="Notifications"
+            className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2"
+          >
+            {toasts.map((record) => (
+              <ToastItem key={record.id} record={record} onDismiss={dismiss} />
+            ))}
+          </div>,
+          document.body,
+        )}
     </ToastContext.Provider>
   );
 }

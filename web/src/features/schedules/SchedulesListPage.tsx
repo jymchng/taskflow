@@ -142,36 +142,38 @@ export function SchedulesListPage() {
             />
           </div>
 
-          <Select
-            aria-label="Filter by enabled state"
-            value={stateFilter}
-            onChange={(event) => {
-              setStateFilter(event.target.value);
-              setPage(1);
-            }}
-            className="sm:w-44"
-          >
-            <option value="all">All states</option>
-            <option value="enabled">Enabled only</option>
-            <option value="paused">Paused or disabled</option>
-          </Select>
+          <div className="sm:w-44">
+            <Select
+              aria-label="Filter by enabled state"
+              value={stateFilter}
+              onChange={(event) => {
+                setStateFilter(event.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="all">All states</option>
+              <option value="enabled">Enabled only</option>
+              <option value="paused">Paused or disabled</option>
+            </Select>
+          </div>
 
-          <Select
-            aria-label="Filter by task"
-            value={taskFilter}
-            onChange={(event) => {
-              setTaskFilter(event.target.value);
-              setPage(1);
-            }}
-            className="sm:w-52"
-          >
-            <option value="all">All tasks</option>
-            {taskOptions.map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-          </Select>
+          <div className="sm:w-52">
+            <Select
+              aria-label="Filter by task"
+              value={taskFilter}
+              onChange={(event) => {
+                setTaskFilter(event.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="all">All tasks</option>
+              {taskOptions.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </Select>
+          </div>
 
           {hasFilters && (
             <Button variant="ghost" size="sm" onClick={clearFilters}>

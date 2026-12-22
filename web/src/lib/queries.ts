@@ -55,7 +55,9 @@ export function useTasks() {
 export function useSchedules() {
   return useQuery({
     queryKey: queryKeys.schedules(),
-    queryFn: ({ signal }) => api.schedules.list({}, signal),
+    // The list page filters and pages client-side, so ask for the backend's
+    // maximum page instead of silently stopping at the default 50.
+    queryFn: ({ signal }) => api.schedules.list({ limit: 500 }, signal),
   });
 }
 

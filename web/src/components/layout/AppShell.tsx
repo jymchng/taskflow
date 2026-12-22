@@ -41,6 +41,7 @@ export function AppShell() {
     if (!navOpen) return;
 
     const originalOverflow = document.body.style.overflow;
+    const previouslyFocused = document.activeElement as HTMLElement | null;
     document.body.style.overflow = "hidden";
     closeButtonRef.current?.focus();
 
@@ -73,6 +74,8 @@ export function AppShell() {
     return () => {
       document.body.style.overflow = originalOverflow;
       document.removeEventListener("keydown", onKeyDown);
+      // Return focus to whatever opened the drawer (usually the menu button).
+      previouslyFocused?.focus();
     };
   }, [navOpen]);
 
