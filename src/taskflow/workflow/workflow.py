@@ -94,6 +94,38 @@ class ParallelGroup:
     steps: Sequence[Step]
 
 
+def normalize_step(
+    step: Step, *, name: str, depends_on: Sequence[str] = ()
+) -> dict[str, Any]:
+    """Normalize one step into the serializable spec stored in a workflow document.
+
+    Shared by :class:`Workflow` (definition time) and the runtime's
+    ``add_step`` (WF-009) so runtime-added steps are indistinguishable from
+    declarative ones.
+    """
+    if step.task is None and not step.wait_for_event:
+        raise TaskflowError(
+            f"workflow step {name!r} has no task; a step must either run a task "
+            "or wait for an event (wait_for_event=...)"
+        )
+    return {
+        "name": name,
+        "task": step.resolve_task_name(),
+        "args": list(step.args),
+        "kwargs": dict(step.kwargs),
+        "depends_on": list(depends_on),
+        "on_failure": step.on_failure,
+        "condition": step.condition,
+        "queue": step.queue,
+        "timeout": step.timeout,
+        "compensation": _resolve_compensation_name(step.compensation),
+        "compensation_kwargs": dict(step.compensation_kwargs),
+        "wait_for_event": step.wait_for_event,
+        "wait_timeout": step.wait_timeout,
+        "map_over": list(step.map_over) if step.map_over is not None else None,
+    }
+
+
 class Workflow:
     """Definition of a workflow; start it with ``scheduler.run_workflow``.
 
@@ -142,32 +174,10 @@ class Workflow:
         while index < len(expanded):
             step, in_group = expanded[index]
             name = step.name or _auto_name(step, auto_names)
-            if step.task is None and not step.wait_for_event:
-                raise TaskflowError(
-                    f"workflow step {name!r} has no task; a step must either run a task "
-                    "or wait for an event (wait_for_event=...)"
-                )
             # Steps with no declared dependencies chain onto the previous
             # sequential step / group (PRD 13.1), group members included.
             depends = tuple(step.depends_on) or tuple(previous_chain)
-            normalized.append(
-                {
-                    "name": name,
-                    "task": step.resolve_task_name(),
-                    "args": list(step.args),
-                    "kwargs": dict(step.kwargs),
-                    "depends_on": list(depends),
-                    "on_failure": step.on_failure,
-                    "condition": step.condition,
-                    "queue": step.queue,
-                    "timeout": step.timeout,
-                    "compensation": _resolve_compensation_name(step.compensation),
-                    "compensation_kwargs": dict(step.compensation_kwargs),
-                    "wait_for_event": step.wait_for_event,
-                    "wait_timeout": step.wait_timeout,
-                    "map_over": list(step.map_over) if step.map_over is not None else None,
-                }
-            )
+            normalized.append(normalize_step(step, name=name, depends_on=depends))
             if in_group:
                 # Group members share deps with each other; the next
                 # sequential step waits for ALL of them.
@@ -176,29 +186,9 @@ class Workflow:
                     index += 1
                     member, _ = expanded[index]
                     member_name = member.name or _auto_name(member, auto_names)
-                    if member.task is None and not member.wait_for_event:
-                        raise TaskflowError(
-                            f"workflow step {member_name!r} has no task; a step must either run a task "
-                            "or wait for an event (wait_for_event=...)"
-                        )
                     member_depends = tuple(member.depends_on) or tuple(previous_chain)
                     normalized.append(
-                        {
-                            "name": member_name,
-                            "task": member.resolve_task_name(),
-                            "args": list(member.args),
-                            "kwargs": dict(member.kwargs),
-                            "depends_on": list(member_depends),
-                            "on_failure": member.on_failure,
-                            "condition": member.condition,
-                            "queue": member.queue,
-                            "timeout": member.timeout,
-                            "compensation": _resolve_compensation_name(member.compensation),
-                            "compensation_kwargs": dict(member.compensation_kwargs),
-                            "wait_for_event": member.wait_for_event,
-                            "wait_timeout": member.wait_timeout,
-                            "map_over": list(member.map_over) if member.map_over is not None else None,
-                        }
+                        normalize_step(member, name=member_name, depends_on=member_depends)
                     )
                     group_names.append(member_name)
                 previous_chain = group_names
@@ -250,6 +240,14 @@ class WorkflowHandle:
         """Retry failed nodes without re-executing successful ones (WF-004)."""
         return await self._scheduler.retry_workflow(self.id)
 
+    async def add_step(self, step: Step) -> bool:
+        """Append a step to this workflow while it is still running (WF-009).
+
+        Returns ``False`` for terminal workflows; invalid graphs (duplicate
+        names, unknown dependencies, cycles) raise ``ConfigurationError``.
+        """
+        return await self._scheduler.add_workflow_step(self.id, step)
+
     async def steps(self) -> dict[str, Any] | None:
         state = await self.status()
         return None if state is None else state.get("state", {}).get("steps")
@@ -260,6 +258,24 @@ def _auto_name(step: Step, counters: dict[str, int]) -> str:
     counters[base] = counters.get(base, 0) + 1
     occurrence = counters[base]
     return base if occurrence == 1 else f"{base}_{occurrence}"
+
+
+def unique_step_name(step: Step, existing: Sequence[str]) -> str:
+    """Name for *step*, auto-generated (and suffixed) when it has none.
+
+    An explicit name is returned unchanged so duplicate-name validation can
+    reject it.
+    """
+    if step.name:
+        return step.name
+    base = (step.resolve_task_name() or (step.wait_for_event or "wait")).rsplit(".", 1)[-1]
+    taken = set(existing)
+    if base not in taken:
+        return base
+    occurrence = 2
+    while f"{base}_{occurrence}" in taken:
+        occurrence += 1
+    return f"{base}_{occurrence}"
 
 
 def _resolve_compensation_name(compensation: Any) -> str | None:

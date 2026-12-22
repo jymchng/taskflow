@@ -54,6 +54,28 @@ workflow = Workflow(steps=[
 Dependencies are validated at construction: unknown references and cycles
 raise `ConfigurationError` immediately.
 
+## Adding steps at runtime
+
+A workflow that is still running (or suspended) accepts new steps (WF-009):
+
+```python
+handle = await scheduler.run_workflow(workflow)
+added = await handle.add_step(
+    Step(task=send_receipt, name="receipt", depends_on=("charge",))
+)
+# equivalently: await scheduler.add_workflow_step(handle.id, step)
+```
+
+- The step is validated against the whole graph before anything is persisted:
+  duplicate names, dependencies on unknown steps and cycles raise
+  `ConfigurationError` and leave the workflow untouched.
+- A step without `depends_on` is appended after the current last step; it
+  becomes an entry step when the definition is empty.
+- Terminal workflows reject the addition (`False`). A suspended workflow
+  records the step and runs it once it resumes.
+- Only appending is supported: existing steps cannot be edited or removed.
+  `scheduler.workflow_graph(handle.id)` shows the added node and its edges.
+
 ## Failure handling
 
 - Default (`on_failure="fail_workflow"`): the workflow fails immediately;

@@ -17,6 +17,9 @@ whenever a member task completes (the worker calls
   result list (PRD 6.2 Map);
 * ``retry_workflow`` resets failed nodes without re-executing succeeded ones
   (WF-004);
+* steps can be appended while the workflow runs (WF-009): the addition is
+  DAG-validated against the existing definition, persisted, then scheduled by
+  the normal advance path;
 * the definition version is recorded on every execution (WF-008);
 * delivery of member tasks is at-least-once; workflow coordination itself is
   *not* a durable-execution engine — a scheduler crash mid-advance is
@@ -32,11 +35,21 @@ from typing import Any
 from taskflow._utils import new_id
 from taskflow.core.states import TaskState
 from taskflow.exceptions import TaskflowError
-from taskflow.workflow.workflow import Workflow, WorkflowHandle
+from taskflow.workflow.graph import validate_dependency_graph
+from taskflow.workflow.workflow import (
+    Step,
+    Workflow,
+    WorkflowHandle,
+    normalize_step,
+    unique_step_name,
+)
 
 logger = logging.getLogger("taskflow.workflow")
 
 _TERMINAL_STEP_STATUSES = frozenset({"succeeded", "failed", "cancelled", "skipped"})
+# A workflow accepts new steps only while it can still make progress; terminal
+# and compensating executions are rejected (WF-009).
+_STEP_ADDABLE_STATUSES = frozenset({"running", "suspended"})
 
 
 class WorkflowRuntime:
@@ -72,6 +85,41 @@ class WorkflowRuntime:
         await self._scheduler.persistence.save_workflow_state(workflow_id, document)
         await self._enqueue_ready(workflow_id)
         return WorkflowHandle(self._scheduler, workflow_id)
+
+    async def add_step(self, workflow_id: str, step: Step) -> bool:
+        """Append a step to a workflow that is still running (WF-009).
+
+        The step is persisted in ``definition.steps``, initialized in
+        ``state.steps`` and then the existing advance machinery schedules it.
+        A step without ``depends_on`` appends after the current last step (it
+        becomes an entry step for an empty definition).
+
+        Returns ``False`` when the workflow does not exist or is no longer
+        running/suspended. Invalid additions raise ``ConfigurationError``
+        from :func:`validate_dependency_graph` (duplicate name, unknown
+        dependency, cycle) and leave the document untouched.
+        """
+        document = await self._scheduler.persistence.get_workflow_state(workflow_id)
+        if document is None or document.get("status") not in _STEP_ADDABLE_STATUSES:
+            return False
+        steps: list[dict[str, Any]] = document["definition"]["steps"]
+        step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
+        name = unique_step_name(step, list(step_state))
+        depends_on = tuple(step.depends_on) or ((steps[-1]["name"],) if steps else ())
+        spec = normalize_step(step, name=name, depends_on=depends_on)
+        # Definition-time validation is reused verbatim, against the whole
+        # (existing + new) graph.
+        validate_dependency_graph(
+            [
+                {"name": entry["name"], "depends_on": entry.get("depends_on", ())}
+                for entry in [*steps, spec]
+            ]
+        )
+        steps.append(spec)
+        step_state[name] = self._initial_step_state(spec)
+        await self._scheduler.persistence.save_workflow_state(workflow_id, document)
+        await self.advance(workflow_id)
+        return True
 
     def _initial_step_state(self, step: dict[str, Any]) -> dict[str, Any]:
         info: dict[str, Any] = {

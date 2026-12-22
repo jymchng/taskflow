@@ -64,7 +64,7 @@ from taskflow.scheduler.triggers import build_trigger, trigger_to_spec
 from taskflow.serialization.registry import SerializerRegistry
 from taskflow.worker.worker import Worker
 from taskflow.workflow.runtime import WorkflowRuntime
-from taskflow.workflow.workflow import Workflow, WorkflowHandle
+from taskflow.workflow.workflow import Step, Workflow, WorkflowHandle
 
 logger = logging.getLogger("taskflow.scheduler")
 
@@ -1625,6 +1625,26 @@ class Scheduler:
         if resumed:
             await self._audit("workflow.resume", "workflow", workflow_id, actor=actor)
         return resumed
+
+    async def add_workflow_step(
+        self, workflow_id: str, step: Step, *, actor: str = "api"
+    ) -> bool:
+        """Append a step to a running workflow (WF-009).
+
+        The step is DAG-validated against the existing definition (unique
+        name, known dependencies, no cycles) before it is persisted and
+        scheduled. Terminal workflows reject the addition with ``False``.
+        """
+        added = await self._workflows.add_step(workflow_id, step)
+        if added:
+            await self._audit(
+                "workflow.add_step",
+                "workflow",
+                workflow_id,
+                actor=actor,
+                details={"step": step.name or step.resolve_task_name()},
+            )
+        return added
 
     async def workflow_graph(self, workflow_id: str) -> dict[str, Any] | None:
         """Serializable DAG view: nodes, edges, statuses (PRD 16.4)."""
