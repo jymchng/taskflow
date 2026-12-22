@@ -53,6 +53,32 @@
         }
       }
     },
+    "/api/workers": {
+      "get": {
+        "tags": [
+          "workers"
+        ],
+        "summary": "List Workers",
+        "description": "Live worker pool metrics: concurrency, counters, queue depth, p95.",
+        "operationId": "list_workers_api_workers_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WorkerPoolInfo"
+                  },
+                  "type": "array",
+                  "title": "Response List Workers Api Workers Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/schedules": {
       "get": {
         "tags": [
@@ -587,6 +613,436 @@
         }
       }
     },
+    "/api/workflows": {
+      "get": {
+        "tags": [
+          "workflows"
+        ],
+        "summary": "List Workflows",
+        "description": "One page of recorded workflow executions, newest first, filterable by status.",
+        "operationId": "list_workflows_api_workflows_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "description": "Maximum number of items to return (1..500).",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "Maximum number of items to return (1..500)."
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Number of items to skip before the page starts.",
+              "default": 0,
+              "title": "Offset"
+            },
+            "description": "Number of items to skip before the page starts."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request or state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/workflows/{workflow_id}": {
+      "get": {
+        "tags": [
+          "workflows"
+        ],
+        "summary": "Get Workflow",
+        "description": "One workflow execution with its per-step state map.",
+        "operationId": "get_workflow_api_workflows__workflow_id__get",
+        "parameters": [
+          {
+            "name": "workflow_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Workflow Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/workflows/{workflow_id}/graph": {
+      "get": {
+        "tags": [
+          "workflows"
+        ],
+        "summary": "Get Workflow Graph",
+        "description": "Serializable DAG view (nodes, edges, statuses) of one workflow execution.",
+        "operationId": "get_workflow_graph_api_workflows__workflow_id__graph_get",
+        "parameters": [
+          {
+            "name": "workflow_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Workflow Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowGraphInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/submissions": {
+      "post": {
+        "tags": [
+          "submissions"
+        ],
+        "summary": "Create Submission",
+        "description": "Submit a task for remote execution (``201``; ``200`` on idempotent replay).",
+        "operationId": "create_submission_api_submissions_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmissionCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionInfo"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "submissions"
+        ],
+        "summary": "List Submissions",
+        "description": "Recent submissions, newest first, filterable by status and task name.\n\n``limit``/``offset`` window the list; the response is a bare array, so a\ncaller pages by asking for ``limit`` items at ``offset`` until a short page\ncomes back.",
+        "operationId": "list_submissions_api_submissions_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "name": "task",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Task"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubmissionInfo"
+                  },
+                  "title": "Response List Submissions Api Submissions Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/submissions/{submission_id}": {
+      "get": {
+        "tags": [
+          "submissions"
+        ],
+        "summary": "Get Submission",
+        "description": "One submission with its status, result/error and timestamps.",
+        "operationId": "get_submission_api_submissions__submission_id__get",
+        "parameters": [
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionInfo"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "submissions"
+        ],
+        "summary": "Cancel Submission",
+        "description": "Cancel a pending submission (``409`` once it is terminal or running).",
+        "operationId": "cancel_submission_api_submissions__submission_id__delete",
+        "parameters": [
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionInfo"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/stats": {
       "get": {
         "tags": [
@@ -602,6 +1058,86 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/StatsInfo"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/scheduler": {
+      "get": {
+        "tags": [
+          "scheduler"
+        ],
+        "summary": "Scheduler Info",
+        "description": "Engine counters, tick timing and the effective tuning knobs.",
+        "operationId": "scheduler_info_api_scheduler_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchedulerInfo"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/scheduler/next-runs": {
+      "get": {
+        "tags": [
+          "scheduler"
+        ],
+        "summary": "Next Runs",
+        "description": "Preview the next N fire times of every schedule (debug, no dispatch).",
+        "operationId": "next_runs_api_scheduler_next_runs_get",
+        "parameters": [
+          {
+            "name": "occurrences",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 5,
+              "title": "Occurrences"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NextRunsInfo"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -637,6 +1173,91 @@
           "expr"
         ],
         "title": "CronTriggerIn"
+      },
+      "EngineCounters": {
+        "properties": {
+          "ticks": {
+            "type": "integer",
+            "title": "Ticks"
+          },
+          "ticks_failed": {
+            "type": "integer",
+            "title": "Ticks Failed"
+          },
+          "due_schedules": {
+            "type": "integer",
+            "title": "Due Schedules"
+          },
+          "fires_dispatched": {
+            "type": "integer",
+            "title": "Fires Dispatched"
+          },
+          "schedules_processed": {
+            "type": "integer",
+            "title": "Schedules Processed"
+          },
+          "late_fires": {
+            "type": "integer",
+            "title": "Late Fires"
+          },
+          "misfires": {
+            "type": "integer",
+            "title": "Misfires"
+          },
+          "overlap_deferrals": {
+            "type": "integer",
+            "title": "Overlap Deferrals"
+          },
+          "overlap_skips": {
+            "type": "integer",
+            "title": "Overlap Skips"
+          },
+          "stale_revisions": {
+            "type": "integer",
+            "title": "Stale Revisions"
+          },
+          "leases_recovered": {
+            "type": "integer",
+            "title": "Leases Recovered"
+          },
+          "lost_workers_detected": {
+            "type": "integer",
+            "title": "Lost Workers Detected"
+          },
+          "skipped_by_reason": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Skipped By Reason"
+          },
+          "late_by_policy": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Late By Policy"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ticks",
+          "ticks_failed",
+          "due_schedules",
+          "fires_dispatched",
+          "schedules_processed",
+          "late_fires",
+          "misfires",
+          "overlap_deferrals",
+          "overlap_skips",
+          "stale_revisions",
+          "leases_recovered",
+          "lost_workers_detected",
+          "skipped_by_reason",
+          "late_by_policy"
+        ],
+        "title": "EngineCounters",
+        "description": "Cumulative engine counters (mirrors ``SchedulerEngine.snapshot``)."
       },
       "ErrorDetail": {
         "properties": {
@@ -747,6 +1368,83 @@
           "seconds"
         ],
         "title": "IntervalTriggerIn"
+      },
+      "LastTickInfo": {
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "At"
+          },
+          "duration_ms": {
+            "type": "number",
+            "title": "Duration Ms"
+          },
+          "due": {
+            "type": "integer",
+            "title": "Due"
+          },
+          "dispatched": {
+            "type": "integer",
+            "title": "Dispatched"
+          },
+          "skipped": {
+            "type": "integer",
+            "title": "Skipped"
+          },
+          "deferred": {
+            "type": "integer",
+            "title": "Deferred"
+          },
+          "stale": {
+            "type": "integer",
+            "title": "Stale"
+          }
+        },
+        "type": "object",
+        "required": [
+          "duration_ms",
+          "due",
+          "dispatched",
+          "skipped",
+          "deferred",
+          "stale"
+        ],
+        "title": "LastTickInfo"
+      },
+      "NextRunsInfo": {
+        "properties": {
+          "generated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Generated At"
+          },
+          "occurrences": {
+            "type": "integer",
+            "title": "Occurrences"
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/ScheduleNextRuns"
+            },
+            "type": "array",
+            "title": "Schedules"
+          }
+        },
+        "type": "object",
+        "required": [
+          "generated_at",
+          "occurrences",
+          "schedules"
+        ],
+        "title": "NextRunsInfo"
       },
       "OnceTriggerIn": {
         "properties": {
@@ -1154,6 +1852,50 @@
         ],
         "title": "ScheduleInfo"
       },
+      "ScheduleNextRuns": {
+        "properties": {
+          "schedule_id": {
+            "type": "string",
+            "title": "Schedule Id"
+          },
+          "task_name": {
+            "type": "string",
+            "title": "Task Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "next_fire_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Fire At"
+          },
+          "upcoming": {
+            "items": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "type": "array",
+            "title": "Upcoming"
+          }
+        },
+        "type": "object",
+        "required": [
+          "schedule_id",
+          "task_name",
+          "status",
+          "upcoming"
+        ],
+        "title": "ScheduleNextRuns"
+      },
       "SchedulePage": {
         "properties": {
           "data": {
@@ -1298,6 +2040,60 @@
         ],
         "title": "ScheduleStats"
       },
+      "SchedulerInfo": {
+        "properties": {
+          "running": {
+            "type": "boolean",
+            "title": "Running"
+          },
+          "tick_interval": {
+            "type": "number",
+            "title": "Tick Interval"
+          },
+          "dispatch_batch_size": {
+            "type": "integer",
+            "title": "Dispatch Batch Size"
+          },
+          "counters": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EngineCounters"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tick_timing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TickTiming"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_tick": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LastTickInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "running",
+          "tick_interval",
+          "dispatch_batch_size"
+        ],
+        "title": "SchedulerInfo",
+        "description": "Engine introspection plus the effective tuning knobs."
+      },
       "StatsInfo": {
         "properties": {
           "schedules": {
@@ -1321,6 +2117,190 @@
           "upcoming"
         ],
         "title": "StatsInfo"
+      },
+      "SubmissionCreate": {
+        "properties": {
+          "task_name": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Task Name"
+          },
+          "args": {
+            "items": {},
+            "type": "array",
+            "title": "Args"
+          },
+          "kwargs": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Kwargs"
+          },
+          "queue": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue"
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority"
+          },
+          "delay": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delay"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "task_name"
+        ],
+        "title": "SubmissionCreate",
+        "description": "One remote task submission.\n\n``args``/``kwargs`` are validated against the registered task's signature\nbefore the invocation is queued; the remaining fields map onto the\nscheduler's dispatch options (``queue``, ``priority``, ``delay`` and\n``idempotency_key``)."
+      },
+      "SubmissionInfo": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "invocation_id": {
+            "type": "string",
+            "title": "Invocation Id"
+          },
+          "task_name": {
+            "type": "string",
+            "title": "Task Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "queue": {
+            "type": "string",
+            "title": "Queue"
+          },
+          "priority": {
+            "type": "integer",
+            "title": "Priority"
+          },
+          "submitted_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Submitted At"
+          },
+          "scheduled_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scheduled At"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts",
+            "default": 0
+          },
+          "result": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "invocation_id",
+          "task_name",
+          "status",
+          "queue",
+          "priority"
+        ],
+        "title": "SubmissionInfo",
+        "description": "A submitted invocation as seen through the remote API.\n\n``id`` is the submission identifier; it currently equals\n``invocation_id`` because one submission maps one-to-one onto one task\ninvocation (no extra table is needed). Both are returned so clients can\ndepend on the submission vocabulary while the invocation id stays\navailable for taskflow's own inspection commands."
       },
       "TaskInfo": {
         "properties": {
@@ -1350,6 +2330,29 @@
           "queue"
         ],
         "title": "TaskInfo"
+      },
+      "TickTiming": {
+        "properties": {
+          "last_ms": {
+            "type": "number",
+            "title": "Last Ms"
+          },
+          "avg_ms": {
+            "type": "number",
+            "title": "Avg Ms"
+          },
+          "max_ms": {
+            "type": "number",
+            "title": "Max Ms"
+          }
+        },
+        "type": "object",
+        "required": [
+          "last_ms",
+          "avg_ms",
+          "max_ms"
+        ],
+        "title": "TickTiming"
       },
       "UpcomingRun": {
         "properties": {
@@ -1414,6 +2417,558 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "WorkerAdaptiveInfo": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit"
+          },
+          "min_concurrency": {
+            "type": "integer",
+            "title": "Min Concurrency"
+          },
+          "max_concurrency": {
+            "type": "integer",
+            "title": "Max Concurrency"
+          },
+          "target_latency_ms": {
+            "type": "number",
+            "title": "Target Latency Ms"
+          },
+          "p95_latency_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95 Latency Ms"
+          },
+          "samples": {
+            "type": "integer",
+            "title": "Samples"
+          },
+          "increases": {
+            "type": "integer",
+            "title": "Increases"
+          },
+          "decreases": {
+            "type": "integer",
+            "title": "Decreases"
+          },
+          "errors": {
+            "type": "integer",
+            "title": "Errors"
+          },
+          "last_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "enabled",
+          "limit",
+          "min_concurrency",
+          "max_concurrency",
+          "target_latency_ms",
+          "samples",
+          "increases",
+          "decreases",
+          "errors"
+        ],
+        "title": "WorkerAdaptiveInfo",
+        "description": "Adaptive concurrency controller state for one worker pool."
+      },
+      "WorkerPoolInfo": {
+        "properties": {
+          "worker_id": {
+            "type": "string",
+            "title": "Worker Id"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "queues": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Queues"
+          },
+          "concurrency": {
+            "type": "integer",
+            "title": "Concurrency"
+          },
+          "active": {
+            "type": "integer",
+            "title": "Active"
+          },
+          "claimed": {
+            "type": "integer",
+            "title": "Claimed"
+          },
+          "executed": {
+            "type": "integer",
+            "title": "Executed"
+          },
+          "failed": {
+            "type": "integer",
+            "title": "Failed"
+          },
+          "queue_depth": {
+            "type": "integer",
+            "title": "Queue Depth"
+          },
+          "queue_depths": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Queue Depths"
+          },
+          "p95_latency_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "P95 Latency Ms"
+          },
+          "adaptive": {
+            "$ref": "#/components/schemas/WorkerAdaptiveInfo"
+          }
+        },
+        "type": "object",
+        "required": [
+          "worker_id",
+          "state",
+          "queues",
+          "concurrency",
+          "active",
+          "claimed",
+          "executed",
+          "failed",
+          "queue_depth",
+          "queue_depths",
+          "adaptive"
+        ],
+        "title": "WorkerPoolInfo",
+        "description": "Live metrics of one worker pool (concurrency, counters, depth, p95)."
+      },
+      "WorkflowDetail": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "step_count": {
+            "type": "integer",
+            "title": "Step Count"
+          },
+          "steps_by_status": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Steps By Status"
+          },
+          "steps": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/WorkflowStepState"
+            },
+            "type": "object",
+            "title": "Steps"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "step_count",
+          "steps_by_status",
+          "steps"
+        ],
+        "title": "WorkflowDetail",
+        "description": "A workflow summary plus its per-step state map."
+      },
+      "WorkflowFanoutState": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "invocation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invocation Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "status"
+        ],
+        "title": "WorkflowFanoutState",
+        "description": "One member of a map-over step's fan-out."
+      },
+      "WorkflowGraphEdge": {
+        "properties": {
+          "from": {
+            "type": "string",
+            "title": "From"
+          },
+          "to": {
+            "type": "string",
+            "title": "To"
+          }
+        },
+        "type": "object",
+        "required": [
+          "from",
+          "to"
+        ],
+        "title": "WorkflowGraphEdge",
+        "description": "A dependency edge (``from`` -> ``to``) of the workflow DAG."
+      },
+      "WorkflowGraphInfo": {
+        "properties": {
+          "workflow_id": {
+            "type": "string",
+            "title": "Workflow Id"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowGraphNode"
+            },
+            "type": "array",
+            "title": "Nodes"
+          },
+          "edges": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowGraphEdge"
+            },
+            "type": "array",
+            "title": "Edges"
+          }
+        },
+        "type": "object",
+        "required": [
+          "workflow_id",
+          "status",
+          "nodes",
+          "edges"
+        ],
+        "title": "WorkflowGraphInfo",
+        "description": "Serializable DAG view of one workflow execution."
+      },
+      "WorkflowGraphNode": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "depends_on": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Depends On"
+          },
+          "on_failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "On Failure"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "compensation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compensation"
+          },
+          "compensation_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compensation Status"
+          },
+          "wait_for_event": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait For Event"
+          },
+          "fanout": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowFanoutState"
+            },
+            "type": "array",
+            "title": "Fanout"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "status"
+        ],
+        "title": "WorkflowGraphNode",
+        "description": "One node of the serializable workflow DAG."
+      },
+      "WorkflowInfo": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "step_count": {
+            "type": "integer",
+            "title": "Step Count"
+          },
+          "steps_by_status": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Steps By Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "step_count",
+          "steps_by_status"
+        ],
+        "title": "WorkflowInfo",
+        "description": "Summary of one workflow execution (from its persisted document)."
+      },
+      "WorkflowPage": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowInfo"
+            },
+            "type": "array",
+            "title": "Data"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/PageMeta"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data",
+          "meta"
+        ],
+        "title": "WorkflowPage",
+        "description": "One page of workflows plus pagination metadata."
+      },
+      "WorkflowStepState": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "invocation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invocation Id"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "compensation_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compensation Status"
+          },
+          "fanout": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowFanoutState"
+            },
+            "type": "array",
+            "title": "Fanout"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "WorkflowStepState",
+        "description": "Persisted state of one workflow step."
       }
     }
   }
