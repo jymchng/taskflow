@@ -79,9 +79,10 @@ against the protocols and conformance suites (see
 
 ### Documented gaps and partials
 
-- **Runtime-mutable workflow steps (WF-009, PARTIAL).** Workflow steps are
-  constructed at definition time. Declarative graphs are preserved and
-  inspectable; runtime-added steps are not supported.
+- **Runtime-mutable workflow steps (WF-009, PARTIAL).** Steps can be appended
+  to a running workflow (`WorkflowHandle.add_step`), DAG-validated and
+  persisted. Editing or removing existing steps is not supported; declarative
+  graphs are preserved and inspectable.
 - **Web dashboard / workflow visualizer UI.** Not implemented.
   `workflow_graph()` (JSON) and the CLI's ASCII rendering provide the data
   layer.

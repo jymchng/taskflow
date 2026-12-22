@@ -50,7 +50,7 @@ applicable to this delivery.
 | WF-006 | Suspended workflows resume on condition | PASS | `tests/integration/test_app_events.py` (event-driven + manual resume) |
 | WF-007 | Saga compensation persisted and recoverable | PASS | `test_saga_compensation_runs_in_reverse_order`, `test_saga_compensation_failure_is_recorded` |
 | WF-008 | Version recorded on every execution | PASS | `test_workflow_version_recorded_on_execution` |
-| WF-009 | Dynamic workflows preserve generated graph | PARTIAL | Steps are constructed at definition time; runtime-added steps are roadmap (declarative graph is fully preserved/inspectable) |
+| WF-009 | Dynamic workflows preserve generated graph | PARTIAL | Runtime step append supported (`WorkflowHandle.add_step` / `Scheduler.add_workflow_step`, `test_runtime_added_step_*`): DAG-validated, persisted and visible in `workflow_graph()`. Existing steps remain immutable (no edit/remove); declarative graph fully preserved/inspectable |
 
 ## 24.4 Execution
 
