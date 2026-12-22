@@ -64,6 +64,43 @@ describe("SubmissionsPage list", () => {
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
+  it("pages with offset and resets the page when the size changes", async () => {
+    const user = userEvent.setup();
+    const seen: string[] = [];
+    stubApi({
+      tasks,
+      onList: (url) => {
+        seen.push(url.search);
+        const limit = Number(url.searchParams.get("limit") ?? 50);
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        return jsonResponse(
+          Array.from({ length: limit }, (_, index) =>
+            makeSubmission({ id: `inv_${offset + index}` }),
+          ),
+        );
+      },
+    });
+    renderWithProviders(<SubmissionsPage />, {
+      route: "/submissions?limit=25",
+    });
+
+    const next = await screen.findByRole("button", { name: "Next" });
+    expect(screen.getByRole("button", { name: "Previous" })).toBeDisabled();
+
+    await user.click(next);
+    await waitFor(() =>
+      expect(seen.some((search) => search.includes("offset=25"))).toBe(true),
+    );
+    expect(screen.getByRole("button", { name: "Previous" })).toBeEnabled();
+
+    await user.selectOptions(screen.getByLabelText("Page size"), "100");
+    await waitFor(() => {
+      const last = seen.at(-1) ?? "";
+      expect(last).toContain("limit=100");
+      expect(last).not.toContain("offset=");
+    });
+  });
+
   it("forwards the status filter to the API", async () => {
     const user = userEvent.setup();
     const seen: string[] = [];

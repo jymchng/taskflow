@@ -1,10 +1,21 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ApiClientError,
   api,
   normalizeError,
 } from "@/lib/api";
+import {
+  clearApiToken,
+  isAuthRequired,
+  markAuthRequired,
+  saveApiToken,
+} from "@/lib/api-token";
+
+beforeEach(() => {
+  clearApiToken();
+  markAuthRequired(false);
+});
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -102,6 +113,46 @@ describe("api request handling", () => {
     await api.runs.get("a b/c");
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/runs/a%20b%2Fc");
+  });
+
+  it("sends the stored token as a bearer header", async () => {
+    saveApiToken("secret");
+    const fetchMock = mockFetch(jsonResponse({ status: "ok", version: "1.0" }));
+
+    await api.health();
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(init.headers).toMatchObject({ Authorization: "Bearer secret" });
+  });
+
+  it("omits the authorization header without a token", async () => {
+    const fetchMock = mockFetch(jsonResponse({ status: "ok", version: "1.0" }));
+
+    await api.health();
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(init.headers).not.toHaveProperty("Authorization");
+  });
+
+  it("flags rejected credentials until a request succeeds", async () => {
+    mockFetch(
+      jsonResponse(
+        {
+          error: {
+            code: "authentication_required",
+            message: "this endpoint requires an API token",
+          },
+        },
+        401,
+      ),
+    );
+
+    await expect(api.health()).rejects.toBeInstanceOf(ApiClientError);
+    expect(isAuthRequired()).toBe(true);
+
+    mockFetch(jsonResponse({ status: "ok", version: "1.0" }));
+    await api.health();
+    expect(isAuthRequired()).toBe(false);
   });
 });
 

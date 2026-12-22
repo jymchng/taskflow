@@ -1,3 +1,4 @@
+import { getApiToken, markAuthRequired } from "@/lib/api-token";
 import type {
   ApiErrorShape,
   Health,
@@ -142,6 +143,8 @@ async function request<T>(
   { body, query, headers, ...init }: RequestOptions = {},
 ): Promise<T> {
   const url = `${API_BASE_URL}${path}${buildQuery(query)}`;
+  // Read the token per request so saving or clearing it applies immediately.
+  const token = getApiToken();
 
   let response: Response;
   try {
@@ -149,6 +152,7 @@ async function request<T>(
       ...init,
       headers: {
         Accept: "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...headers,
       },
@@ -163,8 +167,17 @@ async function request<T>(
   }
 
   if (!response.ok) {
-    throw await toApiError(response);
+    const error = await toApiError(response);
+    // 401 always means credentials are needed; the backend answers 403 with
+    // `invalid_token` when a token is present but wrong.
+    if (response.status === 401 || error.code === "invalid_token") {
+      markAuthRequired();
+    }
+    throw error;
   }
+
+  // A working request means the stored credentials (if any) are accepted.
+  markAuthRequired(false);
 
   if (response.status === 204) {
     return undefined as T;
@@ -249,6 +262,7 @@ export const api = {
           status: filters.status,
           task: filters.task,
           limit: filters.limit,
+          offset: filters.offset,
         },
         signal,
       }),
