@@ -194,10 +194,15 @@ class NotificationService:
     ) -> Callable[[], None]:
         """Register :meth:`handle_event` on an EventBus-like *source*.
 
-        Returns an unsubscribe callable. By default every built-in lifecycle
-        event type is subscribed; ``EventBus`` dispatches by exact type, so the
-        concrete subclasses are registered individually.
+        Uses the unified ``source.subscribe(handler)`` API (every event) when
+        available, and otherwise falls back to registering the handler for
+        each concrete event type through ``source.on(...)``. Returns an
+        unsubscribe callable.
         """
+        if event_types is None:
+            subscribe_all = getattr(source, "subscribe", None)
+            if callable(subscribe_all):
+                return subscribe_all(self.handle_event)
         types = tuple(event_types) if event_types is not None else _default_event_types()
         unsubscribers = [source.on(event_type, self.handle_event) for event_type in types]
 

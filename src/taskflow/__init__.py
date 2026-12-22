@@ -71,6 +71,8 @@ if TYPE_CHECKING:
     from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState, WorkerState
     from taskflow.core.task import CallableKind, CircuitBreakerSpec, RateLimitSpec, TaskDefinition
     from taskflow.decorators import middleware, on_event, schedule, task, worker
+    from taskflow.events.bus import EventBus, Subscription
+    from taskflow.events.events import Event
     from taskflow.exceptions import (
         BackendError,
         BackpressureError,
@@ -135,6 +137,8 @@ __all__ = [
     "DeliveryResult",
     "DiscordNotifier",
     "EmailNotifier",
+    "Event",
+    "EventBus",
     "EventTrigger",
     "ExecutionStatus",
     "FakeClock",
@@ -159,6 +163,7 @@ __all__ = [
     "SchedulerConfig",
     "SecretRef",
     "Step",
+    "Subscription",
     "SystemClock",
     "TaskContext",
     "TaskDefinition",
@@ -216,6 +221,8 @@ _LAZY_ATTRIBUTES: dict[str, tuple[str, str]] = {
     "DeliveryResult": ("taskflow.notifications", "DeliveryResult"),
     "DiscordNotifier": ("taskflow.notifications", "DiscordNotifier"),
     "EmailNotifier": ("taskflow.notifications", "EmailNotifier"),
+    "Event": ("taskflow.events.events", "Event"),
+    "EventBus": ("taskflow.events.bus", "EventBus"),
     "EventTrigger": ("taskflow.scheduler.event_trigger", "EventTrigger"),
     "ExecutionStatus": ("taskflow.core.states", "ExecutionStatus"),
     "FakeClock": ("taskflow.clock", "FakeClock"),
@@ -240,6 +247,7 @@ _LAZY_ATTRIBUTES: dict[str, tuple[str, str]] = {
     "SchedulerConfig": ("taskflow.config.settings", "SchedulerConfig"),
     "SecretRef": ("taskflow.secrets", "SecretRef"),
     "Step": ("taskflow.workflow.workflow", "Step"),
+    "Subscription": ("taskflow.events.bus", "Subscription"),
     "SystemClock": ("taskflow.clock", "SystemClock"),
     "TaskContext": ("taskflow.core.context", "TaskContext"),
     "TaskDefinition": ("taskflow.core.task", "TaskDefinition"),

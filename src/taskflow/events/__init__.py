@@ -1,7 +1,8 @@
-"""Event system: typed events plus the async dispatch bus."""
+"""Event system: typed lifecycle events plus the in-process subscription bus."""
 
-from taskflow.events.bus import EventBus
+from taskflow.events.bus import EventBus, Subscription
 from taskflow.events.events import (
+    ApplicationEventEmitted,
     BackendDisconnected,
     BackendReconnected,
     Event,
@@ -9,6 +10,8 @@ from taskflow.events.events import (
     ScheduleFired,
     SchedulePaused,
     ScheduleResumed,
+    SchedulerStarted,
+    SchedulerStopped,
     TaskCancelled,
     TaskClaimed,
     TaskDeadLettered,
@@ -17,15 +20,22 @@ from taskflow.events.events import (
     TaskRegistered,
     TaskRetried,
     TaskScheduled,
+    TaskSoftTimedOut,
     TaskStarted,
     TaskSucceeded,
     TaskTimedOut,
     WorkerLost,
     WorkerStarted,
     WorkerStopped,
+    WorkflowStepCancelled,
+    WorkflowStepFailed,
+    WorkflowStepSkipped,
+    WorkflowStepStarted,
+    WorkflowStepSucceeded,
 )
 
 __all__ = [
+    "ApplicationEventEmitted",
     "BackendDisconnected",
     "BackendReconnected",
     "Event",
@@ -34,6 +44,9 @@ __all__ = [
     "ScheduleFired",
     "SchedulePaused",
     "ScheduleResumed",
+    "SchedulerStarted",
+    "SchedulerStopped",
+    "Subscription",
     "TaskCancelled",
     "TaskClaimed",
     "TaskDeadLettered",
@@ -42,10 +55,16 @@ __all__ = [
     "TaskRegistered",
     "TaskRetried",
     "TaskScheduled",
+    "TaskSoftTimedOut",
     "TaskStarted",
     "TaskSucceeded",
     "TaskTimedOut",
     "WorkerLost",
     "WorkerStarted",
     "WorkerStopped",
+    "WorkflowStepCancelled",
+    "WorkflowStepFailed",
+    "WorkflowStepSkipped",
+    "WorkflowStepStarted",
+    "WorkflowStepSucceeded",
 ]

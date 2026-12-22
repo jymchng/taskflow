@@ -41,7 +41,7 @@ from taskflow.core.states import ScheduleStatus, TaskState
 from taskflow.core.task import TaskDefinition
 from taskflow.dispatcher.dispatcher import Dispatcher
 from taskflow.dispatcher.routing import Router, RoutingStrategy
-from taskflow.events.bus import EventBus
+from taskflow.events.bus import EventBus, Subscription
 from taskflow.exceptions import (
     ConfigurationError,
     ScheduleNotFoundError,
@@ -202,6 +202,7 @@ class Scheduler:
                     poll_timeout=0.05,
                 )
                 await self._builtin_worker.start()
+            self.events.emit(_event("SchedulerStarted", scheduler_id=self.scheduler_id))
             logger.info("scheduler %s started (queue=%s persistence=%s)",
                         self.scheduler_id, type(self.queue).__name__, type(self.persistence).__name__)
 
@@ -214,6 +215,8 @@ class Scheduler:
             await self._engine.stop()
             self._engine = None
         await self.executor.stop(grace=grace)
+        if self._started:
+            self.events.emit(_event("SchedulerStopped", scheduler_id=self.scheduler_id))
         drain = getattr(self.events, "drain", None)
         if drain is not None:
             try:
@@ -392,13 +395,49 @@ class Scheduler:
             event_id=event_id or "",
         )
         await self.event_engine.emit(event)
+        # In-process notification for the same event. This is a bridge to the
+        # durable log, not a second copy of it: history/replay guarantees stay
+        # with ApplicationEventEngine.
+        self.events.emit(
+            _event(
+                "ApplicationEventEmitted",
+                event_type=event.event_type,
+                event_id=event.event_id,
+                payload=dict(event.payload),
+                tenant=event.tenant,
+                correlation_id=event.correlation_id,
+            )
+        )
         # Workflows suspended on a wait_for_event step resume from this event.
         await self._resume_suspended_workflows(event.event_type, dict(event.payload))
         return event
 
-    def on(self, event_type: type, handler: Callable[[Any], Any]) -> Callable[[], None]:
-        """Register an event handler; returns an unsubscribe callable."""
+    def on(self, event_type: type, handler: Callable[[Any], Any]) -> Subscription:
+        """Register an exact-type event handler; returns a subscription handle."""
         return self.events.on(event_type, handler)
+
+    def subscribe(
+        self,
+        handler: Callable[[Any], Any],
+        event: type | str | None = None,
+        *,
+        pattern: str | None = None,
+        where: Callable[[Any], bool] | None = None,
+        replay: bool | int = False,
+    ) -> Subscription:
+        """Subscribe to lifecycle events (typed, wildcard and/or filtered).
+
+        See :class:`taskflow.events.bus.EventBus` for matching and replay
+        semantics. The returned handle is callable, has ``unsubscribe()`` and
+        works as a context manager.
+        """
+        return self.events.subscribe(
+            handler, event, pattern=pattern, where=where, replay=replay
+        )
+
+    def unsubscribe(self, subscription: Subscription | Callable[[], object]) -> None:
+        """Remove a subscription created by :meth:`subscribe`/:meth:`on`."""
+        self.events.unsubscribe(subscription)
 
     # ------------------------------------------------------------------ #
     # Dispatch: enqueue / schedules
