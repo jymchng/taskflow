@@ -42,6 +42,10 @@ from taskflow.persistence.models import (
     WorkerRecord,
 )
 from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.workflow_documents import (
+    dump_workflow_document,
+    load_workflow_document,
+)
 from taskflow.queue.capabilities import QueueCapabilities
 from taskflow.results.protocols import ResultRecord
 from taskflow.serialization.json_serializer import JSONSerializer
@@ -1453,7 +1457,7 @@ class PostgresPersistence(_PGBase):
     ) -> bool:
         status = document.get("status", "running")
         if expected_revision is not None:
-            payload = json.dumps({**document, "revision": expected_revision + 1}, default=str)
+            payload = dump_workflow_document({**document, "revision": expected_revision + 1})
             row = await self._fetchone(
                 """UPDATE tf_workflows SET document_json=%s::jsonb, status=%s,
                    updated_at=(SELECT EXTRACT(EPOCH FROM now()))
@@ -1469,7 +1473,7 @@ class PostgresPersistence(_PGBase):
                    EXCLUDED.document_json, '{revision}',
                    to_jsonb(COALESCE((tf_workflows.document_json->>'revision')::bigint, 0) + 1)),
                status=EXCLUDED.status, updated_at=(SELECT EXTRACT(EPOCH FROM now()))""",
-            (workflow_id, json.dumps({**document, "revision": 1}, default=str), status),
+            (workflow_id, dump_workflow_document({**document, "revision": 1}), status),
         )
         return True
 
@@ -1477,7 +1481,7 @@ class PostgresPersistence(_PGBase):
         row = await self._fetchone(
             "SELECT document_json FROM tf_workflows WHERE id=%s", (workflow_id,)
         )
-        return dict(row["document_json"]) if row else None
+        return load_workflow_document(row["document_json"]) if row else None
 
     async def list_workflows(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0
@@ -1493,7 +1497,7 @@ class PostgresPersistence(_PGBase):
             f"SELECT document_json FROM tf_workflows {where} ORDER BY created_at LIMIT %s OFFSET %s",
             (*params, limit, offset),
         )
-        return Page(items=[dict(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
+        return Page(items=[load_workflow_document(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
 
     # -- outbox ----------------------------------------------------------------------
     async def consume_outbox(

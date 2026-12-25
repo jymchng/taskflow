@@ -47,6 +47,10 @@ from taskflow.persistence.models import (
     WorkerRecord,
 )
 from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.workflow_documents import (
+    dump_workflow_document,
+    load_workflow_document,
+)
 from taskflow.queue.capabilities import QueueCapabilities
 from taskflow.results.protocols import ResultRecord
 from taskflow.serialization.json_serializer import JSONSerializer
@@ -1932,7 +1936,7 @@ class RedisPersistence(_RedisBase):
                 self.key("wf", "status", status),
                 self.key("wf", "status", stored.get("status", status)),
                 raw or "",
-                json.dumps({**document, "revision": revision + 1}, default=str),
+                dump_workflow_document({**document, "revision": revision + 1}),
                 workflow_id,
             )
             if int(saved or 0):
@@ -1940,7 +1944,7 @@ class RedisPersistence(_RedisBase):
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         raw = await self.client.get(self.key("wf", workflow_id))
-        return json.loads(raw) if raw else None
+        return load_workflow_document(raw) if raw else None
 
     async def list_workflows(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0

@@ -682,6 +682,31 @@ async def test_workflow_list_returns_documents(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_documents_keep_value_types(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    value = {
+        "at": datetime(2027, 1, 1, tzinfo=UTC),
+        "pair": (1, [2.0, b"x"]),
+        "whole": (1.0, 1e16),
+        "infinite": float("-inf"),
+    }
+    document = {
+        "id": "wf1", "definition": {"steps": [], "inputs": [value]}, "state": {}, "status": "running",
+    }
+    assert await persistence.save_workflow_state("wf1", document)
+    for revision in (1, 2):  # loaded and saved again
+        loaded = await persistence.get_workflow_state("wf1")
+        [stored] = loaded["definition"]["inputs"]
+        assert repr(sorted(stored.items())) == repr(sorted(value.items()))
+        assert loaded == {**document, "revision": revision}
+        assert (await persistence.list_workflows()).items == [loaded]
+        if iterate := getattr(persistence, "iter_workflows", None):
+            assert [batch async for batch in iterate(("running",))] == [[loaded]]
+        assert await persistence.save_workflow_state("wf1", loaded, expected_revision=revision)
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_result_store(stack):
     _persistence, results, _coord = stack
     await results.connect()

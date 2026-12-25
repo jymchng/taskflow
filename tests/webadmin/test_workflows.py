@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -226,6 +227,27 @@ def test_workflow_invalid_status_and_pagination(client: TestClient) -> None:
 
     assert client.get("/api/workflows", params={"limit": 0}).status_code == 422
     assert client.get("/api/workflows", params={"offset": -1}).status_code == 422
+
+
+def test_workflow_with_values_json_lacks_stays_readable(client: TestClient) -> None:
+    """Bytes, datetimes and the like in a workflow must not break its pages."""
+    document = _running()
+    values = [b"\xff\x00", datetime(2027, 1, 1, tzinfo=UTC), (1, 2), float("inf")]
+    document["definition"]["inputs"] = values
+    document["definition"]["steps"][0]["args"] = values
+    document["state"]["steps"]["charge_payment"]["event_payload"] = {"values": values}
+    document["state"]["steps"]["notify"]["fanout"] = [
+        {"name": f"notify#{n}", "status": "pending", "invocation_id": None, "item": value}
+        for n, value in enumerate(values)
+    ]
+    _seed(client, document)
+    assert client.get("/api/workflows").json()["data"][0]["id"] == "wf_running"
+    detail = client.get("/api/workflows/wf_running")
+    assert detail.status_code == 200, detail.text
+    graph = client.get("/api/workflows/wf_running/graph")
+    assert graph.status_code == 200, graph.text
+    [_, _, notify] = graph.json()["nodes"]
+    assert [member["name"] for member in notify["fanout"]] == [f"notify#{n}" for n in range(4)]
 
 
 def test_workflow_responses_match_on_memory_and_sqlite(client: TestClient, tmp_path: Path) -> None:

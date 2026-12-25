@@ -216,6 +216,10 @@ versions follow [Semantic Versioning](https://semver.org).
   suspended. This also applies to workflows that are already suspended.
 - A workflow step that is being enqueued while the workflow is cancelled or
   fails is now cancelled too, instead of running in a finished workflow.
+- Workflow inputs, step arguments, map items and event payloads keep their types
+  on SQLite, Redis and PostgreSQL. Datetimes, bytes, `Decimal` and `UUID` arrived
+  as strings, tuples as lists. Workflows stored by earlier versions still load,
+  and older instances can work on the same workflows.
 
 ### Performance
 
