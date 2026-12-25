@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
@@ -45,6 +46,13 @@ class ResultStore(Protocol):
         ...
 
     async def delete_result(self, invocation_id: str) -> None: ...
+
+    async def delete_results(self, invocation_ids: Sequence[str]) -> None:
+        """Delete several results at once.
+
+        Optional. Without it ``retention_days`` calls ``delete_result`` for each.
+        """
+        ...
 
     async def purge_expired(self, now: datetime) -> int:
         """Delete results past their expiry; returns count."""

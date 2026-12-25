@@ -34,6 +34,14 @@ export function confirmLeave(): boolean {
   );
 }
 
+/** Step back to the guarded page's entry after a declined Back or Forward. */
+export function returnToGuardedPage(): void {
+  const here = entryIndex();
+  if (!guarded || currentPage() === guarded.page) return;
+  if (guarded.index === undefined || here === undefined) return;
+  window.history.go(guarded.index - here);
+}
+
 /**
  * Back and Forward cannot be cancelled: a declined step is undone with the
  * opposite one, before the router hears of it, so every entry keeps its place.
@@ -60,5 +68,5 @@ window.addEventListener("popstate", (event) => {
     return;
   }
   event.stopImmediatePropagation();
-  window.history.go(index - next);
+  returnToGuardedPage();
 });

@@ -67,6 +67,7 @@ from taskflow.persistence.models import (
 from taskflow.persistence.protocols import InvocationFilter, Page
 from taskflow.results.protocols import ResultRecord
 from taskflow.scheduler.coordinator import ScheduleCoordinator
+from taskflow.scheduler.cron import CronTrigger
 from taskflow.scheduler.declarations import (
     MARKER,
     Declaration,
@@ -230,6 +231,8 @@ class Scheduler:
                     worker_heartbeat_timeout=self.config.worker_heartbeat_timeout,
                     due_index_refresh_interval=self.config.due_index_refresh_interval,
                     default_misfire_policy=self.config.default_misfire_policy,
+                    results=self.results,
+                    retention_days=self._retention_days(),
                 )
                 # Before the first tick, so a changed declaration never fires as it was.
                 await self._sync_declared_schedules()
@@ -298,6 +301,19 @@ class Scheduler:
                 f"queue backend {type(self.queue).__name__} cannot deliver reliably: "
                 f"missing {missing}"
             )
+
+    def _retention_days(self) -> float | None:
+        """``retention_days``, or ``None`` with a warning if the backend cannot do it."""
+        days = self.config.retention_days
+        if days is None or getattr(self.persistence.capabilities(), "retention", False):
+            return days
+        logger.warning(
+            "retention_days=%g has no effect: %s does not declare the retention capability, "
+            "so finished tasks are kept",
+            days,
+            type(self.persistence).__name__,
+        )
+        return None
 
     def _register_builtin_health_checks(self) -> None:
         async def _queue_health() -> dict[str, Any]:
@@ -1067,7 +1083,14 @@ class Scheduler:
         cursor = max(to_utc(now), to_utc(anchor))
         out: list[datetime] = []
         for _ in range(max(1, occurrences)):
-            nxt = built.next_fire_time(after=cursor, anchor=to_utc(anchor), last_fire=record.last_run_at)
+            try:
+                nxt = built.next_fire_time(
+                    after=cursor, anchor=to_utc(anchor), last_fire=record.last_run_at
+                )
+            except ValueError:  # no further run can be computed: show the ones found
+                if not out:
+                    raise
+                break
             if nxt is None:
                 break
             out.append(to_utc(nxt))
@@ -1090,7 +1113,12 @@ class Scheduler:
         cursor = max(to_utc(now), to_utc(anchor))
         out: list[datetime] = []
         for _ in range(max(1, occurrences)):
-            nxt = built.next_fire_time(after=cursor, anchor=to_utc(anchor), last_fire=None)
+            try:
+                nxt = built.next_fire_time(after=cursor, anchor=to_utc(anchor), last_fire=None)
+            except ValueError:
+                if not out:
+                    raise
+                break
             if nxt is None:
                 break
             out.append(to_utc(nxt))
@@ -1177,6 +1205,8 @@ class Scheduler:
             # Its run is stored with it, so the fire is owed even if run_at has
             # passed, before the call or while saving.
             initial = to_utc(trigger.run_at)
+        if initial is None and isinstance(trigger, CronTrigger) and not trigger.whole_minutes:
+            raise ValueError(f"cron expression {trigger.expression!r} has no run left")
         queue_name = spec.queue or self.router.route(task_name, definition=self.registry.get_or_none(task_name))
         return ScheduleRecord(
             id=new_id("sch"),
@@ -1691,7 +1721,13 @@ class Scheduler:
             invocation_id,
             to_status=TaskState.CANCELLED,
             expected_from=frozenset(
-                {TaskState.PENDING, TaskState.SCHEDULED, TaskState.QUEUED, TaskState.RETRYING}
+                {
+                    TaskState.PENDING,
+                    TaskState.SCHEDULED,
+                    TaskState.QUEUED,
+                    TaskState.CLAIMED,  # its worker cannot move it to RUNNING anymore
+                    TaskState.RETRYING,
+                }
             ),
         )
         if cancelled is not None:
@@ -1997,7 +2033,8 @@ class Scheduler:
     async def autoscaling_snapshot(self) -> dict[str, Any]:
         """Infrastructure-neutral autoscaling signals.
 
-        Exposes queue depth, oldest-message age, pending/active/failed
+        Exposes queue depth, oldest-message age (``None`` unless the queue
+        backend measures it; no built-in one does), pending/active/failed
         invocation counts and worker utilization — consumable by any
         autoscaler without coupling taskflow to one (PRD 10.3).
         """
@@ -2140,7 +2177,11 @@ class Scheduler:
         return await self._workflows.cancel(workflow_id)
 
     async def retry_workflow(self, workflow_id: str, *, actor: str = "api") -> bool:
-        """Retry failed workflow nodes without re-running succeeded ones (WF-004)."""
+        """Retry failed workflow nodes without re-running succeeded ones (WF-004).
+
+        Raises :class:`ConfigurationError` when ``retention_days`` has deleted a
+        succeeded step: its result, which later steps may need, is gone.
+        """
         retried = await self._workflows.retry(workflow_id)
         if retried:
             await self._audit("workflow.retry", "workflow", workflow_id, actor=actor)

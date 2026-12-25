@@ -106,6 +106,11 @@ backend is first-class: implement the protocol, pass the suite, ship it.
   status, or none if the transition is refused. Without it a crash can leave a
   failed task without a dead letter, and a cancel can be undone while a retry is
   submitted or a one-off run fires.
+- **Retention**: declare `retention=True` only if you implement
+  `delete_finished_invocations(before, limit, cursor)` as described in
+  `persistence/protocols.py`: it checks the state in the same atomic operation
+  that deletes. Without it `retention_days` has no effect, and the scheduler logs
+  a warning when it starts.
 - **One-offs**: implement `save_scheduled_invocation(invocation, schedule)` so
   that both records are stored or neither. It is optional: without it, or if a
   subclass of a built-in backend overrides only `save_invocation` or

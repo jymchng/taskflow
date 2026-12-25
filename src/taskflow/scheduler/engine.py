@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import heapq
 import logging
+import random
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable
-from datetime import datetime
+from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import datetime, timedelta
 from typing import Any
 
 from taskflow._utils import new_id, to_utc, utcnow
@@ -39,6 +41,7 @@ from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import Headers, TaskMessage
 from taskflow.core.states import ScheduleStatus, TaskState
 from taskflow.events.events import ScheduleFired, WorkerLost
+from taskflow.exceptions import TaskflowError
 from taskflow.persistence.protocols import InvocationFilter
 from taskflow.scheduler.event_trigger import event_type_matches
 from taskflow.scheduler.misfires import MisfirePolicy, resolve_misfires
@@ -61,8 +64,24 @@ _OVERLAP_ACTIVE = frozenset({
 # Page size when the due index is built from the persistence layer.
 _DUE_INDEX_PAGE = 500
 
+# How often finished tasks are looked through for ``retention_days``, how many are
+# examined per backend call, and the pause between two calls, in seconds.
+_RETENTION_INTERVAL = 3600.0
+_RETENTION_BATCH = 200
+_RETENTION_PAUSE = 0.05
+
 # How often a claim is released anew when edits keep changing its schedule.
 _RELEASE_ATTEMPTS = 5
+
+# Attempts to count one event's run. Losing one means another event was counted
+# or the schedule was edited, so running out means the backend is broken.
+_COUNT_ATTEMPTS = 100
+
+# How long one event may hold its schedule's lock: ample for a slow store, since
+# a second run can start once it expires. Others wait longer than that, so a
+# lock left by a crashed process delays them but does not drop their events.
+_EVENT_LOCK_SECONDS = 30.0
+_EVENT_LOCK_WAIT_SECONDS = 2 * _EVENT_LOCK_SECONDS
 
 
 class SchedulerEngine:
@@ -90,6 +109,8 @@ class SchedulerEngine:
         event_schedule_refresh_interval: float = 5.0,
         due_index_refresh_interval: float = 5.0,
         default_misfire_policy: MisfirePolicy | str = MisfirePolicy.FIRE_ONCE,
+        results: Any | None = None,
+        retention_days: float | None = None,
     ) -> None:
         if tick_interval <= 0:
             raise ValueError("tick_interval must be positive")
@@ -116,7 +137,10 @@ class SchedulerEngine:
         self._event_refresh_interval = event_schedule_refresh_interval
         self._due_refresh_interval = due_index_refresh_interval
         self._default_policy = MisfirePolicy(default_misfire_policy)
+        self._results = results
+        self._retention_days = retention_days
         self._task: asyncio.Task[None] | None = None
+        self._retention_task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         # Due-schedule index (SCH-011): a min-heap of (due epoch, schedule id)
         # mirroring persisted ACTIVE schedules. _due_times is the live view;
@@ -171,6 +195,10 @@ class SchedulerEngine:
             return
         self._stop.clear()
         self._task = asyncio.create_task(self._run(), name="taskflow-scheduler-engine")
+        if self._retention_days is not None:
+            self._retention_task = asyncio.create_task(
+                self._run_retention(), name="taskflow-scheduler-retention"
+            )
 
     async def stop(self) -> None:
         self._stop.set()
@@ -178,6 +206,11 @@ class SchedulerEngine:
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(self._task), timeout=10.0)
             self._task = None
+        if self._retention_task is not None:
+            # It ends between two batches; one that hangs is cancelled.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._retention_task, timeout=10.0)
+            self._retention_task = None
         with contextlib.suppress(Exception):
             await self._coordinator.shutdown()
 
@@ -576,20 +609,31 @@ class SchedulerEngine:
 
         run_count = schedule.run_count + len(fires)
         next_run = decision.next_after
-        if next_run is None:
+        if next_run is None and decision.error is None:
             next_run = trigger.next_fire_time(after=now, anchor=anchor_utc, last_fire=last_fire)
-        status = _status_after(schedule, run_count, next_run)
+        # Without a computable next run it can neither go on nor count as completed.
+        stuck_at = now if decision.error is not None else None
+        status = _status_after(schedule, run_count, next_run, stuck_at=stuck_at)
+        if status is ScheduleStatus.PAUSED:
+            logger.error(
+                "schedule %s is paused: its next run cannot be computed. "
+                "Change its trigger, or resume it later",
+                schedule.id,
+                exc_info=decision.error,
+            )
 
         released = await self._coordinator.release(
             schedule.id,
-            next_run_at=next_run or now,
+            next_run_at=next_run or (last_fire if stuck_at and last_fire else now),
             run_count=run_count,
             last_run_at=last_fire or now,
             status=status,
             expected_revision=claimed_revision,
         )
         if not released:
-            settled = await self._release_edited(schedule, len(fires), last_fire or now, next_run)
+            settled = await self._release_edited(
+                schedule, len(fires), last_fire or now, next_run, stuck_at=stuck_at
+            )
             if settled is not None:
                 released = True
                 next_run, status = settled
@@ -629,7 +673,8 @@ class SchedulerEngine:
             )
 
     async def _release_edited(
-        self, schedule: Any, fired: int, last_run_at: datetime, next_run: datetime | None
+        self, schedule: Any, fired: int, last_run_at: datetime, next_run: datetime | None,
+        *, stuck_at: datetime | None = None,
     ) -> tuple[datetime | None, ScheduleStatus | None] | None:
         """Add our progress to a schedule that was edited while it fired.
 
@@ -643,9 +688,12 @@ class SchedulerEngine:
             if current is None or current.status is not ScheduleStatus.ACTIVE:
                 return None
             # An edit of the timing already computed the next fire.
-            upcoming = next_run if _same_timing(current, schedule) else current.next_run_at
+            same_timing = _same_timing(current, schedule)
+            upcoming = next_run if same_timing else current.next_run_at
             run_count = current.run_count + fired
-            status = _status_after(current, run_count, upcoming)
+            status = _status_after(
+                current, run_count, upcoming, stuck_at=stuck_at if same_timing else None
+            )
             if await self._coordinator.release(
                 schedule.id,
                 next_run_at=upcoming or last_run_at,
@@ -702,8 +750,9 @@ class SchedulerEngine:
 
         Returns "dispatch" | "defer" | "skip".
         """
+        # Active runs only: a schedule's finished ones grow without limit.
         page = await self._persistence.list_invocations(
-            InvocationFilter(schedule_id=schedule.id), limit=50
+            InvocationFilter(schedule_id=schedule.id, statuses=tuple(_OVERLAP_ACTIVE)), limit=50
         )
         active = [inv for inv in page.items if inv.status in _OVERLAP_ACTIVE]
         policy = (policy_value or "allow").lower()
@@ -729,7 +778,21 @@ class SchedulerEngine:
     async def _refresh_event_schedules(self) -> None:
         """Refresh the cache of event-triggered schedules (they are never
         time-claimed; the event stream drives them)."""
-        page = await self._persistence.list_schedules(status=ScheduleStatus.ACTIVE, limit=500)
+        size = _DUE_INDEX_PAGE
+        page = await self._persistence.list_schedules(status=ScheduleStatus.ACTIVE, limit=size)
+        if page.total > size:
+            # Without a due time they are listed last, so many timed schedules need
+            # not be read. A schedule with a due time among the last ones shows that
+            # none is missing. The larger limit allows for ones saved meanwhile.
+            total = page.total
+            page = await self._persistence.list_schedules(
+                status=ScheduleStatus.ACTIVE, limit=2 * size, offset=total - size
+            )
+            if all(record.next_run_at is None for record in page.items):
+                # One read, not further pages: these have no order among themselves.
+                page = await self._persistence.list_schedules(
+                    status=ScheduleStatus.ACTIVE, limit=total + size
+                )
         found: dict[str, tuple[str, Any]] = {}
         for record in page.items:
             if (record.trigger or {}).get("type") == "event":
@@ -746,40 +809,63 @@ class SchedulerEngine:
         event dispatch (schedules follow their overlap/misfire settings).
         """
         fired = 0
-        for schedule_id, (pattern, _record) in list(self._event_schedules.items()):
+        for schedule_id, (pattern, record) in list(self._event_schedules.items()):
             if not event_type_matches(pattern, event_type):
                 continue
-            fresh = await self._persistence.get_schedule(schedule_id)
-            if fresh is None or fresh.status is not ScheduleStatus.ACTIVE:
-                continue
             try:
-                await self._fire_event_schedule(fresh)
-                fired += 1
+                async with self._event_lock(record):
+                    fired += await self._fire_event_schedule(schedule_id)
             except Exception:
                 logger.exception("event-triggered schedule %s failed to fire", schedule_id)
         return fired
 
-    async def _fire_event_schedule(self, schedule: Any) -> None:
-        now = await self._now()
-        fire_time = now
-        claimed_revision = schedule.revision
+    @contextlib.asynccontextmanager
+    async def _event_lock(self, schedule: Any) -> AsyncIterator[None]:
+        """Handle one event at a time when the overlap policy looks for active runs.
+
+        A timed fire has its claim for this: without it, simultaneous events
+        would all find no active run.
+        """
+        coordination = getattr(self._coordinator, "_coordination", None)
+        if coordination is None or schedule.overlap_policy in (None, "", "allow"):
+            yield
+            return
+        key = f"taskflow:schedule:{schedule.id}:event"
+        owner = new_id("evt")
+        deadline = time.monotonic() + _EVENT_LOCK_WAIT_SECONDS
+        attempt = 0
+        while True:
+            token = await coordination.acquire_lock(
+                key, owner=owner, ttl=_EVENT_LOCK_SECONDS, now=await self._now()
+            )
+            if token is not None:
+                break
+            if time.monotonic() > deadline:
+                raise TaskflowError(f"schedule {schedule.id} is still locked by other events")
+            await _back_off(attempt)
+            attempt += 1
+        try:
+            yield
+        finally:
+            try:
+                await coordination.release_lock(key, owner=owner, fence=token.fence)
+            except Exception:
+                logger.warning("the event lock of schedule %s was not released", schedule.id)
+
+    async def _fire_event_schedule(self, schedule_id: str) -> bool:
+        """Dispatch one run for an event; ``False`` when the schedule is not to fire.
+
+        No claim orders simultaneous events, so each run is counted before it is
+        dispatched: ``max_runs`` is never exceeded, and a run whose dispatch
+        fails stays counted.
+        """
+        schedule = await self._count_event_run(schedule_id)
+        if schedule is None:
+            return False
+        fire_time = schedule.last_run_at
         invocation, message = await self._build_fire(schedule, fire_time, None)
         await self._submit(invocation, message)
         self.fires_dispatched += 1
-        run_count = schedule.run_count + 1
-        released = await self._coordinator.release(
-            schedule.id,
-            next_run_at=None,  # event schedules stay event-driven, never time-claimed
-            run_count=run_count,
-            last_run_at=fire_time,
-            status=None,
-            expected_revision=claimed_revision,
-        )
-        if not released:
-            self.stale_revisions += 1
-            self.skipped_by_reason["stale_revision"] += 1
-        # Event schedules have no due time; they are never time-claimed.
-        self._due_remove(schedule.id)
         if self._events is not None:
             self._events.emit(
                 ScheduleFired(
@@ -789,6 +875,47 @@ class SchedulerEngine:
                     invocation_id=invocation.id,
                 )
             )
+        return True
+
+    async def _count_event_run(self, schedule_id: str) -> Any | None:
+        """Add a run to an active event schedule; ``None`` when it may not run.
+
+        Also completes the schedule when it reaches its last run or is past it.
+        """
+        for attempt in range(_COUNT_ATTEMPTS):
+            now = await self._now()
+            stored = await self._persistence.get_schedule(schedule_id)
+            revision = stored.revision if stored is not None else 0
+            if stored is None or stored.status is not ScheduleStatus.ACTIVE:
+                return None
+            if stored.start_at is not None and now < to_utc(stored.start_at):
+                return None
+            limit = stored.max_runs
+            counted = dataclasses.replace(stored)  # the memory backend returns its own record
+            ended = stored.end_at is not None and now > to_utc(stored.end_at)
+            may_run = not ended and (limit is None or stored.run_count < limit)
+            if may_run and stored.overlap_policy not in (None, "", "allow"):
+                action = await self._resolve_overlap(stored, policy_value=stored.overlap_policy)
+                if action == "skip":
+                    self.overlap_skips += 1
+                    self.skipped_by_reason[f"overlap:{stored.overlap_policy}"] += 1
+                    return None
+            if may_run:
+                counted.run_count += 1
+                counted.last_run_at = max(now, stored.last_run_at or now)
+            if ended or (limit is not None and counted.run_count >= limit):
+                counted.status = ScheduleStatus.COMPLETED
+            if await self._save_unchanged(counted, revision):
+                return counted if may_run else None
+            await _back_off(attempt)
+        raise TaskflowError(f"schedule {schedule_id} could not be saved: too many conflicts")
+
+    async def _save_unchanged(self, record: Any, revision: int) -> bool:
+        save = getattr(self._persistence, "compare_and_save_schedule", None)
+        if save is not None:
+            return bool(await save(record, expected_revision=revision))
+        await self._persistence.save_schedule(record)  # third-party backend: not atomic
+        return True
 
     async def preview_schedule(self, schedule: Any, *, occurrences: int = 5) -> list[datetime]:
         """Compute upcoming fire times for a schedule without dispatching (SCH-009)."""
@@ -887,6 +1014,56 @@ class SchedulerEngine:
         except Exception:
             logger.exception("lost worker detection failed; continuing")
 
+    async def _run_retention(self) -> None:
+        """Own task, so that a long pass never delays a tick."""
+        while not self._stop.is_set():
+            try:
+                await self.delete_finished()
+            except Exception:
+                logger.exception("deleting finished tasks failed; continuing in the next pass")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=_RETENTION_INTERVAL)
+
+    async def delete_finished(self) -> int:
+        """Delete tasks that finished more than ``retention_days`` ago; returns how many.
+
+        One pass over all tasks in small batches. Several schedulers may do this at
+        once: each task is deleted by one of them.
+        """
+        if self._retention_days is None:
+            return 0
+        before = await self._now() - timedelta(days=self._retention_days)
+        deleted = 0
+        cursor: str | None = None
+        try:
+            while not self._stop.is_set():
+                ids, cursor = await self._persistence.delete_finished_invocations(
+                    before=before, limit=_RETENTION_BATCH, cursor=cursor
+                )
+                deleted += len(ids)
+                if ids:
+                    await self._delete_results(ids)
+                if cursor is None:
+                    break
+                await asyncio.sleep(_RETENTION_PAUSE)
+        finally:
+            if deleted:
+                logger.info(
+                    "deleted %d task(s) that finished more than %g day(s) ago",
+                    deleted,
+                    self._retention_days,
+                )
+        return deleted
+
+    async def _delete_results(self, invocation_ids: list[str]) -> None:
+        """The results may live in a store of their own."""
+        delete_many = getattr(self._results, "delete_results", None)
+        if delete_many is not None:
+            await delete_many(invocation_ids)
+        elif self._results is not None:
+            for invocation_id in invocation_ids:
+                await self._results.delete_result(invocation_id)
+
     async def _run_cleanup(self, now: datetime) -> None:
         try:
             await self._persistence.cleanup(now=now)
@@ -903,10 +1080,20 @@ class SchedulerEngine:
                 logger.exception("workflow recovery failed; continuing")
 
 
+async def _back_off(attempt: int) -> None:
+    await asyncio.sleep(random.uniform(0.0, min(0.1, 0.001 * 2 ** min(attempt, 7))))
+
+
 def _status_after(
-    schedule: Any, run_count: int, next_run: datetime | None
+    schedule: Any, run_count: int, next_run: datetime | None, *, stuck_at: datetime | None = None
 ) -> ScheduleStatus | None:
-    """``COMPLETED`` when *schedule* has no further runs, else ``None`` (unchanged)."""
+    """``COMPLETED`` when *schedule* has no further runs, else ``None`` (unchanged).
+
+    With *stuck_at*, the next run could not be computed at that time: ``PAUSED``,
+    unless the schedule is over anyway.
+    """
+    if stuck_at is not None:
+        return _status_after(schedule, run_count, stuck_at) or ScheduleStatus.PAUSED
     if (
         next_run is None
         or (schedule.max_runs is not None and run_count >= schedule.max_runs)

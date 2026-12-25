@@ -6,6 +6,7 @@ which is a bearer-style secret: anyone holding it can post to the channel.
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -31,8 +32,8 @@ _MAX_CONTENT = 2000
 def _urllib_post(
     url: str, data: bytes, headers: dict[str, str], timeout: float
 ) -> tuple[int, str]:
-    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
+        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
@@ -44,6 +45,9 @@ def _urllib_post(
         raise NotificationError(f"discord webhook unreachable: {exc.reason}") from exc
     except OSError as exc:
         raise NotificationError(f"discord webhook failed: {exc}") from exc
+    except (ValueError, http.client.InvalidURL):
+        # These errors quote the URL, which contains the secret.
+        raise NotificationError("the discord webhook URL is not valid") from None
 
 
 class DiscordNotifier:
@@ -75,7 +79,11 @@ class DiscordNotifier:
 
     def _payload(self, message: Notification) -> dict[str, Any]:
         content = f"**{message.title}**\n{message.body}"
-        payload: dict[str, Any] = {"content": content[:_MAX_CONTENT]}
+        payload: dict[str, Any] = {
+            "content": content[:_MAX_CONTENT],
+            # Error texts may contain "@everyone"; show it, but notify nobody.
+            "allowed_mentions": {"parse": []},
+        }
         if self._username:
             payload["username"] = self._username
         return payload

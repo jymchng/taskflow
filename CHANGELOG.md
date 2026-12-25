@@ -8,6 +8,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- `SchedulerConfig.retention_days` (`TASKFLOW_RETENTION_DAYS`) permanently deletes
+  tasks, with their attempts, results and checkpoints, that many days after they
+  finished. Off by default. Tasks that an unresolved dead letter, an unfinished
+  workflow, a one-off schedule or an idempotency key still needs are kept. Custom
+  persistence backends need the new `retention` capability. See
+  `docs/guides/reliability.md`.
 - Web console: run, schedule and submission details show why stored task
   arguments can't be read (`arguments_error`) and what to do about it.
 - Web console: `/workflows` lists workflow executions with a status filter and
@@ -39,6 +45,8 @@ versions follow [Semantic Versioning](https://semver.org).
   message, unchanged). Custom signatures may return any object; values are
   coerced to strings and long ones hashed so headers stay bounded. See
   `docs/guides/advanced-reliability.md`.
+- Web console: a request body far above `payload_max_bytes` gets a
+  `413 payload_too_large` before it is read to the end.
 
 ### Changed
 
@@ -58,6 +66,13 @@ versions follow [Semantic Versioning](https://semver.org).
   under Settings once. See `docs/web-console.md`.
 - Web console: starting without a token on an address others can reach, such as
   `0.0.0.0` in the Docker image, logs a warning.
+- Redis: lists of invocations, events, dead letters and schedules are read in
+  pipelines instead of one round trip per stored record. A page of 100,000
+  invocations took 100,002 round trips and now takes 3 without a filter.
+- The check behind `overlap_policy` asks for unfinished runs only, through the
+  new `InvocationFilter.statuses`. It no longer slows down with finished tasks,
+  and it sees an active run even when 50 newer ones have finished; the policy
+  was ignored then. Custom backends that ignore `statuses` work as before.
 - Starting a workflow takes one write transaction less: its first save already
   contains the first steps' reservations. If the process dies right after that
   save, recovery enqueues the steps once the 60-second reservation has expired.
@@ -73,6 +88,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- PostgreSQL: a coordination lock or `token_bucket` rate limit that several processes
+  use for the first time at the same moment works. All of them got the lock, so with
+  `scheduler_leader_lock` several schedulers led until the next tick, and each could
+  take the full capacity of the bucket.
 - Redis: queue counts (`taskflow queue inspect`, `queue_depth` in the console) are
   read as one snapshot. A message on its way back from an expired lease could be in
   none of them, so a queue that held work looked empty, for example to an autoscaler.
@@ -81,12 +100,33 @@ versions follow [Semantic Versioning](https://semver.org).
   runs in another process or was just finishing, although nothing stopped it.
   They now report that it was not cancelled, and why. `cancel()` also reaches a
   running task on its sixth or later attempt.
+- Composite triggers: a long exclusion, such as twelve days of a schedule that
+  runs every minute, no longer ends the schedule for good. If the next run really
+  cannot be found, the schedule is paused with an error in the log.
+- A cron or calendar member of a composite trigger keeps its timezone when it is
+  given as a `ZoneInfo`. It ran in UTC, so **its fire times change** once the
+  schedule is stored again. A `tzinfo` without a name now raises `ValueError`.
+- Calendar rules with explicit dates more than five years ahead run; before,
+  the schedule stayed active without a next run.
+- The last run of a cron expression with a year field is no longer lost, nor is
+  any due run whose trigger fails to compute the run after it.
+- Event-triggered schedules (`@schedule(on_event=...)`) stop at `max_runs` and keep
+  `run_count` and `last_run_at` right, also with simultaneous events and several
+  schedulers. They ran on every event, and SQLite and PostgreSQL logged "failed to
+  fire" for runs that were dispatched. They also respect `start_at`, `end_at` and
+  `overlap_policy`, and are found among more than 500 active schedules.
+  `overlap_policy="queue"` with `on_event` now raises `ConfigurationError`.
+- PostgreSQL: two processes that take the same new coordination lock at once can
+  no longer both get it.
 - Resuming a schedule no longer skips its next run: each pause and resume of a
   daily 09:00 schedule moved it one more day ahead. The same happened on
   `reschedule()`, where a new trigger also started only after the next run of the
   old one. Resuming no longer overwrites a concurrent change or repeats a run,
   drops a due run of a schedule that is already active, or runs a schedule once
   more after its `end_at`.
+- Cancelling a task that a worker has claimed but not started, for example while it
+  waits for a concurrency slot, cancels it from any process. It was reported as
+  cancelled and ran all the same.
 - A `sliding_window` rate limit lets waiting tasks run once the window has room.
   Their own polls counted as events, so at a short window none ever ran and each
   failed with `RateLimitExceededError` after `rate_wait_timeout`. On PostgreSQL,
@@ -100,6 +140,10 @@ versions follow [Semantic Versioning](https://semver.org).
 - `Scheduler.stop(grace=...)` returns although an async task suppresses
   cancellation. It waited for that task without a limit, so the backends were
   never closed. It now waits up to 5 seconds after cancelling, as the worker does.
+- `Worker.stop()` returns only once the worker has stopped claiming. A poll in
+  progress could still claim a message after it. A result that is being saved
+  when `drain_grace` ends gets up to 5 more seconds; the save was interrupted,
+  which left the task `succeeded` without a result.
 - SQLite: blocking synchronous tasks no longer hold up the store. They shared a
   small thread pool (8 threads on 4 CPUs) with it, so when they filled it, leases
   were not renewed and a stopping worker could not hand its tasks back.
@@ -162,6 +206,10 @@ versions follow [Semantic Versioning](https://semver.org).
   arguments. It now hides workflow inputs, mapped items and event payloads, and
   the arguments of steps and compensations like `taskflow dead-letter inspect`.
   `Scheduler.get_workflow` still returns the stored values.
+- Web console: when the API refuses to create or edit a schedule or to submit a
+  task, the error scrolls into view and gets keyboard focus. It appeared above
+  the form, often off screen. Its "Open Settings" link is readable in the light
+  theme.
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the

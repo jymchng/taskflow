@@ -148,6 +148,8 @@ class CalendarTrigger:
         A local time skipped by a clock change runs later than the times that
         follow it, possibly past midnight. So instants are compared, not local
         times, and the days before and after the match are included.
+
+        Rules are searched for about five years; explicit ``dates`` have no limit.
         """
         moment = to_utc(after)
         day = after.astimezone(self._tz).date() - timedelta(days=1)
@@ -163,6 +165,10 @@ class CalendarTrigger:
                 return min(found, key=to_utc)
             earliest = min(found, key=to_utc, default=None)
             day += timedelta(days=1)
+        if earliest is None:  # explicit dates need no search, however far ahead
+            for day in sorted({d for d in self.rule.dates if d >= day}):
+                if self.rule.matches_date(day) and (times := self.rule.times_for(day)):
+                    return datetime.combine(day, times[0]).replace(tzinfo=self._tz)
         return earliest
 
     def next_fire_time(
