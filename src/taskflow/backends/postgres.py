@@ -55,6 +55,7 @@ from taskflow.persistence.workflow_documents import (
 )
 from taskflow.queue.capabilities import QueueCapabilities
 from taskflow.results.protocols import ResultRecord
+from taskflow.secrets import redact_url
 from taskflow.serialization.json_serializer import JSONSerializer
 
 __all__ = [
@@ -387,7 +388,9 @@ class _PGBase:
         try:
             await pool.open(wait=True, timeout=15.0)
         except Exception as exc:
-            raise BackendUnavailableError(f"cannot reach PostgreSQL at {self._dsn}: {exc}") from exc
+            raise BackendUnavailableError(
+                f"cannot reach PostgreSQL at {redact_url(self._dsn)}: {exc}"
+            ) from exc
         self._pool = pool
         return pool
 

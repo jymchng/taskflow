@@ -177,3 +177,18 @@ async def test_cli_shows_unreadable_records(tmp_path, class_missing, capsys):
         shown = json.loads(capsys.readouterr().out)
         entry = shown if isinstance(shown, dict) else shown[0]
         assert "tests.fixtures.typed_args.Color" in entry["arguments_error"]
+
+
+async def test_untrusted_dict_with_a_type_tag_reaches_the_task_as_data(
+    scheduler, monkeypatch
+) -> None:
+    called: list[object] = []
+    monkeypatch.setattr(typed_args, "on_call", called.append, raising=False)
+    body = {"__tf": "enum", "cls": "tests.fixtures.typed_args.on_call", "v": "x"}
+    await scheduler.start()
+    # The datetime makes Redis keep its typed copy of the arguments too.
+    handle = await scheduler.enqueue(paint, body, WHEN, body=body, when=WHEN)
+    record = await scheduler.persistence.get_invocation(handle.id)
+    assert (record.args, record.kwargs) == ((body, WHEN), {"body": body, "when": WHEN})
+    assert called == []
+    await scheduler.stop()

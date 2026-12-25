@@ -1011,9 +1011,9 @@ async def test_concurrent_callers_fill_a_lease_set_to_its_limit(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()
 
-    async def try_add(member: str, ttl: float = 3600) -> bool:
+    async def try_add(member: str) -> bool:
         now = await coordination.now()
-        return await coordination.lease_set_try_add("s", member, limit=3, ttl=ttl, now=now)
+        return await coordination.lease_set_try_add("s", member, limit=3, ttl=3600, now=now)
 
     # Nobody stands aside: exactly the free places are taken, at the first try.
     added = await asyncio.gather(*(try_add(f"e{i}") for i in range(12)))
@@ -1023,9 +1023,10 @@ async def test_concurrent_callers_fill_a_lease_set_to_its_limit(stack):
     assert await coordination.lease_set_count("s", now=await coordination.now()) == 3
     await coordination.lease_set_remove("s", holder)
     assert not await try_add(f"e{added.index(True, added.index(True) + 1)}")  # already in
-    assert await try_add("next", ttl=0.05)
+    assert await try_add("next")
     assert not await try_add("too-many")
-    await asyncio.sleep(0.1)
+    # Ends the lease at once; a short one could be over before the call above.
+    await coordination.lease_set_renew([("s", "next")], ttl=-1, now=await coordination.now())
     assert await try_add("after-expiry")
 
 

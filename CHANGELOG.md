@@ -6,10 +6,7 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
-## [0.4.0] - unreleased
-
-<!-- Release checklist: set the date here and in docs/RELEASES.md. A late entry goes
-under the area it belongs to; describe the change from 0.3.0, not from `main`. -->
+## [0.4.0] - 2026-12-25
 
 Web console, remote submission, notifications and an installer, and many fixes for
 lost, stuck and repeated tasks. **Not strictly additive**: read
@@ -31,7 +28,32 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
 - **Custom persistence backends must implement** `expected_revision` and the return
   value of `save_workflow_state()`; see Custom backends below.
 
-<!-- ### Security goes here: two entries to come. -->
+### Security
+
+- **Code execution through task arguments (SQLite).** A dict in the arguments of a task
+  or schedule could contain a `__tf` key and so call any importable function when the
+  record was loaded. If you pass data from outside as arguments, such as a parsed JSON
+  body, upgrade now. Such a dict is now stored and returned as data, and stored type
+  tags can only build enums, dataclasses and pydantic models. PostgreSQL was affected
+  only with your own connection pool that uses `dict_row`. With an import allow list
+  configured, task results had the same problem.
+- **Redis and PostgreSQL passwords in reports and errors.** `scheduler.health()` returned
+  the Redis URL with its password, and the "cannot reach" errors of both backends
+  contained theirs. They now show `***`. Change passwords that a health endpoint or your
+  logs may have exposed.
+- **Sensitive arguments are hidden everywhere they are shown.** `AdminAPI.inspect_task`
+  hid only strings passed by keyword. `AdminAPI.list_tasks`, `list_schedules` and
+  `list_dead_letters`, `Scheduler.export_dead_letters`, and `taskflow dead-letter
+  inspect` and `export` hid nothing. All of them now show arguments declared in
+  `sensitive_args`, or named like a password or token, as `***`, whatever their type and
+  however they were passed.
+  - **Exports contain `***`** and cannot be used to restore arguments.
+  - If a task is not registered in the process, all its arguments show as `***`. On the
+    command line, name the module that defines it with the new `--app` option.
+  - `taskflow workflow inspect` works the same for steps and compensations. It always
+    hides workflow inputs, mapped items and event payloads.
+  - `Scheduler.list_tasks`, `get_task`, `list_dead_letters` and `get_workflow` still
+    return the stored values.
 
 ### Added
 

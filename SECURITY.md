@@ -91,7 +91,9 @@ similar — and only then call `AdminAPI` with a principal derived from it.
 - `SecretRef` persists only a reference (for example `env:REPORT_API_KEY`) and
   renders as `***`; resolution is the application's responsibility.
 - `sensitive_args=` on tasks and `redact_mapping` (declared keys plus
-  heuristics) redact inspection output and logs.
+  heuristics) redact inspection output and logs, whether an argument was passed
+  by name or by position. `AdminAPI` and dead-letter exports hide all arguments
+  of a task that is not registered in their process.
 - **Redaction is display-time, not encryption.** Arguments are stored in the
   backend unless you pass a `SecretRef`. Protect the backend itself.
 - The default serializer is JSON with typed tags and allow-listed

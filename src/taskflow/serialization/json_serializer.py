@@ -5,9 +5,12 @@ Design rules (see docs/architecture/serialization.md):
 * Plain JSON types pass through unchanged.
 * Non-JSON-native values are tagged ``{"__tf": "<tag>", ...}`` so decoding is
   unambiguous and round-trips are lossless for supported types.
+* A dict of the caller's that has a ``__tf`` key itself is stored under the
+  ``dict`` tag, so data from outside is never decoded as a type tag.
 * Class reconstruction (enums, dataclasses, pydantic models) requires the
   defining module to be allow-listed; this prevents arbitrary imports from
-  untrusted payloads.
+  untrusted payloads. A tag only builds a class of its own kind and never calls
+  anything else its path names.
 * Unknown tags, oversized nesting and malformed payloads raise
   ``DeserializationError`` instead of failing silently.
 """
@@ -99,7 +102,9 @@ class JSONSerializer:
                 obj = getattr(obj, attr)
         except (ImportError, AttributeError, ValueError) as exc:
             raise DeserializationError(f"cannot import {path!r} for {tag} tag: {exc}") from exc
-        return obj  # type: ignore[return-value]
+        if not isinstance(obj, type) or not _is_kind(obj, tag):
+            raise DeserializationError(f"{path!r} is not a class the {tag} tag can build")
+        return obj
 
     def deserialize(self, payload: bytes) -> Any:
         if isinstance(payload, str):
@@ -108,7 +113,7 @@ class JSONSerializer:
             raise DeserializationError(f"expected bytes payload, got {type(payload).__name__}")
         try:
             raw = json.loads(payload)
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:  # ValueError covers bad UTF-8
             raise DeserializationError(f"invalid JSON payload: {exc}") from exc
         return _decode(raw, self)
 
@@ -156,7 +161,7 @@ def _encode(value: Any, *, depth: int, max_depth: int) -> Any:
                     continue
                 encoded_dict = dict(value)
             encoded_dict[key] = _encode(item, depth=depth + 1, max_depth=max_depth)
-        return value if encoded_dict is None else encoded_dict
+        return _untagged(value if encoded_dict is None else encoded_dict)
     if kind is list:
         encoded_list: list[Any] | None = None
         for index, item in enumerate(value):
@@ -192,7 +197,7 @@ def _encode(value: Any, *, depth: int, max_depth: int) -> Any:
                     f"dict keys must be strings for JSON serialization, got {type(key).__name__}"
                 )
             encoded[key] = _encode(item, depth=depth + 1, max_depth=max_depth)
-        return encoded
+        return _untagged(encoded)
     if isinstance(value, tuple):
         return {_TAG: "tuple", "v": [_encode(i, depth=depth + 1, max_depth=max_depth) for i in value]}
     if isinstance(value, (set, frozenset)):
@@ -237,6 +242,13 @@ def _encode(value: Any, *, depth: int, max_depth: int) -> Any:
     )
 
 
+def _untagged(encoded: dict[Any, Any]) -> dict[Any, Any]:
+    """Mark a caller's dict that would otherwise be decoded as a type tag."""
+    if encoded.get(_TAG) is None:
+        return encoded
+    return {_TAG: "dict", "v": encoded}
+
+
 def _needs_encode(value: Any) -> bool:
     """Whether ``value`` could be transformed by :func:`_encode`.
 
@@ -254,6 +266,15 @@ def _needs_encode(value: Any) -> bool:
 def _looks_like_pydantic(value: Any) -> bool:
     cls = type(value)
     return hasattr(value, "model_dump") and hasattr(cls, "model_validate") and dataclasses.is_dataclass(cls) is False
+
+
+def _is_kind(cls: type, tag: str) -> bool:
+    """Whether :func:`_encode` writes instances of *cls* under *tag*."""
+    if tag == "enum":
+        return issubclass(cls, Enum)
+    if tag == "dataclass":
+        return dataclasses.is_dataclass(cls)
+    return hasattr(cls, "model_validate") and hasattr(cls, "model_dump")
 
 
 def _class_path(cls: type) -> str:
@@ -303,7 +324,7 @@ def _decode_tagged(
     if lenient:
         # Containers keep their readable items; anything else is all or nothing,
         # so a class is never built around a stand-in.
-        inner = tag in ("tuple", "set", "frozenset")
+        inner = tag in ("tuple", "dict", "set", "frozenset")
         try:
             return _decode_tagged_value(tag, value, serializer, depth=depth, lenient=inner)
         except Exception as exc:  # importing or building a class can raise anything
@@ -326,6 +347,11 @@ def _decode_tagged_value(
 ) -> Any:
     if tag == "tuple":
         return tuple(_decode(item, serializer, depth=depth, lenient=lenient) for item in value["v"])
+    if tag == "dict":
+        return {
+            key: _decode(item, serializer, depth=depth, lenient=lenient)
+            for key, item in value["v"].items()
+        }
     if tag == "set":
         return {_decode(item, serializer, depth=depth, lenient=lenient) for item in value["v"]}
     if tag == "frozenset":

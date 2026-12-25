@@ -197,7 +197,7 @@ taskflow queue purge default
 ```bash
 taskflow workflow list --status running
 taskflow workflow inspect WORKFLOW_ID
-taskflow workflow graph WORKFLOW_ID          # ASCII DAG; --json for the raw document
+taskflow workflow graph WORKFLOW_ID          # ASCII DAG; --json for nodes and edges
 taskflow workflow cancel WORKFLOW_ID
 taskflow workflow retry WORKFLOW_ID --app myapp.tasks
 ```
@@ -205,6 +205,10 @@ taskflow workflow retry WORKFLOW_ID --app myapp.tasks
 `workflow retry` enqueues the failed steps again, so it needs `--app`, the
 module that defines their tasks. Without it the command exits `1` and leaves
 the workflow as it was.
+
+`workflow inspect` shows workflow inputs, mapped items and event payloads as `***`.
+Arguments of steps and compensations are hidden too, unless `--app` names the
+module that defines their tasks; then only the sensitive ones are.
 
 ### `dead-letter`
 
@@ -216,6 +220,10 @@ taskflow dead-letter archive DEAD_LETTER_ID
 taskflow dead-letter discard DEAD_LETTER_ID --yes
 taskflow dead-letter export --json
 ```
+
+`inspect` and `export` show sensitive arguments as `***`. Pass `--app`, the module
+that defines the task: without it the CLI cannot know which arguments are
+sensitive, and hides them all.
 
 ### `diagnose`
 

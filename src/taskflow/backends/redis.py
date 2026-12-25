@@ -59,6 +59,7 @@ from taskflow.persistence.workflow_documents import (
 )
 from taskflow.queue.capabilities import QueueCapabilities
 from taskflow.results.protocols import ResultRecord
+from taskflow.secrets import redact_url
 from taskflow.serialization.json_serializer import JSONSerializer
 
 __all__ = [
@@ -739,7 +740,9 @@ class _RedisBase:
         try:
             await self.client.ping()
         except Exception as exc:
-            raise BackendUnavailableError(f"cannot reach Redis at {self._url}: {exc}") from exc
+            raise BackendUnavailableError(
+                f"cannot reach Redis at {redact_url(self._url)}: {exc}"
+            ) from exc
         try:
             await self.client.eval(_LUA_CHECK, 0)
         except Exception as exc:
@@ -767,7 +770,7 @@ class _RedisBase:
     async def health(self) -> dict[str, Any]:
         try:
             await self.client.ping()
-            return {"healthy": True, "backend": "redis", "url": self._url}
+            return {"healthy": True, "backend": "redis", "url": redact_url(self._url)}
         except Exception as exc:
             return {"healthy": False, "backend": "redis", "error": str(exc)}
 

@@ -75,3 +75,17 @@ def test_redact_secret_refs_and_heuristic_keys() -> None:
 def test_redact_is_case_insensitive_on_declared_keys() -> None:
     out = redact_mapping({"API_KEY": "v"}, sensitive_keys={"api_key"})
     assert out["API_KEY"] == "***"
+
+
+@pytest.mark.parametrize("value", ["x", 4111, 1.5, ["abc"], ("abc",), {"v": "hunter2"}, [{"v": "x"}]])
+@pytest.mark.parametrize("nested", [False, True])
+def test_redact_hides_a_sensitive_value_of_any_type(value: object, nested: bool) -> None:
+    values: dict[str, object] = {"password": value, "Tokens": value, "card": value, "plain": value}
+    out = redact_mapping({"outer": values} if nested else values, sensitive_keys={"card"})
+    shown = out["outer"] if nested else out
+    assert shown == {"password": "***", "Tokens": "***", "card": "***", "plain": value}
+
+
+def test_redact_shows_that_a_sensitive_looking_value_is_unset() -> None:
+    values = {"password": None, "has_token": False}
+    assert redact_mapping(values) == values

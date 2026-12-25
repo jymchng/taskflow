@@ -87,6 +87,7 @@ scheduler = Scheduler(
   `noeviction` for the taskflow DB.
 - Connect failures raise `BackendUnavailableError` immediately (loud, not
   silent).
+- `health()` and connection errors show the URL with its password as `***`.
 
 ## Failure behaviour
 

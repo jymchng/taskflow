@@ -121,6 +121,10 @@ its table while it is built (0.6 s for 100,000 invocations).
    cannot be read now show up there.
 4. Check that `taskflow schedule list` shows the next runs you expect, above all
    for six-field cron expressions.
+5. **Change passwords that 0.3.0 may have exposed**: the Redis password if you served
+   `scheduler.health()` over HTTP, and the Redis or PostgreSQL password if your logs
+   contain a "cannot reach" error. Delete dead-letter exports made with 0.3.0 that you no
+   longer need; they contain all arguments in clear text.
 
 (The `taskflow` command reads SQLite only. On Redis and PostgreSQL use the
 `Scheduler` methods.)
@@ -146,7 +150,9 @@ lost. 0.3.0 does open a store that 0.4.0 has used, but do not rely on that:
 
 - tasks that were running when 0.4.0 was killed can be lost (in one test 1 on SQLite
   and 3 on Redis, of about 35);
-- on Redis, tasks receive `datetime`, enum and dataclass arguments as strings and lists.
+- on Redis, tasks receive `datetime`, enum and dataclass arguments as strings and lists;
+- it cannot read an argument that contains a dict with a `__tf` key, and is open to the
+  code execution fixed in 0.4.0 again.
 
 ## Behaviour changes
 
@@ -225,6 +231,23 @@ Workflows and events:
   one.
 - On the memory backend, `list_workflows` returns dictionaries: use
   `item["status"]`, not `item.status`.
+
+Security:
+
+- Sensitive arguments show as `***` in every `AdminAPI` view, in
+  `Scheduler.export_dead_letters()` and in `taskflow dead-letter inspect` and `export`. A
+  script that read real values from there gets `***`: use `Scheduler.get_task()` or
+  `list_dead_letters()` in your application instead.
+- In a process where the task is not registered, all its arguments show as `***`. Pass
+  `--app` with the module that defines it to `taskflow dead-letter inspect`,
+  `dead-letter export` and `workflow inspect`. Import only modules you trust: `--app`
+  runs their code.
+- Keys such as `max_tokens` also count as sensitive, because the name contains `token`.
+  Their numbers were shown before.
+- A stored argument with a type tag that names anything but an enum, dataclass or
+  pydantic model cannot be read any more; its task fails with that reason.
+- `JSONSerializer.deserialize` raises `DeserializationError` for JSON that is nested too
+  deeply. It raised `RecursionError`.
 
 Python configuration:
 

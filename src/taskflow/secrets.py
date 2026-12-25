@@ -10,10 +10,14 @@ admin APIs. Actual resolution is the application's responsibility
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
-from typing import Any
+import re
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
-__all__ = ["REDACTED", "SECRET_KEY_PATTERN", "SecretRef", "redact_mapping"]
+if TYPE_CHECKING:
+    from taskflow.core.task import TaskDefinition
+
+__all__ = ["REDACTED", "SECRET_KEY_PATTERN", "SecretRef", "redact_arguments", "redact_mapping", "redact_url"]
 
 REDACTED = "***"
 
@@ -70,22 +74,79 @@ def redact_mapping(
     """Return a copy of *values* safe for logging.
 
     ``SecretRef`` instances, values under sensitive-looking keys and values
-    under explicitly declared ``sensitive_keys`` are replaced with ``***``.
+    under explicitly declared ``sensitive_keys`` are replaced with ``***``,
+    whatever their type. ``None`` and booleans under a key that only looks
+    sensitive stay visible.
     Nested mappings are redacted one level deep.
     """
     declared = {k.lower() for k in (sensitive_keys or ())}
     redacted: dict[str, Any] = {}
     for key, value in values.items():
         key_str = str(key)
-        if isinstance(value, SecretRef):
+        if isinstance(value, SecretRef) or key_str.lower() in declared or (
+            _is_sensitive_key(key_str) and value is not None and not isinstance(value, bool)
+        ):
             redacted[key_str] = REDACTED
         elif isinstance(value, Mapping) and _depth < 1:
             redacted[key_str] = redact_mapping(value, sensitive_keys=sensitive_keys, _depth=_depth + 1)
-        elif key_str.lower() in declared or (_is_sensitive_key(key_str) and isinstance(value, str)):
-            redacted[key_str] = REDACTED
         else:
             redacted[key_str] = value
     return redacted
+
+
+def redact_arguments(
+    definition: TaskDefinition | None, args: Sequence[Any], kwargs: Mapping[str, Any]
+) -> tuple[list[Any], dict[str, Any]]:
+    """A task's arguments, safe for showing.
+
+    Positional arguments follow the rules of :func:`redact_mapping` under the
+    name of their parameter. Those without a known parameter are hidden. So is
+    every value when *definition* is ``None``: which arguments the task declares
+    in ``sensitive_args`` is then unknown.
+    """
+    from taskflow.core.unreadable import UnreadableValue
+
+    def hide(value: Any) -> Any:
+        # Keeps the reason, which never quotes the data, but not the data.
+        return UnreadableValue({}, value.reason) if isinstance(value, UnreadableValue) else REDACTED
+
+    if definition is None:
+        return [hide(value) for value in args], {str(k): hide(v) for k, v in kwargs.items()}
+    sensitive = set(definition.sensitive_args)
+
+    def show(name: str | None, value: Any) -> Any:
+        if name is None:
+            return hide(value)
+        shown = redact_mapping({name: value}, sensitive_keys=sensitive)[name]
+        return hide(value) if shown is REDACTED else shown
+
+    names = definition.positional_names(len(args))
+    return (
+        [show(name, value) for name, value in zip(names, args, strict=True)],
+        {str(key): show(str(key), value) for key, value in kwargs.items()},
+    )
+
+
+_URL_PASSWORD = re.compile(r"(\w*password=)[^&#]*", re.IGNORECASE)
+_DSN_PASSWORD = re.compile(
+    r"(\w*password\s*=\s*)('(?:\\.|[^'\\])*'?|(?:\\.|\S)*)", re.IGNORECASE | re.DOTALL
+)
+
+
+def redact_url(url: str) -> str:
+    """A database URL or ``key=value`` DSN with its passwords as ``***``.
+
+    Everything between the user name and the last ``@`` counts as the password,
+    so one with unescaped special characters is hidden as a whole too.
+    """
+    scheme, separator, rest = url.partition("://")
+    if not separator or not re.fullmatch(r"[\w+.-]+", scheme):
+        return _DSN_PASSWORD.sub(rf"\g<1>{REDACTED}", url)
+    userinfo, at, address = rest.rpartition("@")
+    user, colon, _ = userinfo.partition(":")
+    if colon:
+        userinfo = f"{user}:{REDACTED}"
+    return _URL_PASSWORD.sub(rf"\g<1>{REDACTED}", f"{scheme}://{userinfo}{at}{address}")
 
 
 SECRET_KEY_PATTERN = _SECRET_KEY_WORDS

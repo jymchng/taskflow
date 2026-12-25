@@ -79,6 +79,7 @@ from taskflow.scheduler.declarations import (
 from taskflow.scheduler.engine import SchedulerEngine
 from taskflow.scheduler.schedules import Schedule, ScheduleSpec
 from taskflow.scheduler.triggers import OnceTrigger, build_trigger, trigger_to_spec
+from taskflow.secrets import redact_arguments
 from taskflow.serialization.registry import SerializerRegistry
 from taskflow.worker.worker import Worker
 from taskflow.workflow.runtime import ACCEPTED_WORK, WorkflowRuntime
@@ -2047,11 +2048,29 @@ class Scheduler:
             logger.warning("%d dead letter(s) could not be retried", len(result.failed))
         return result
 
+    def shown_dead_letter_arguments(
+        self, record: Any
+    ) -> tuple[list[Any] | None, dict[str, Any] | None]:
+        """The arguments of a dead letter with the sensitive ones as ``***``.
+
+        ``None`` for arguments that were not stored.
+        """
+        args = json.loads(record.args_json) if record.args_json else None
+        kwargs = json.loads(record.kwargs_json) if record.kwargs_json else None
+        definition = self.registry.get_or_none(record.task_name)
+        shown_args, shown_kwargs = redact_arguments(definition, args or [], kwargs or {})
+        return None if args is None else shown_args, None if kwargs is None else shown_kwargs
+
     async def export_dead_letters(self, *, include_archived: bool = True) -> list[dict[str, Any]]:
-        """Serializable dead-letter dump (inspection/export, PRD 8.4)."""
+        """Serializable dead-letter dump (inspection/export, PRD 8.4).
+
+        Sensitive arguments show as ``***``, and all arguments of a task that is
+        not registered here. ``list_dead_letters`` returns them as stored.
+        """
         page = await self.list_dead_letters(archived=None if include_archived else False, limit=10_000)
         out: list[dict[str, Any]] = []
         for record in page.items:
+            args, kwargs = self.shown_dead_letter_arguments(record)
             out.append(
                 {
                     "id": record.id,
@@ -2066,8 +2085,8 @@ class Scheduler:
                     "resolved": record.resolved,
                     "archived": record.archived,
                     "tenant": record.tenant,
-                    "args": json.loads(record.args_json) if record.args_json else None,
-                    "kwargs": json.loads(record.kwargs_json) if record.kwargs_json else None,
+                    "args": args,
+                    "kwargs": kwargs,
                 }
             )
         return out

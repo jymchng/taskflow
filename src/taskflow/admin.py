@@ -20,6 +20,8 @@ Example::
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from typing import Any
 
 from taskflow.authz import (
@@ -29,7 +31,7 @@ from taskflow.authz import (
     Permission,
     Principal,
 )
-from taskflow.secrets import redact_mapping
+from taskflow.secrets import REDACTED, redact_arguments
 
 __all__ = ["AdminAPI"]
 
@@ -77,16 +79,27 @@ class AdminAPI:
             )
         )
 
+    def _shown_arguments(self, record: Any) -> tuple[list[Any], dict[str, Any]]:
+        definition = self._scheduler.registry.get_or_none(record.task_name)
+        return redact_arguments(definition, record.args or (), record.kwargs or {})
+
+    def _redacted(self, page: Any) -> Any:
+        """*page* with copies of its records that hide sensitive arguments."""
+        items = []
+        for record in page.items:
+            args, kwargs = self._shown_arguments(record)
+            items.append(replace(record, args=tuple(args), kwargs=kwargs))
+        return replace(page, items=items)
+
     # -- task management (PRD 15.1) ---------------------------------------
     async def list_tasks(self, principal: Principal, **filters: Any) -> Any:
         self._check(principal, Permission.TASK_VIEW, target_tenant=filters.get("tenant"))
-        return await self._scheduler.list_tasks(**filters)
+        return self._redacted(await self._scheduler.list_tasks(**filters))
 
     async def inspect_task(self, principal: Principal, invocation_id: str) -> dict[str, Any]:
         invocation = await self._scheduler.get_task(invocation_id)
         self._check(principal, Permission.TASK_VIEW, target_tenant=invocation.tenant)
-        definition = self._scheduler.registry.get_or_none(invocation.task_name)
-        sensitive = set(definition.sensitive_args) if definition else set()
+        args, kwargs = self._shown_arguments(invocation)
         return {
             "id": invocation.id,
             "task_name": invocation.task_name,
@@ -95,9 +108,9 @@ class AdminAPI:
             "queue": invocation.queue,
             "tenant": invocation.tenant,
             "created_at": invocation.created_at.isoformat() if invocation.created_at else None,
-            # Redaction (SEC-004): sensitive kwargs render as "***".
-            "args": [repr(a) for a in invocation.args],
-            "kwargs": redact_mapping(dict(invocation.kwargs), sensitive_keys=sensitive),
+            # Redaction (SEC-004): sensitive arguments render as "***".
+            "args": [REDACTED if a is REDACTED else repr(a) for a in args],
+            "kwargs": kwargs,
             "arguments_error": invocation.arguments_error,
         }
 
@@ -138,7 +151,7 @@ class AdminAPI:
 
     async def list_schedules(self, principal: Principal, **filters: Any) -> Any:
         self._check(principal, Permission.SCHEDULE_VIEW)
-        return await self._scheduler.list_schedules(**filters)
+        return self._redacted(await self._scheduler.list_schedules(**filters))
 
     # -- workflow management (PRD 15.3) ------------------------------------
     async def run_workflow(self, principal: Principal, workflow: Any, **inputs: Any) -> Any:
@@ -169,7 +182,18 @@ class AdminAPI:
     # -- queue / dead-letter / events (PRD 15.5, 8.4, 7.5) --------------------
     async def list_dead_letters(self, principal: Principal, **filters: Any) -> Any:
         self._check(principal, Permission.DEAD_LETTER_VIEW)
-        return await self._scheduler.list_dead_letters(**filters)
+        page = await self._scheduler.list_dead_letters(**filters)
+        items = []
+        for record in page.items:
+            args, kwargs = self._scheduler.shown_dead_letter_arguments(record)
+            items.append(
+                replace(
+                    record,
+                    args_json=None if args is None else json.dumps(args),
+                    kwargs_json=None if kwargs is None else json.dumps(kwargs),
+                )
+            )
+        return replace(page, items=items)
 
     async def retry_dead_letter(
         self, principal: Principal, dead_letter_id: str, *, kwargs_override: dict[str, Any] | None = None
