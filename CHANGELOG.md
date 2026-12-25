@@ -52,12 +52,29 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- `bulk_retry_dead_letters` no longer stops with `ConfigurationError` at a run
+  that was already retried. It skips resolved dead letters, retries a run with
+  several open ones once, goes on after an entry that cannot be retried, and
+  lists those in `failed` on the returned list.
+- A manual retry whose enqueue fails puts the run back to `failed` or
+  `timed_out`. It stayed `queued` without a message before and never ran.
 - One-shot runs (`schedule_once`, `enqueue_at`, `once` schedules in the web
   console) are no longer lost when `run_at` has passed or passes while they are
   saved: they run at once, subject to the misfire policy. Pausing and resuming,
   or rescheduling, a pending one-shot no longer loses it either. Runs already
   stuck stay as they are; see "One-shot runs stuck since an earlier version" in
   `docs/guides/scheduling.md`.
+- Several schedulers on one SQLite or PostgreSQL store no longer relay each
+  enqueued message once per scheduler, and a duplicate message can no longer
+  take a claimed task from a live worker. Together these could run a task twice
+  or leave it waiting for its lease. Custom persistence backends should
+  implement `claim_invocation`; see `docs/development/custom_backend.md`.
+- Redis: recovery of a task whose worker died now marks the attempt lost and
+  requeues the task in one atomic step. A recovery interrupted between the two
+  left the task `RUNNING` forever.
+- A worker that claims one of its own messages again after losing the lease
+  keeps renewing the new attempt when the old one ends. The new attempt could
+  lose its lease while running, and the task then ran again.
 - `handle.result()` no longer loses the error type and traceback of a task that
   failed a moment earlier: it waits up to one second for the stored error. A
   timed-out task without a stored error raises `TaskTimeoutError`.
@@ -91,6 +108,12 @@ versions follow [Semantic Versioning](https://semver.org).
   ignored. Precedence is flag, environment, file, default. Concurrency above
   `worker_concurrency` (default `10`) is no longer capped by the task executor.
   See `docs/cli.md`.
+- `payload_max_bytes` applies to every path that creates work. It was only
+  checked on schedule fires, where a refused fire was retried forever with
+  nothing but a log line; it is now recorded as a `FAILED` run. Refusals raise
+  the new `PayloadTooLargeError` (a `SerializationError`; 422
+  `payload_too_large` in the web console API). Lowering the limit no longer
+  blocks a pending `schedule_once` run. See `docs/guides/tasks.md`.
 - `SchedulerConfig.from_env()` parses dict fields such as
   `TASKFLOW_QUEUE_LIMITS` as JSON and rejects unrecognized booleans, which
   were read as `false`. `WorkerConfig.from_env()` is new.
@@ -102,7 +125,16 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis: a client dying at any point while requeueing a message or relaying the
   outbox no longer loses it. Outbox records are now always leased (30 seconds by
   default), so records left by a failed relay, also by earlier versions, are
-  relayed again. `reject()` from an owner whose lease was taken over is refused.
+  relayed again.
+- A worker that lost its lease can no longer requeue, acknowledge or extend the
+  lease of a message another worker is already running. `QueueBackend.reject()` and
+  `acknowledge()` take an optional `claim=` (what `dequeue()` returned), and all
+  built-in queues refuse a claim that is no longer current with
+  `MessageNotFoundError`, also in `renew_lease()`. Third-party queues keep working
+  unchanged; they get the claim once they declare the new `fenced_claims`
+  capability. On
+  PostgreSQL, `reject()` of a message that is not in flight now raises
+  `MessageNotFoundError`, as on the other backends, instead of doing nothing.
 - Redis persistence: paused, disabled, completed or leased schedules no longer
   starve due ones. The due set now holds active schedules only and each claim
   call examines a bounded number of entries; sets filled by earlier versions
@@ -140,6 +172,18 @@ versions follow [Semantic Versioning](https://semver.org).
   executed. `deploy/k8s/taskflow.yaml` runs the scheduler and worker in one pod
   on a persistent volume instead of a separate in-memory store per pod. Redis
   gets a valid `noeviction` policy.
+- `@schedule()` declarations no longer add another copy of their schedule to a
+  persistent store on every scheduler start, where all copies fired. Each
+  declaration has one schedule, also when several schedulers start together; a
+  changed declaration updates it, and pauses, run counts and console edits
+  survive restarts. New `@schedule(key=...)` names a declaration. Copies left
+  by earlier versions are reported, never deleted: see "Copies left by earlier
+  versions" in `docs/guides/scheduling.md` before upgrading. PostgreSQL
+  processes starting together no longer deadlock while creating the tables.
+  versions" in `docs/guides/scheduling.md` before upgrading.
+- `schedule_interval()` accepts `jitter=` and `align_to=`, as the scheduling
+  guide showed and `@schedule()` already did. Every Python example in that guide
+  now runs as written and is executed by a test.
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
@@ -187,7 +231,18 @@ versions follow [Semantic Versioning](https://semver.org).
   it raises, and cancelling marks unfinished steps `cancelled`.
 - `PersistenceBackend.save_workflow_state` takes `expected_revision` and returns
   whether it saved. Third-party backends must implement both.
-- Redis: a workflow is listed only under its current status.
+- Workflow wait steps: `wait_timeout` is enforced; a step with both a task and
+  `wait_for_event` runs its task after the event, with the payload as argument;
+  an event for another wait step is no longer lost while the workflow is
+  suspended. This also applies to workflows that are already suspended.
+- A workflow step that is being enqueued while the workflow is cancelled or
+  fails is now cancelled too, instead of running in a finished workflow.
+- Redis: a workflow is listed only under its current status. Entries that earlier
+  versions left under an old status are skipped and removed when listing.
+- `list_workflows` returns the newest workflow first in a stable order on every
+  backend. PostgreSQL returned the oldest first and Redis had no order, so pages
+  could repeat or miss workflows. On Redis, workflows started by an earlier
+  version have no creation time and are listed last.
 - Web console API: creating or updating a schedule with an invalid `queue` name
   returns 422 instead of storing it.
   Submissions report it as `validation_error` (was `invalid_submission`) and no
@@ -229,6 +284,18 @@ versions follow [Semantic Versioning](https://semver.org).
   `docs/backends/postgres.md` before upgrading a large event log.
 - PostgreSQL: instances that start at the same moment no longer fail with
   `deadlock detected` while they create the tables.
+- Composite `and` triggers end when a member has no more fires. They raised
+  `AttributeError`, so the last fire was never dispatched and the engine retried
+  the schedule forever. Exclusions of a nested composite are now respected.
+- `emit_event` reaches every suspended workflow. It looked at 500 at most, so
+  with more of them some never got their event. Workflow recovery no longer
+  starves old workflows while new ones keep arriving. New persistence method
+  `iter_workflows()`, which custom backends should implement; SQLite databases
+  migrate to schema version 4 on connect (one new index).
+- Workflow inputs, step arguments, map items and event payloads keep their types
+  on SQLite, Redis and PostgreSQL. Datetimes, bytes, `Decimal` and `UUID` arrived
+  as strings, tuples as lists. Workflows stored by earlier versions still load,
+  and older instances can work on the same workflows.
 
 ### Performance
 

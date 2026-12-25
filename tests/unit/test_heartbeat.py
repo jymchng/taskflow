@@ -61,7 +61,7 @@ async def test_failed_fence_means_ownership_is_lost():
 
 async def test_attempt_finishing_during_renewal_is_not_reported_lost():
     def finished():
-        manager.untrack("m")
+        manager.untrack("e")
         return False
 
     manager, queue, context = _tracked(_Persistence(finished))
@@ -76,3 +76,41 @@ async def test_backend_without_record_renewal_still_renews_the_message():
     await manager._renew_leases()
     assert queue.renewed == ["m"]
     assert not context.cancelled
+
+
+async def test_attempts_of_one_message_are_tracked_separately():
+    """A worker can claim its own message again while the old attempt lives on."""
+    persistence = _Persistence(True)
+    manager, queue, _ = _tracked(persistence)
+    claimed = SimpleNamespace(message=SimpleNamespace(id="m"), lease=SimpleNamespace(fence=4))
+    second = _Context()
+    manager.track(claimed, second, lease_seconds=30, execution_id="e2")
+
+    manager.untrack("e")  # the old attempt ends
+    await manager._renew_leases()
+
+    assert persistence.calls == [("e2", 4, 30)]
+    assert queue.renewed == ["m"]
+    assert not second.cancelled
+
+
+async def test_refused_old_attempt_does_not_stop_the_new_one():
+    class Persistence(_Persistence):
+        async def renew_execution_lease(self, execution_id, *, fence, lease_seconds):
+            await super().renew_execution_lease(
+                execution_id, fence=fence, lease_seconds=lease_seconds
+            )
+            if execution_id == "e" and len(self.calls) == 1:
+                # The worker claims the message again while this one is asked.
+                manager.track(claimed, second, lease_seconds=30, execution_id="e2")
+            return execution_id == "e2"
+
+    persistence, second = Persistence(True), _Context()
+    manager, queue, first = _tracked(persistence)
+    claimed = SimpleNamespace(message=SimpleNamespace(id="m"), lease=SimpleNamespace(fence=4))
+    await manager._renew_leases()
+    await manager._renew_leases()
+
+    assert first.cancelled and not second.cancelled
+    assert [call[0] for call in persistence.calls] == ["e", "e2"]
+    assert queue.renewed == ["m"]

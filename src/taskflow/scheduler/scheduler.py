@@ -24,6 +24,7 @@ Backend composition is explicit (PRD 17.2)::
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -44,6 +45,8 @@ from taskflow.dispatcher.routing import Router, RoutingStrategy
 from taskflow.events.bus import EventBus, Subscription
 from taskflow.exceptions import (
     ConfigurationError,
+    NotFoundError,
+    PayloadTooLargeError,
     ScheduleNotFoundError,
     SerializationError,
     TaskNotFoundError,
@@ -58,12 +61,20 @@ from taskflow.persistence.models import AuditRecord, ScheduleRecord, WorkerRecor
 from taskflow.persistence.protocols import InvocationFilter, Page
 from taskflow.results.protocols import ResultRecord
 from taskflow.scheduler.coordinator import ScheduleCoordinator
+from taskflow.scheduler.declarations import (
+    MARKER,
+    Declaration,
+    Plan,
+    apply_declaration,
+    marker_of,
+    plan_declarations,
+)
 from taskflow.scheduler.engine import SchedulerEngine
 from taskflow.scheduler.schedules import Schedule, ScheduleSpec
 from taskflow.scheduler.triggers import OnceTrigger, build_trigger, trigger_to_spec
 from taskflow.serialization.registry import SerializerRegistry
 from taskflow.worker.worker import Worker
-from taskflow.workflow.runtime import WorkflowRuntime
+from taskflow.workflow.runtime import ACCEPTED_WORK, WorkflowRuntime
 from taskflow.workflow.workflow import Step, Workflow, WorkflowHandle
 
 logger = logging.getLogger("taskflow.scheduler")
@@ -72,7 +83,23 @@ _UNSUCCESSFUL = frozenset({TaskState.FAILED, TaskState.TIMED_OUT, TaskState.CANC
 #: How long ``result()`` waits for the error of a task already marked unsuccessful.
 _RESULT_GRACE_SECONDS = 1.0
 
-__all__ = ["Scheduler"]
+#: ``list_schedules`` limit that reads everything in one consistent page.
+_ALL_SCHEDULES = 2**31 - 1
+#: How often one task's declarations are planned anew after a lost write.
+_DECLARATION_ATTEMPTS = 50
+
+__all__ = ["BulkRetryResult", "Scheduler"]
+
+#: Dead letters read per call by ``bulk_retry_dead_letters``.
+_DEAD_LETTER_PAGE = 10_000
+
+
+class BulkRetryResult(list[str]):
+    """Ids of the retried dead letters; ``failed`` maps the others to the reason."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed: dict[str, str] = {}
 
 
 class Scheduler:
@@ -143,7 +170,7 @@ class Scheduler:
         self._started = False
         self._start_lock = asyncio.Lock()
         self._outbox_dispatch: bool | None = None
-        self._pending_schedules: list[tuple[str, ScheduleSpec, str | None]] = []
+        self._declared_schedules: dict[str, list[ScheduleSpec]] = {}
         self._engine: SchedulerEngine | None = None
         self._coordinator: ScheduleCoordinator | None = None
         self._workflows = WorkflowRuntime(self)
@@ -180,7 +207,7 @@ class Scheduler:
                     queue=self.queue,
                     dispatcher=self.dispatcher,
                     coordinator=self._coordinator,
-                    submit=self._submit,
+                    submit=self._submit_fire,
                     events=self.events,
                     clock=self.clock,
                     cancel=self.handle_cancel,
@@ -195,8 +222,9 @@ class Scheduler:
                     due_index_refresh_interval=self.config.due_index_refresh_interval,
                     default_misfire_policy=self.config.default_misfire_policy,
                 )
+                # Before the first tick, so a changed declaration never fires as it was.
+                await self._sync_declared_schedules()
                 await self._engine.start()
-                await self._create_pending_schedules()
             self._started = True  # builtin worker calls _ensure_started()
             if self.config.builtin_worker:
                 queue_names = await self.list_queues()
@@ -301,9 +329,9 @@ class Scheduler:
     ) -> TaskDefinition:
         """Register a task (decorated or plain callable).
 
-        Attached ``@schedule()`` specs are collected and created when
-        :meth:`start` runs. Duplicate names raise ``DuplicateTaskError``
-        unless ``replace=True``.
+        Attached ``@schedule()`` specs are collected; :meth:`start` creates
+        their schedules, or updates the ones already stored. Duplicate names
+        raise ``DuplicateTaskError`` unless ``replace=True``.
         """
         target = task
         definition = self.registry.register_function(
@@ -311,8 +339,9 @@ class Scheduler:
             name=name,
             on_duplicate="replace" if replace else None,
         )
-        for spec in getattr(target, "__taskflow_schedules__", ()) or ():
-            self._pending_schedules.append((definition.name, spec, None))
+        self._declared_schedules[definition.name] = list(
+            getattr(target, "__taskflow_schedules__", ()) or ()
+        )
         app_handlers = getattr(target, "__taskflow_app_handlers__", ()) or ()
         for _spec in app_handlers:
             self.event_engine.register(target)
@@ -416,7 +445,7 @@ class Scheduler:
             )
         )
         # Workflows suspended on a wait_for_event step resume from this event.
-        await self._resume_suspended_workflows(event.event_type, dict(event.payload))
+        await self._workflows.deliver_event(event.event_type, dict(event.payload))
         return event
 
     def on(self, event_type: type, handler: Callable[[Any], Any]) -> Subscription:
@@ -521,6 +550,19 @@ class Scheduler:
         )
         message = self._build_message(invocation, delay)
         await self.middlewares.run_before_enqueue(invocation, definition)
+        if not merged_options.get(ACCEPTED_WORK):
+            try:
+                self._check_payload(definition.name, invocation.args, invocation.kwargs)
+            except PayloadTooLargeError:
+                # A replay of an accepted request creates no work: answer it.
+                if not idempotency_key:
+                    raise
+                replayed = await self.persistence.get_idempotent_invocation(
+                    self._idempotency_key(definition, idempotency_key)
+                )
+                if replayed is None:
+                    raise
+                return TaskHandle(id=replayed.id, _ops=self)
 
         if idempotency_key:
             existing = await self.persistence.insert_idempotent_invocation(
@@ -621,6 +663,7 @@ class Scheduler:
             tags=tuple(tags) or definition.tags,
         )
         await self.middlewares.run_before_enqueue(invocation, definition)
+        self._check_payload(definition.name, invocation.args, invocation.kwargs)
         await self.persistence.save_invocation(invocation)
         spec = ScheduleSpec(
             trigger={"type": "once", "run_at": run_at_utc.isoformat()},
@@ -652,6 +695,8 @@ class Scheduler:
         *,
         every: float,
         fixed_rate: bool = True,
+        jitter: float | None = None,
+        align_to: int | None = None,
         args: Sequence[Any] = (),
         kwargs: Mapping[str, Any] | None = None,
         timezone: str | None = None,
@@ -666,9 +711,19 @@ class Scheduler:
         tags: Sequence[str] = (),
         description: str | None = None,
     ) -> Schedule:
-        """Recurring execution every *every* seconds (fixed rate or delay)."""
+        """Recurring execution every *every* seconds (fixed rate or delay).
+
+        *jitter* shifts each fire by a random part of that many seconds;
+        *align_to* anchors a fixed-rate grid to multiples of that many seconds
+        of wall-clock time.
+        """
+        trigger: dict[str, Any] = {"type": "interval", "every": every, "fixed_rate": fixed_rate}
+        if jitter is not None:
+            trigger["jitter"] = jitter
+        if align_to is not None:
+            trigger["align_to"] = align_to
         spec = ScheduleSpec(
-            trigger={"type": "interval", "every": every, "fixed_rate": fixed_rate},
+            trigger=trigger,
             timezone=timezone,
             queue=queue,
             misfire_policy=misfire_policy,
@@ -1054,7 +1109,21 @@ class Scheduler:
     async def _create_schedule(
         self, task_name: str, spec: ScheduleSpec, *, invocation_id: str | None = None
     ) -> Schedule:
+        self._check_payload(task_name, spec.args, spec.kwargs)
         now = await self.persistence.now()
+        record = self._build_schedule_record(task_name, spec, now=now, invocation_id=invocation_id)
+        await self.persistence.save_schedule(record)
+        self._note_schedule_saved(record)
+        return Schedule(self, record)
+
+    def _build_schedule_record(
+        self,
+        task_name: str,
+        spec: ScheduleSpec,
+        *,
+        now: datetime,
+        invocation_id: str | None = None,
+    ) -> ScheduleRecord:
         timezone = spec.timezone or self.config.timezone
         trigger = build_trigger(spec.trigger, default_timezone=timezone)  # validates
         anchor = spec.start_at or now
@@ -1068,7 +1137,7 @@ class Scheduler:
             # passed, before the call or while saving.
             initial = to_utc(trigger.run_at)
         queue_name = spec.queue or self.router.route(task_name, definition=self.registry.get_or_none(task_name))
-        record = ScheduleRecord(
+        return ScheduleRecord(
             id=new_id("sch"),
             task_name=task_name,
             trigger=trigger_to_spec(trigger, timezone=timezone),
@@ -1092,32 +1161,215 @@ class Scheduler:
             description=spec.description,
             options={**(spec.options or {}), **({"invocation_id": invocation_id} if invocation_id else {})},
         )
-        await self.persistence.save_schedule(record)
-        self._note_schedule_saved(record)
-        return Schedule(self, record)
 
-    async def _create_pending_schedules(self) -> None:
-        for task_name, spec, _group in self._pending_schedules:
+    # -- @schedule() declarations -------------------------------------------
+    async def _sync_declared_schedules(self) -> None:
+        """Give every ``@schedule()`` declaration exactly one stored schedule."""
+        if not self._declared_schedules:
+            return
+        stored: dict[str, dict[str, ScheduleRecord]] = {}
+        try:
+            page = await self.persistence.list_schedules(limit=_ALL_SCHEDULES)
+        except Exception:
+            logger.exception("failed to read schedules; @schedule() declarations were not applied")
+            return
+        for record in page.items:
+            stored.setdefault(record.task_name, {})[record.id] = dataclasses.replace(record)
+        for task_name, specs in self._declared_schedules.items():
             try:
-                await self._create_schedule(task_name, spec)
+                await self._sync_task_declarations(task_name, specs, stored.get(task_name, {}))
             except Exception:
-                logger.exception("failed to create pending schedule for %s", task_name)
-        self._pending_schedules.clear()
+                logger.exception("failed to apply the @schedule() declarations of %s", task_name)
+
+    async def _sync_task_declarations(
+        self, task_name: str, specs: Sequence[ScheduleSpec], records: dict[str, ScheduleRecord]
+    ) -> None:
+        now = await self.persistence.now()
+        declarations = self._resolve_declarations(task_name, specs, now)
+        # Losing a write means another scheduler or the engine changed that
+        # record: read it again and plan anew from what is stored now.
+        for _attempt in range(_DECLARATION_ATTEMPTS):
+            plan = plan_declarations(declarations, list(records.values()))
+            lost = await self._apply_declaration_plan(plan, records, now)
+            if lost is None:
+                self._report_declaration_plan(task_name, plan)
+                return
+            fresh = await self.persistence.get_schedule(lost)
+            if fresh is None:
+                records.pop(lost, None)
+            else:
+                records[lost] = dataclasses.replace(fresh)
+        logger.error(
+            "gave up applying the @schedule() declarations of %s: its schedules kept changing",
+            task_name,
+        )
+
+    def _resolve_declarations(
+        self, task_name: str, specs: Sequence[ScheduleSpec], now: datetime
+    ) -> list[Declaration]:
+        declarations: list[Declaration] = []
+        for spec in specs:
+            try:
+                record = self._build_schedule_record(task_name, spec, now=now)
+            except Exception:
+                logger.exception("invalid @schedule() declaration on %s", task_name)
+                continue
+            declaration = Declaration(key=spec.key, slot=len(declarations), record=record)
+            if spec.key is None and any(
+                d.key is None and d.content == declaration.content for d in declarations
+            ):
+                logger.warning(
+                    "%s has two identical @schedule() declarations; they share one schedule "
+                    "(give them different key= values to keep both)",
+                    task_name,
+                )
+                continue
+            declarations.append(declaration)
+        return declarations
+
+    async def _apply_declaration_plan(
+        self, plan: Plan, records: dict[str, ScheduleRecord], now: datetime
+    ) -> str | None:
+        """Write *plan*; returns the id of the first record that had changed."""
+        for declaration, record in (*plan.matched, *plan.adopted):
+            update = apply_declaration(declaration, record, now=now)
+            if update is None:
+                continue
+            updated, changed = update
+            if not await self._compare_and_save(updated, expected_revision=record.revision):
+                return record.id
+            records[updated.id] = updated
+            if marker_of(record) is None:
+                logger.info(
+                    "schedule %s of %s now belongs to its @schedule() declaration",
+                    updated.id,
+                    updated.task_name,
+                )
+                await self._audit("schedule.adopt", "schedule", updated.id, actor="scheduler")
+            if changed:
+                logger.info(
+                    "schedule %s of %s (%s) updated from its @schedule() declaration: %s",
+                    updated.id,
+                    updated.task_name,
+                    updated.status.value,
+                    ", ".join(changed),
+                )
+                await self._audit(
+                    "schedule.declaration_changed",
+                    "schedule",
+                    updated.id,
+                    actor="scheduler",
+                    details={"fields": changed},
+                )
+        for record in plan.removed:
+            marker = marker_of(record) or {}
+            if marker.get("removed"):
+                continue
+            options = {**record.options, MARKER: {**marker, "removed": True}}
+            updated = dataclasses.replace(record, options=options)
+            if not await self._compare_and_save(updated, expected_revision=record.revision):
+                return record.id
+            records[updated.id] = updated
+        for declaration in plan.missing:
+            created = declaration.new_record(set(records))
+            if not await self._compare_and_save(created, expected_revision=None):
+                return created.id
+            records[created.id] = created
+        return None
+
+    async def _compare_and_save(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        save = getattr(self.persistence, "compare_and_save_schedule", None)
+        if save is not None:
+            return bool(await save(record, expected_revision=expected_revision))
+        # Third-party backend without the method: not atomic, but the derived
+        # ids still keep concurrent creations on one record.
+        existing = await self.persistence.get_schedule(record.id)
+        if (existing.revision if existing is not None else None) != expected_revision:
+            return False
+        await self.persistence.save_schedule(record)
+        return True
+
+    def _report_declaration_plan(self, task_name: str, plan: Plan) -> None:
+        for _declaration, records in plan.held:
+            logger.warning(
+                "a @schedule() on %s was not applied: %d stored schedules may already be it, "
+                "possibly copies left by an earlier version: %s. Keep one, delete the others "
+                "and restart; see 'Copies left by earlier versions' in docs/guides/scheduling.md",
+                task_name,
+                len(records),
+                _describe_schedules(records),
+            )
+        for _declaration, records in plan.copies:
+            logger.warning(
+                "%s has %d more schedules with the same trigger as one of its @schedule() "
+                "declarations, possibly copies left by an earlier version: %s. Delete those "
+                "you did not create yourself",
+                task_name,
+                len(records),
+                _describe_schedules(records),
+            )
+        leftover = [r for r in plan.removed if r.status is not ScheduleStatus.COMPLETED]
+        if leftover:
+            logger.warning(
+                "%s no longer declares these schedules, which stay in the store as they are: %s. "
+                "Delete them if they are not needed",
+                task_name,
+                _describe_schedules(leftover),
+            )
 
     # ------------------------------------------------------------------ #
     # Internal dispatch plumbing (engine + retries)
     # ------------------------------------------------------------------ #
     async def _submit(self, invocation: TaskInvocation, message: TaskMessage) -> None:
-        """Serialize, persist and dispatch an invocation (engine entry)."""
-        definition = self.registry.get_or_none(invocation.task_name)
-        serializer = self.serializers.get(definition.serializer if definition else None)
-        message.payload = serializer.serialize(
-            {"args": list(invocation.args), "kwargs": invocation.kwargs}
-        )
-        message.format = serializer.name
-        self._check_payload_size(message)
+        """Serialize, persist and dispatch a new invocation."""
+        self._encode_payload(invocation, message)
+        self._check_payload_size(invocation.task_name, len(message.payload))
         await self._dispatch_or_outbox(invocation, message)
         self.metrics.incr("taskflow_tasks_enqueued")
+
+    async def _submit_fire(self, invocation: TaskInvocation, message: TaskMessage) -> None:
+        """Dispatch one schedule fire (engine entry).
+
+        A fire over the payload limit becomes a FAILED run. Raising would
+        leave the schedule due, to fail again on every claim with nothing but
+        a log line to show for it.
+        """
+        self._encode_payload(invocation, message)
+        # No schedule_id: ``schedule_once`` created (and accepted) this
+        # invocation earlier, so a limit lowered since does not apply.
+        if invocation.schedule_id is not None:
+            try:
+                self._check_payload_size(invocation.task_name, len(message.payload))
+            except PayloadTooLargeError as exc:
+                await self._record_refused_fire(invocation, exc)
+                return
+        await self._dispatch_or_outbox(invocation, message)
+        self.metrics.incr("taskflow_tasks_enqueued")
+
+    async def _record_refused_fire(
+        self, invocation: TaskInvocation, exc: PayloadTooLargeError
+    ) -> None:
+        error = f"{type(exc).__name__}: {exc}"
+        logger.error("schedule %s: run refused: %s", invocation.schedule_id, exc)
+        await self.persistence.save_invocation(
+            invocation.copy_with(
+                status=TaskState.FAILED,
+                finished_at=utcnow(),
+                last_error=error,
+                headers={**invocation.headers, Headers.PAYLOAD_REFUSED: "1"},
+            )
+        )
+        self.events.emit(
+            _event(
+                "TaskFailed",
+                invocation_id=invocation.id,
+                task_name=invocation.task_name,
+                error=error,
+                exc_type=type(exc).__name__,
+            )
+        )
 
     async def _submit_retry(self, invocation: TaskInvocation, message: TaskMessage) -> None:
         """Requeue a retrying invocation (worker path)."""
@@ -1186,10 +1438,44 @@ class Scheduler:
             created_at=utcnow(),
         )
 
-    def _check_payload_size(self, message: TaskMessage) -> None:
-        if len(message.payload) > self.config.payload_max_bytes:
-            raise SerializationError(
-                f"serialized task payload for {message.task_name} is {len(message.payload)} bytes, "
+    def _encode_payload(self, invocation: TaskInvocation, message: TaskMessage) -> None:
+        message.payload, message.format = self._serialize_arguments(
+            invocation.task_name, invocation.args, invocation.kwargs
+        )
+
+    def _serialize_arguments(
+        self, task_name: str, args: Sequence[Any], kwargs: Mapping[str, Any]
+    ) -> tuple[bytes, str]:
+        definition = self.registry.get_or_none(task_name)
+        serializer = self.serializers.get(definition.serializer if definition else None)
+        payload = serializer.serialize({"args": list(args), "kwargs": dict(kwargs)})
+        return payload, serializer.name
+
+    def _payload_size(
+        self, task_name: str, args: Sequence[Any], kwargs: Mapping[str, Any]
+    ) -> int | None:
+        """Serialized size of the arguments; ``None`` when they cannot be encoded.
+
+        In-memory backends accept such arguments and durable ones reject them
+        when saving, so the limit has nothing to say about them.
+        """
+        try:
+            return len(self._serialize_arguments(task_name, args, kwargs)[0])
+        except SerializationError:
+            return None
+
+    def _check_payload(
+        self, task_name: str, args: Sequence[Any], kwargs: Mapping[str, Any]
+    ) -> None:
+        """Raise ``PayloadTooLargeError`` when new work exceeds ``payload_max_bytes``."""
+        size = self._payload_size(task_name, args, kwargs)
+        if size is not None:
+            self._check_payload_size(task_name, size)
+
+    def _check_payload_size(self, task_name: str, size: int) -> None:
+        if size > self.config.payload_max_bytes:
+            raise PayloadTooLargeError(
+                f"serialized task payload for {task_name} is {size} bytes, "
                 f"exceeding payload_max_bytes={self.config.payload_max_bytes}"
             )
 
@@ -1387,6 +1673,13 @@ class Scheduler:
             raise ConfigurationError(
                 f"task {task_id} is in state {invocation.status.value}; only failed/timed-out tasks can be retried"
             )
+        if Headers.PAYLOAD_REFUSED in invocation.headers:
+            # Never accepted, so the limit still applies; once it passes, the
+            # run is accepted work like any other.
+            self._check_payload(invocation.task_name, invocation.args, invocation.kwargs)
+            headers = dict(invocation.headers)
+            del headers[Headers.PAYLOAD_REFUSED]
+            await self.persistence.save_invocation(invocation.copy_with(headers=headers))
         updated = await self.persistence.transition_invocation(
             task_id,
             to_status=TaskState.QUEUED,
@@ -1399,12 +1692,20 @@ class Scheduler:
             raise ConfigurationError(f"task {task_id} changed state concurrently")
         # Discard the stale failure record so handle.result() waits for the retry.
         await self.results.delete_result(task_id)
-        message = self._build_message(updated, None)
-        definition = self.registry.get_or_none(updated.task_name)
-        serializer = self.serializers.get(definition.serializer if definition else None)
-        message.payload = serializer.serialize({"args": list(updated.args), "kwargs": updated.kwargs})
-        message.format = serializer.name
-        await self.dispatcher.enqueue_message(message)
+        try:
+            message = self._build_message(updated, None)
+            self._encode_payload(updated, message)  # accepted earlier: no size check
+            await self.dispatcher.enqueue_message(message)
+        except Exception:
+            # QUEUED without a message would never run and could not be retried.
+            await self.persistence.transition_invocation(
+                task_id,
+                to_status=invocation.status,
+                expected_from=frozenset({TaskState.QUEUED}),
+                attempts=invocation.attempts,
+                finished_at=invocation.finished_at,
+            )
+            raise
         await self._audit(
             "task.retry",
             "invocation",
@@ -1459,6 +1760,8 @@ class Scheduler:
 
         ``kwargs_override`` replaces named arguments before the retry — used
         to fix the failure cause (e.g. corrected payload, refreshed token).
+        An override that grows the payload past ``payload_max_bytes`` raises
+        ``PayloadTooLargeError`` and leaves the dead letter as it was.
         """
         target = await self.get_dead_letter(dead_letter_id)
         if target is None:
@@ -1467,6 +1770,12 @@ class Scheduler:
             invocation = await self.persistence.get_invocation(target.invocation_id)
             if invocation is not None:
                 merged = {**invocation.kwargs, **dict(kwargs_override)}
+                size = self._payload_size(invocation.task_name, invocation.args, merged)
+                accepted = self._payload_size(
+                    invocation.task_name, invocation.args, invocation.kwargs
+                )
+                if size is not None and size > (accepted or 0):
+                    self._check_payload_size(invocation.task_name, size)
                 await self.persistence.save_invocation(invocation.copy_with(kwargs=merged))
         handle = await self.retry_task(target.invocation_id, actor=actor)
         await self.persistence.resolve_dead_letter(dead_letter_id, now=utcnow())
@@ -1493,15 +1802,52 @@ class Scheduler:
 
     async def bulk_retry_dead_letters(
         self, *, limit: int = 100, actor: str = "api"
-    ) -> list[str]:
-        """Retry every active dead letter (bounded); returns retried ids."""
-        retried: list[str] = []
-        page = await self.list_dead_letters(limit=limit)
-        for record in list(page.items):
-            handle = await self.retry_dead_letter(record.id, actor=actor)
-            if handle is not None:
-                retried.append(record.id)
-        return retried
+    ) -> BulkRetryResult:
+        """Retry the runs of up to *limit* open dead letters, newest first.
+
+        Returns the ids of the retried dead letters. One that cannot be retried
+        does not stop the others: it stays open, and ``failed`` on the returned
+        list maps its id to the reason. A run with several open dead letters is
+        retried once, for the newest; that resolves the others too.
+        """
+        runs: dict[str, list[str]] = {}
+        offset = 0
+        while True:
+            page = await self.list_dead_letters(limit=_DEAD_LETTER_PAGE, offset=offset)
+            for record in page.items:
+                if not record.resolved:
+                    runs.setdefault(record.invocation_id, []).append(record.id)
+            offset += len(page.items)
+            if not page.items or offset >= page.total:
+                break
+
+        result = BulkRetryResult()
+        attempts = 0
+        for newest, *older in runs.values():
+            if attempts >= limit:
+                break
+            entry = newest
+            try:
+                current = await self.get_dead_letter(newest)
+                if current is None or current.resolved:
+                    continue  # someone else handled it since it was listed
+                if await self.retry_dead_letter(newest, actor=actor) is None:
+                    continue
+                result.append(newest)
+                attempts += 1
+                for entry in older:
+                    await self.persistence.resolve_dead_letter(entry, now=utcnow())
+            except (NotFoundError, ConfigurationError) as exc:
+                # Nothing to retry (run gone or no longer failed): does not use
+                # up the limit, or such entries would hide the ones behind them.
+                result.failed[entry] = f"{type(exc).__name__}: {exc}"
+            except Exception as exc:
+                attempts += 1
+                result.failed[entry] = f"{type(exc).__name__}: {exc}"
+                logger.warning("could not retry dead letter %s", entry, exc_info=True)
+        if result.failed:
+            logger.warning("%d dead letter(s) could not be retried", len(result.failed))
+        return result
 
     async def export_dead_letters(self, *, include_archived: bool = True) -> list[dict[str, Any]]:
         """Serializable dead-letter dump (inspection/export, PRD 8.4)."""
@@ -1728,26 +2074,6 @@ class Scheduler:
         except Exception:
             logger.exception("workflow %s advance failed", workflow_id)
 
-    async def _resume_suspended_workflows(self, event_type: str, payload: Any) -> int:
-        """Resume workflows suspended on a wait step matching *event_type*."""
-        try:
-            page = await self.persistence.list_workflows(status="suspended", limit=500)
-        except Exception:
-            return 0
-        resumed = 0
-        for document in page.items:
-            workflow_id = document.get("id")
-            if workflow_id is None:
-                continue
-            try:
-                if await self._workflows.resume_with_event(
-                    workflow_id, event_type=event_type, payload=payload
-                ):
-                    resumed += 1
-            except Exception:
-                logger.exception("failed to resume workflow %s on event %s", workflow_id, event_type)
-        return resumed
-
 
 # --------------------------------------------------------------------------- #
 # Defaults and helpers
@@ -1832,6 +2158,10 @@ def _owed_one_off(record: ScheduleRecord, trigger: Any) -> datetime | None:
     if record.next_run_at is None and "invocation_id" not in (record.options or {}):
         return None
     return to_utc(trigger.run_at)
+
+
+def _describe_schedules(records: Sequence[ScheduleRecord]) -> str:
+    return ", ".join(f"{r.id} ({r.status.value}, {r.run_count} runs)" for r in records)
 
 
 def _rule_to_dict(rule: Any) -> dict[str, Any]:

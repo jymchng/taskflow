@@ -15,9 +15,10 @@ from taskflow.backends import redis as redis_backend
 from taskflow.backends.redis import RedisPersistence, RedisQueue
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import TaskMessage
-from taskflow.core.states import TaskState
+from taskflow.core.states import ExecutionStatus, TaskState
 from taskflow.dispatcher.dispatcher import Dispatcher
-from taskflow.exceptions import MessageNotFoundError, QueueError
+from taskflow.exceptions import QueueError
+from taskflow.persistence.models import ExecutionRecord
 
 
 class Crash(Exception):
@@ -98,10 +99,11 @@ async def test_reject_requeue_never_loses_the_message(redis_client, delay):
     claimed = []
     for _ in range(10):  # more than the operation has crash points
         got = await owner.dequeue(queues=["q"], timeout=1, lease_seconds=0.3)
-        claimed.append(got.message.id)
+        claimed.append(got)
 
     async def operation(commands: int) -> None:
-        await owner.reject(claimed[commands], queue="q", requeue=True, delay=delay)
+        claim = claimed[commands]
+        await owner.reject(claim.message.id, queue="q", requeue=True, delay=delay, claim=claim)
 
     async def check(_commands: int) -> None:
         """Checked for all crash points at once below."""
@@ -116,48 +118,6 @@ async def test_reject_requeue_never_loses_the_message(redis_client, delay):
         await fresh.acknowledge(got.message.id, queue="q")
     assert points >= 1
     assert sorted(seen) == sorted(f"m{index}" for index in range(20))
-
-
-async def test_reject_by_a_stale_owner_leaves_the_new_owner_alone(redis_client):
-    client, prefix = redis_client
-    stale, current = (RedisQueue(client=client, prefix=prefix) for _ in range(2))
-    await stale.enqueue(message("m"))
-    assert await stale.dequeue(queues=["q"], timeout=1, lease_seconds=0.05)
-    await asyncio.sleep(0.1)
-    assert await current.recover_expired() == 1
-    claimed = await current.dequeue(queues=["q"], timeout=1, lease_seconds=30)
-    assert claimed is not None and claimed.message.delivery_count == 2
-
-    for kwargs in ({"requeue": True}, {"requeue": True, "delay": 1.0}, {"requeue": False}):
-        with pytest.raises(MessageNotFoundError):
-            await stale.reject("m", queue="q", **kwargs)
-        stats = await current.stats("q")
-        assert (stats.in_flight, stats.ready, stats.delayed) == (1, 0, 0)
-
-    await current.reject("m", queue="q", requeue=True)
-    stats = await current.stats("q")
-    assert (stats.in_flight, stats.ready, stats.delayed) == (0, 1, 0)
-
-
-async def test_stale_reject_within_one_process_does_not_duplicate(redis_client):
-    """The same queue object claimed the message again after losing the lease.
-
-    ``reject`` cannot tell the two claims apart, so the first call is refused.
-    """
-    client, prefix = redis_client
-    queue = RedisQueue(client=client, prefix=prefix)
-    await queue.enqueue(message("m"))
-    await queue.dequeue(queues=["q"], timeout=1, lease_seconds=0.05)
-    await asyncio.sleep(0.1)
-    await queue.recover_expired()
-    await queue.dequeue(queues=["q"], timeout=1, lease_seconds=30)
-
-    with pytest.raises(MessageNotFoundError):
-        await queue.reject("m", queue="q", requeue=True)
-    assert (await queue.stats("q")).in_flight == 1
-    await queue.reject("m", queue="q", requeue=True)  # the remaining claim
-    stats = await queue.stats("q")
-    assert (stats.in_flight, stats.ready) == (0, 1)
 
 
 async def dispatch(persistence: RedisPersistence, message_id: str) -> None:
@@ -257,3 +217,56 @@ async def test_orphans_of_older_versions_are_relayed(redis_client, monkeypatch):
     assert await persistence.consume_outbox(limit=10) == []
     await asyncio.sleep(0.15)
     assert [r.id for r in await persistence.consume_outbox(limit=10)] == ["m"]
+
+
+@pytest.mark.parametrize("status", [TaskState.CLAIMED, TaskState.RUNNING])
+async def test_recovery_never_strands_an_expired_invocation(redis_client, status):
+    """An execution marked lost is not looked at again, so its invocation must
+    already be back in the queue at that moment."""
+    client, prefix = redis_client
+    persistence = RedisPersistence(client=client, prefix=prefix)
+    now = datetime.now(tz=UTC)
+
+    async def recover(_commands: int) -> None:
+        await persistence.requeue_expired_claims(now=now, lease_seconds=0)
+
+    async def expired_claim() -> None:
+        await persistence.save_invocation(
+            TaskInvocation(
+                id="inv",
+                task_name="demo",
+                queue="q",
+                status=status,
+                worker_id="dead",
+                created_at=now,
+            )
+        )
+        await persistence.start_execution(
+            ExecutionRecord(
+                id="exe",
+                invocation_id="inv",
+                attempt=1,
+                worker_id="dead",
+                started_at=now,
+                fence=1,
+                lease_expires_at=now - timedelta(seconds=5),
+            )
+        )
+
+    async def check(commands: int) -> None:
+        again = RedisPersistence(client=client, prefix=prefix)
+        await again.requeue_expired_claims(now=now, lease_seconds=0)
+        record = await again.get_invocation("inv")
+        assert record.status is TaskState.QUEUED, f"crash point {commands}"
+        [execution, *_] = (await again.get_execution_history("inv")).items
+        assert execution.status is ExecutionStatus.LOST
+        for state in TaskState:  # the status index moved along
+            ids = await client.smembers(f"{prefix}:idx:inv:status:{state.value}")
+            assert ids == ({"inv"} if state is TaskState.QUEUED else set())
+        await expired_claim()
+
+    await expired_claim()
+    assert await until_complete(client, recover, check) >= 1
+    # As on the other backends, a requeued invocation has no worker.
+    await recover(0)
+    assert (await persistence.get_invocation("inv")).worker_id is None

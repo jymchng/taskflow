@@ -22,8 +22,9 @@ import asyncio
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,10 @@ from taskflow.persistence.models import (
     WorkerRecord,
 )
 from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.workflow_documents import (
+    dump_workflow_document,
+    load_workflow_document,
+)
 from taskflow.queue.capabilities import QueueCapabilities
 from taskflow.results.protocols import ResultRecord
 from taskflow.serialization.json_serializer import JSONSerializer
@@ -55,7 +60,7 @@ __all__ = [
     "SQLiteResultStore",
 ]
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 
 # Migration DDL: additive, idempotent, applied to databases created with
 # schema version 1. New deployments get the same shape from _DDL.
@@ -290,6 +295,7 @@ CREATE TABLE IF NOT EXISTS workflows (
     created_at REAL,
     updated_at REAL
 );
+CREATE INDEX IF NOT EXISTS idx_workflows_status ON workflows (status, id);
 
 CREATE TABLE IF NOT EXISTS locks (
     key TEXT PRIMARY KEY,
@@ -459,6 +465,7 @@ class SQLiteQueue:
             queue_pause=True,
             purge=True,
             capacity_limits=False,
+            fenced_claims=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -599,22 +606,31 @@ class SQLiteQueue:
 
         return await self._db.run(_write)
 
-    async def acknowledge(self, message_id: str, *, queue: str) -> None:
+    async def acknowledge(
+        self, message_id: str, *, queue: str, claim: ClaimedMessage | None = None
+    ) -> None:
         def _write() -> None:
             def txn(conn: sqlite3.Connection) -> None:
-                cursor = conn.execute(
-                    "DELETE FROM messages WHERE id=? AND queue=? AND state='in_flight'",
-                    (message_id, queue),
-                )
-                if cursor.rowcount == 0:
-                    raise MessageNotFoundError(f"message {message_id} is not in flight")
+                sql = "DELETE FROM messages WHERE id=? AND queue=? AND state='in_flight'"
+                params: tuple[Any, ...] = (message_id, queue)
+                if claim is not None:
+                    sql += " AND lease_token=?"
+                    params = (*params, claim.lease.token)
+                if conn.execute(sql, params).rowcount == 0:
+                    raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
 
             self._db.transaction(txn)
 
         await self._db.run(_write)
 
     async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
     ) -> None:
         def _write() -> None:
             def txn(conn: sqlite3.Connection) -> None:
@@ -623,8 +639,8 @@ class SQLiteQueue:
                     "SELECT * FROM messages WHERE id=? AND queue=? AND state='in_flight'",
                     (message_id, queue),
                 ).fetchone()
-                if row is None:
-                    raise MessageNotFoundError(f"message {message_id} is not in flight")
+                if row is None or (claim is not None and row["lease_token"] != claim.lease.token):
+                    raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
                 if not requeue:
                     conn.execute("DELETE FROM messages WHERE id=?", (message_id,))
                     return
@@ -1008,38 +1024,40 @@ class SQLitePersistence:
         return await self._db.run(_read)
 
     # -- executions ----------------------------------------------------------
-    async def start_execution(self, record: ExecutionRecord) -> None:
-        def _write() -> None:
-            def txn(conn: sqlite3.Connection) -> None:
-                conn.execute(
-                    """UPDATE executions SET status='lost', finished_at=?
-                       WHERE invocation_id=? AND status='running' AND id<>?""",
-                    (_db_now(conn), record.invocation_id, record.id),
-                )
-                conn.execute(
-                    """INSERT OR REPLACE INTO executions
-                       (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
-                        result_ref, error, exc_type, traceback, fence, lease_expires)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        def _write() -> TaskInvocation | None:
+            def txn(conn: sqlite3.Connection) -> TaskInvocation | None:
+                now_ts = _db_now(conn)
+                cursor = conn.execute(
+                    """UPDATE invocations
+                       SET status='claimed', worker_id=?, attempts=?, updated_at=?
+                       WHERE id=? AND (status='queued' OR (status='claimed' AND NOT EXISTS (
+                           SELECT 1 FROM executions
+                           WHERE invocation_id=? AND status='running' AND lease_expires > ?)))""",
                     (
-                        record.id,
-                        record.invocation_id,
-                        record.attempt,
-                        record.status.value,
-                        record.worker_id,
-                        record.started_at.timestamp() if record.started_at else None,
-                        record.finished_at.timestamp() if record.finished_at else None,
-                        record.duration,
-                        record.result_ref,
-                        record.error,
-                        record.exc_type,
-                        record.traceback,
-                        record.fence,
-                        record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+                        execution.worker_id,
+                        execution.attempt,
+                        now_ts,
+                        execution.invocation_id,
+                        execution.invocation_id,
+                        now_ts,
                     ),
                 )
+                if cursor.rowcount == 0:
+                    return None
+                _insert_execution(conn, execution)
+                row = conn.execute(
+                    "SELECT * FROM invocations WHERE id=?", (execution.invocation_id,)
+                ).fetchone()
+                return _row_to_invocation(row, self._serializer)
 
-            self._db.transaction(txn)
+            return self._db.transaction(txn)
+
+        return await self._db.run(_write)
+
+    async def start_execution(self, record: ExecutionRecord) -> None:
+        def _write() -> None:
+            self._db.transaction(lambda conn: _insert_execution(conn, record))
 
         await self._db.run(_write)
 
@@ -1164,6 +1182,33 @@ class SQLitePersistence:
             self._db.transaction(txn)
 
         await self._db.run(_write)
+
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        def _write() -> bool:
+            def txn(conn: sqlite3.Connection) -> bool:
+                row = _schedule_to_row(record, self._serializer)
+                if expected_revision is None:
+                    marks = ", ".join(f":{c}" for c in row)
+                    cursor = conn.execute(
+                        f"INSERT OR IGNORE INTO schedules ({', '.join(row)}) VALUES ({marks})", row
+                    )
+                    return cursor.rowcount > 0
+                row["revision"] = expected_revision + 1
+                assigns = ", ".join(f"{c}=:{c}" for c in row if c not in _SCHEDULE_CLAIM_COLUMNS)
+                cursor = conn.execute(
+                    f"UPDATE schedules SET {assigns} WHERE id=:id AND revision=:expected_revision",
+                    {**row, "expected_revision": expected_revision},
+                )
+                return cursor.rowcount > 0
+
+            return bool(self._db.transaction(txn))
+
+        saved: bool = await self._db.run(_write)
+        if saved and expected_revision is not None:
+            record.revision = expected_revision + 1
+        return saved
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         def _read() -> ScheduleRecord | None:
@@ -1698,7 +1743,7 @@ class SQLitePersistence:
                        VALUES (?,?,?,?,?)""",
                     (
                         workflow_id,
-                        json.dumps({**document, "revision": revision + 1}, default=str),
+                        dump_workflow_document({**document, "revision": revision + 1}),
                         document.get("status", "running"),
                         created,
                         now_ts,
@@ -1715,7 +1760,7 @@ class SQLitePersistence:
             rows = self._db.query("SELECT document_json FROM workflows WHERE id=?", (workflow_id,))
             if not rows:
                 return None
-            return json.loads(rows[0]["document_json"])
+            return load_workflow_document(rows[0]["document_json"])
 
         return await self._db.run(_read)
 
@@ -1731,12 +1776,32 @@ class SQLitePersistence:
             total_row = self._db.query(f"SELECT COUNT(*) AS n FROM workflows {where}", params)
             total = int(total_row[0]["n"]) if total_row else 0
             rows = self._db.query(
-                f"SELECT document_json FROM workflows {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                f"SELECT document_json FROM workflows {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             )
-            return Page(items=[json.loads(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
+            return Page(items=[load_workflow_document(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
 
         return await self._db.run(_read)
+
+    async def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        # One statement per batch, so a workflow that moves between the statuses
+        # is seen under one of them; one index range per status.
+        ranges = " UNION ALL ".join(
+            """SELECT * FROM (SELECT id, document_json FROM workflows
+                              WHERE status=? AND id>? ORDER BY id LIMIT ?)"""
+            for _ in statuses
+        )
+
+        def _read(after: str) -> list[sqlite3.Row]:
+            params = [value for status in statuses for value in (status, after, batch_size)]
+            return self._db.query(f"{ranges} ORDER BY id LIMIT ?", (*params, batch_size))
+
+        after = ""
+        while rows := await self._db.run(partial(_read, after)):
+            after = rows[-1]["id"]
+            yield [load_workflow_document(row["document_json"]) for row in rows]
 
     # -- outbox ---------------------------------------------------------------------
     async def consume_outbox(
@@ -2231,6 +2296,10 @@ def _row_to_execution(row: sqlite3.Row) -> ExecutionRecord:
     )
 
 
+#: Written by claims and releases only.
+_SCHEDULE_CLAIM_COLUMNS = frozenset({"id", "locked_by", "lease_expires"})
+
+
 def _schedule_to_row(record: ScheduleRecord, serializer: JSONSerializer) -> dict[str, Any]:
     return {
         "id": record.id,
@@ -2331,6 +2400,37 @@ def _row_to_dead_letter(row: sqlite3.Row) -> DeadLetterRecord:
         archived=bool(row["archived"]) if "archived" in row.keys() else False,  # noqa: SIM118 - sqlite3.Row keys()
         archived_at=from_epoch(row["archived_at"]) if row["archived_at"] else None,
         tenant=row["tenant"] if "tenant" in row.keys() else None,  # noqa: SIM118 - sqlite3.Row keys()
+    )
+
+
+def _insert_execution(conn: sqlite3.Connection, record: ExecutionRecord) -> None:
+    """Store *record*, ending earlier claims, inside the caller's transaction."""
+    conn.execute(
+        """UPDATE executions SET status='lost', finished_at=?
+           WHERE invocation_id=? AND status='running' AND id<>?""",
+        (_db_now(conn), record.invocation_id, record.id),
+    )
+    conn.execute(
+        """INSERT OR REPLACE INTO executions
+           (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
+            result_ref, error, exc_type, traceback, fence, lease_expires)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            record.id,
+            record.invocation_id,
+            record.attempt,
+            record.status.value,
+            record.worker_id,
+            record.started_at.timestamp() if record.started_at else None,
+            record.finished_at.timestamp() if record.finished_at else None,
+            record.duration,
+            record.result_ref,
+            record.error,
+            record.exc_type,
+            record.traceback,
+            record.fence,
+            record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+        ),
     )
 
 

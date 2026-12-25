@@ -20,7 +20,7 @@ import dataclasses
 import heapq
 import itertools
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -146,6 +146,7 @@ class MemoryQueue:
             queue_pause=True,
             purge=True,
             capacity_limits=True,
+            fenced_claims=True,
         )
 
     # -- produce -----------------------------------------------------------
@@ -267,30 +268,43 @@ class MemoryQueue:
         state = self._state(claimed.message.queue)
         async with self._lock:
             pair = state.in_flight.get(claimed.message.id)
-            if pair is None:
-                from taskflow.exceptions import MessageNotFoundError
-
-                raise MessageNotFoundError(f"message {claimed.message.id} is not in flight")
+            if pair is None or pair[1].token != claimed.lease.token:
+                raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
             new_expiry = utcnow() + timedelta(seconds=lease_seconds)
             # The stored lease object is the authoritative one; update it in
             # place instead of rebuilding a LeaseInfo and a new tuple.
             pair[1].expires_at = new_expiry
             return new_expiry
 
-    async def acknowledge(self, message_id: str, *, queue: str) -> None:
-        state = self._state(queue)
-        async with self._lock:
-            if state.in_flight.pop(message_id, None) is None:
-                raise MessageNotFoundError(f"message {message_id} is not in flight on queue {queue!r}")
-
-    async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+    async def acknowledge(
+        self, message_id: str, *, queue: str, claim: ClaimedMessage | None = None
     ) -> None:
         state = self._state(queue)
         async with self._lock:
-            pair = state.in_flight.pop(message_id, None)
-            if pair is None:
-                raise MessageNotFoundError(f"message {message_id} is not in flight on queue {queue!r}")
+            pair = state.in_flight.get(message_id)
+            if pair is None or (claim is not None and pair[1].token != claim.lease.token):
+                raise MessageNotFoundError(
+                    f"message {message_id} is not in flight on queue {queue!r} for this claim"
+                )
+            del state.in_flight[message_id]
+
+    async def reject(
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
+    ) -> None:
+        state = self._state(queue)
+        async with self._lock:
+            pair = state.in_flight.get(message_id)
+            if pair is None or (claim is not None and pair[1].token != claim.lease.token):
+                raise MessageNotFoundError(
+                    f"message {message_id} is not in flight on queue {queue!r} for this claim"
+                )
+            del state.in_flight[message_id]
             if requeue:
                 message = pair[0]
                 if delay:
@@ -538,15 +552,47 @@ class MemoryPersistence:
             return self._invocations.get(entry[0])
 
     # -- executions --------------------------------------------------------
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        async with self._lock:
+            invocation = self._invocations.get(execution.invocation_id)
+            if invocation is None:
+                return None
+            now = utcnow()
+            if invocation.status is TaskState.CLAIMED:
+                for earlier_id in self._executions_by_invocation.get(invocation.id, ()):
+                    earlier = self._executions[earlier_id]
+                    expires = earlier.lease_expires_at
+                    if (
+                        earlier.status is ExecutionStatus.RUNNING
+                        and expires is not None
+                        and expires > now
+                    ):
+                        return None
+            elif invocation.status is not TaskState.QUEUED:
+                return None
+            updated = invocation.copy_with(
+                status=TaskState.CLAIMED,
+                worker_id=execution.worker_id,
+                attempts=execution.attempt,
+                updated_at=now,
+            )
+            self._invocations[invocation.id] = updated
+            self._insert_execution(execution)
+            return updated
+
     async def start_execution(self, record: ExecutionRecord) -> None:
         async with self._lock:
-            for earlier_id in self._executions_by_invocation.get(record.invocation_id, ()):
-                earlier = self._executions[earlier_id]
-                if earlier.status is ExecutionStatus.RUNNING:
-                    earlier.status = ExecutionStatus.LOST
-                    earlier.finished_at = utcnow()
-            self._executions[record.id] = record
-            self._executions_by_invocation.setdefault(record.invocation_id, []).append(record.id)
+            self._insert_execution(record)
+
+    def _insert_execution(self, record: ExecutionRecord) -> None:
+        """Store *record*, ending earlier claims; the lock is held."""
+        for earlier_id in self._executions_by_invocation.get(record.invocation_id, ()):
+            earlier = self._executions[earlier_id]
+            if earlier.status is ExecutionStatus.RUNNING:
+                earlier.status = ExecutionStatus.LOST
+                earlier.finished_at = utcnow()
+        self._executions[record.id] = record
+        self._executions_by_invocation.setdefault(record.invocation_id, []).append(record.id)
 
     async def complete_execution(
         self,
@@ -630,6 +676,21 @@ class MemoryPersistence:
                 record.revision = existing.revision + 1
             record.updated_at = utcnow()
             self._schedules[record.id] = record
+
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        async with self._lock:
+            existing = self._schedules.get(record.id)
+            if (existing.revision if existing is not None else None) != expected_revision:
+                return False
+            if existing is not None:
+                record.revision = existing.revision + 1
+                record.locked_by = existing.locked_by
+                record.lease_expires_at = existing.lease_expires_at
+            record.updated_at = utcnow()
+            self._schedules[record.id] = record
+            return True
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         async with self._lock:
@@ -941,6 +1002,18 @@ class MemoryPersistence:
             ]
             items = [_workflow_document(w) for w in records[offset : offset + limit]]
         return Page(items=items, total=len(records), offset=offset, limit=limit)
+
+    async def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        async with self._lock:
+            ids = [w.id for w in self._workflows.values() if w.status in statuses]
+        for start in range(0, len(ids), batch_size):
+            async with self._lock:
+                records = [self._workflows.get(i) for i in ids[start : start + batch_size]]
+                batch = [_workflow_document(w) for w in records if w and w.status in statuses]
+            if batch:
+                yield batch
 
     # -- outbox ---------------------------------------------------------------
     async def consume_outbox(

@@ -342,6 +342,47 @@ async def test_stale_owner_cannot_settle_the_new_owners_claim(scheduler, ending)
     ]
 
 
+async def test_worker_reclaiming_its_own_message_keeps_renewing(scheduler):
+    """The end of its lost first attempt must not stop renewals of the second."""
+    release = [asyncio.Event(), asyncio.Event()]
+    started = [asyncio.Event(), asyncio.Event()]
+    starts = []
+
+    @task(name="redelivery.reclaims_own")
+    async def body() -> str:
+        attempt = len(starts)
+        starts.append(1)
+        started[attempt].set()
+        await release[attempt].wait()
+        return f"attempt {attempt + 1}"
+
+    scheduler.register(body)
+    persistence = scheduler.persistence
+    async with running_worker(
+        scheduler, "a", concurrency=2, lease_seconds=3600, renew_every=3600
+    ) as worker:
+        handle = await scheduler.enqueue(body)
+        await asyncio.wait_for(started[0].wait(), 30)
+        await expire_leases(worker)
+        await asyncio.wait_for(started[1].wait(), 30)
+
+        release[0].set()
+        await eventually(lambda: asyncio.sleep(0, worker.counts["skipped_stale"] == 1), timeout=30)
+        current = (await persistence.get_execution_history(handle.id)).items[-1]
+        assert current.status is ExecutionStatus.RUNNING
+        # Shorten the lease, then let one heartbeat restore it.
+        assert await persistence.renew_execution_lease(
+            current.id, fence=current.fence, lease_seconds=60
+        )
+        await worker._heartbeat._renew_leases()
+        renewed = (await persistence.get_execution_history(handle.id)).items[-1]
+        assert (renewed.lease_expires_at - utcnow()).total_seconds() > 600
+
+        release[1].set()
+        assert await handle.result(timeout=30) == "attempt 2"
+    assert len(starts) == 2
+
+
 async def test_claim_taken_over_before_the_start_does_not_execute(scheduler):
     """Losing the claim while waiting to start must not run the body."""
     ran = []

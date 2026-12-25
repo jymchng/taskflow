@@ -32,8 +32,8 @@ backend is first-class: implement the protocol, pass the suite, ship it.
        async def enqueue(self, message: TaskMessage) -> None: ...
        async def dequeue(self, *, queues, timeout, lease_seconds) -> ClaimedMessage | None: ...
        async def renew_lease(self, claimed, *, lease_seconds) -> datetime: ...
-       async def acknowledge(self, message_id, *, queue) -> None: ...
-       async def reject(self, message_id, *, queue, requeue=False, delay=None) -> None: ...
+       async def acknowledge(self, message_id, *, queue, claim=None) -> None: ...
+       async def reject(self, message_id, *, queue, requeue=False, delay=None, claim=None) -> None: ...
        async def recover_expired(self) -> int: ...
        async def purge(self, queue) -> int: ...
        async def pause(self, queue) -> None: ...
@@ -71,6 +71,10 @@ backend is first-class: implement the protocol, pass the suite, ship it.
 - **Atomicity**: claims and CAS transitions must be atomic under concurrency —
   transactions (`FOR UPDATE SKIP LOCKED`), Lua scripts, or single-threaded
   primitives. Application-level check-then-write is not acceptable.
+- **Schedule writes**: implement `compare_and_save_schedule` atomically (insert
+  if absent, or update if the revision matches). Without it `@schedule()`
+  declarations still work, but a change made between the check and the write can
+  be overwritten.
 - **Clock**: use the backend clock in claim predicates where available
   (`now()`), so multi-host deployments tolerate drift.
 - **Leases**: expiry-based recovery is what makes worker crashes safe; a
@@ -80,12 +84,23 @@ backend is first-class: implement the protocol, pass the suite, ship it.
   `renew_execution_lease(execution_id, *, fence, lease_seconds) -> bool`: one
   atomic update that succeeds only while the execution is running under that
   fence. Without it, tasks longer than the lease are requeued while running.
+- **Atomic claims**: implement `claim_invocation(execution) -> TaskInvocation |
+  None` in one atomic operation (see `persistence/protocols.py`). Without it
+  workers change the status and store the execution in two steps, so a duplicate
+  message can take a `CLAIMED` invocation from a live worker.
 - **Fenced transitions**: declare `fenced_transitions=True` in
   `PersistenceCapabilities` only if `transition_invocation(owner=...)` checks,
   atomically with the status, that `owner.execution_id` is running under
   `owner.fence`, and `start_execution` atomically marks the invocation's other
   running executions `LOST`. Without the capability workers never pass `owner`,
   log a warning, and cannot stop a stale worker from overwriting a newer claim.
+- **Fenced claims**: declare `fenced_claims=True` in `QueueCapabilities` only if
+  `renew_lease()`, `acknowledge(claim=...)` and `reject(claim=...)` atomically
+  refuse, with `MessageNotFoundError`, a claim that is no longer the current one.
+  Compare something unique to each claim, such as the lease token. Workers then
+  pass the claim. Without the capability they call `acknowledge()` and `reject()`
+  without `claim`, and a worker that lost its lease can remove or requeue a
+  message its new owner is running.
 - **Fencing**: monotonic per-claim counters; persisted across releases of the
   lock/message so tokens never repeat.
 

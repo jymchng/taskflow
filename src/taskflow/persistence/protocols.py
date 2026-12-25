@@ -9,7 +9,7 @@ store.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
@@ -204,6 +204,17 @@ class PersistenceBackend(Protocol):
         supplied fence does not match the current claim (stale owner)."""
         ...
 
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        """Claim an invocation for *execution*, in one atomic operation.
+
+        Moves the invocation to ``CLAIMED`` with the execution's worker and
+        attempt, ends earlier running executions as ``LOST`` and stores the new
+        one. Returns ``None``, changing nothing, unless the invocation is
+        ``QUEUED``, or ``CLAIMED`` without a running execution whose lease is
+        still valid (its worker died).
+        """
+        ...
+
     async def renew_execution_lease(
         self, execution_id: str, *, fence: int, lease_seconds: float
     ) -> bool:
@@ -226,6 +237,18 @@ class PersistenceBackend(Protocol):
 
     # -- schedules -------------------------------------------------------
     async def save_schedule(self, record: ScheduleRecord) -> None: ...
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        """Save *record* only if the stored one is as expected, atomically.
+
+        ``None`` expects that no schedule has this id; otherwise the stored
+        revision must equal ``expected_revision``. On success the revision is
+        incremented (an insert keeps the record's own) and ``True`` returned;
+        ``False`` means nothing was written. An update never changes the claim
+        (``locked_by`` and its lease), which belongs to the engine holding it.
+        """
+        ...
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None: ...
     async def list_schedules(
         self, *, status: Any | None = None, limit: int = 100, offset: int = 0
@@ -365,10 +388,27 @@ class PersistenceBackend(Protocol):
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None: ...
     async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page:
-        """One page of workflow documents.
+        """One page of workflow documents, newest first.
 
+        Ordered by creation time, then by id, so saving a workflow again never
+        moves it and pages do not overlap while no workflow is added.
         Items are the same ``dict`` documents ``get_workflow_state`` returns,
-        never backend-specific record objects.
+        never backend-specific record objects. The list changes between pages;
+        use ``iter_workflows`` to visit every workflow.
+        """
+        ...
+
+    def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        """Every workflow document with one of *statuses*, in batches.
+
+        Holds at most one batch of documents in memory and may stay suspended
+        between batches for as long as the caller likes (up to an hour on
+        Redis). A workflow that has one of *statuses* during the whole
+        iteration is returned exactly once, even if it moves from one of them
+        to another. One that enters or leaves them meanwhile may be left out.
+        The order is unspecified.
         """
         ...
 

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -42,6 +42,10 @@ from taskflow.persistence.models import (
     WorkerRecord,
 )
 from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.workflow_documents import (
+    dump_workflow_document,
+    load_workflow_document,
+)
 from taskflow.queue.capabilities import QueueCapabilities
 from taskflow.results.protocols import ResultRecord
 from taskflow.serialization.json_serializer import JSONSerializer
@@ -284,6 +288,7 @@ CREATE TABLE IF NOT EXISTS tf_workflows (
     created_at DOUBLE PRECISION,
     updated_at DOUBLE PRECISION
 );
+CREATE INDEX IF NOT EXISTS tf_workflows_status_idx ON tf_workflows (status, id);
 
 CREATE TABLE IF NOT EXISTS tf_locks (
     key TEXT PRIMARY KEY,
@@ -486,6 +491,7 @@ class PostgresQueue(_PGBase):
             queue_pause=True,
             purge=True,
             capacity_limits=False,
+            fenced_claims=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -595,36 +601,42 @@ class PostgresQueue(_PGBase):
             raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
         return from_epoch(float(row["lease_expires"]))
 
-    async def acknowledge(self, message_id: str, *, queue: str) -> None:
-        status = await self._execute(
-            "DELETE FROM tf_messages WHERE id=%s AND queue=%s AND state='in_flight'",
-            (message_id, queue),
-        )
-        if "DELETE 0" in status:
-            raise MessageNotFoundError(f"message {message_id} is not in flight")
+    async def acknowledge(
+        self, message_id: str, *, queue: str, claim: ClaimedMessage | None = None
+    ) -> None:
+        # The same delete, with the same claim check, as dropping a message.
+        await self.reject(message_id, queue=queue, claim=claim)
 
     async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
     ) -> None:
+        owned = "WHERE id=%s AND queue=%s AND state='in_flight'"
+        owner: tuple[Any, ...] = (message_id, queue)
+        if claim is not None:
+            owned += " AND lease_token=%s"
+            owner = (*owner, claim.lease.token)
         if not requeue:
-            await self._execute(
-                "DELETE FROM tf_messages WHERE id=%s AND queue=%s AND state='in_flight'",
-                (message_id, queue),
-            )
-            return
-        if delay:
-            await self._execute(
-                """UPDATE tf_messages SET state='delayed',
-                   ready_at=(SELECT EXTRACT(EPOCH FROM now())) + %s, lease_token=NULL, lease_expires=NULL
-                   WHERE id=%s AND queue=%s AND state='in_flight'""",
-                (delay, message_id, queue),
+            status = await self._execute(f"DELETE FROM tf_messages {owned}", owner)
+        elif delay:
+            status = await self._execute(
+                f"""UPDATE tf_messages SET state='delayed',
+                    ready_at=(SELECT EXTRACT(EPOCH FROM now())) + %s, lease_token=NULL, lease_expires=NULL
+                    {owned}""",
+                (delay, *owner),
             )
         else:
-            await self._execute(
-                """UPDATE tf_messages SET state='ready', lease_token=NULL, lease_expires=NULL
-                   WHERE id=%s AND queue=%s AND state='in_flight'""",
-                (message_id, queue),
+            status = await self._execute(
+                f"UPDATE tf_messages SET state='ready', lease_token=NULL, lease_expires=NULL {owned}",
+                owner,
             )
+        if _update_count(status) == 0:
+            raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
 
     async def recover_expired(self) -> int:
         status = await self._execute(
@@ -924,41 +936,45 @@ class PostgresPersistence(_PGBase):
         return _row_to_invocation(row, self._serializer) if row else None
 
     # -- executions ----------------------------------------------------------
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        async def txn(cursor: Any) -> TaskInvocation | None:
+            # Executions first, then the invocation: recovery locks them in this
+            # order too. The UPDATE then reads both in a fresh snapshot.
+            await cursor.execute(
+                """SELECT 1 FROM tf_executions
+                   WHERE invocation_id=%s AND status='running' FOR UPDATE""",
+                (execution.invocation_id,),
+            )
+            await cursor.execute(
+                "SELECT 1 FROM tf_invocations WHERE id=%s FOR UPDATE", (execution.invocation_id,)
+            )
+            await cursor.execute(
+                """UPDATE tf_invocations i
+                   SET status='claimed', worker_id=%s, attempts=%s,
+                       updated_at=(SELECT EXTRACT(EPOCH FROM now()))
+                   WHERE id=%s AND (status='queued' OR (status='claimed' AND NOT EXISTS (
+                       SELECT 1 FROM tf_executions e
+                       WHERE e.invocation_id=i.id AND e.status='running'
+                         AND e.lease_expires > (SELECT EXTRACT(EPOCH FROM now())))))
+                   RETURNING *""",
+                (execution.worker_id, execution.attempt, execution.invocation_id),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            updated = _row_to_invocation(_describe(cursor, row), self._serializer)
+            await _insert_execution(cursor, execution)
+            return updated
+
+        return await self._transaction(txn)
+
     async def start_execution(self, record: ExecutionRecord) -> None:
         async def txn(cursor: Any) -> None:
             # Serializes concurrent starts, so each one sees the previous claim.
             await cursor.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (record.invocation_id,)
             )
-            await cursor.execute(
-                """UPDATE tf_executions
-                   SET status='lost', finished_at=(SELECT EXTRACT(EPOCH FROM now()))
-                   WHERE invocation_id=%s AND status='running' AND id<>%s""",
-                (record.invocation_id, record.id),
-            )
-            await cursor.execute(
-                """INSERT INTO tf_executions
-                   (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
-                    result_ref, error, exc_type, traceback, fence, lease_expires)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT (id) DO NOTHING""",
-                (
-                    record.id,
-                    record.invocation_id,
-                    record.attempt,
-                    record.status.value,
-                    record.worker_id,
-                    record.started_at.timestamp() if record.started_at else None,
-                    record.finished_at.timestamp() if record.finished_at else None,
-                    record.duration,
-                    record.result_ref,
-                    record.error,
-                    record.exc_type,
-                    record.traceback,
-                    record.fence,
-                    record.lease_expires_at.timestamp() if record.lease_expires_at else None,
-                ),
-            )
+            await _insert_execution(cursor, record)
 
         await self._transaction(txn)
 
@@ -1060,6 +1076,30 @@ class PostgresPersistence(_PGBase):
             )
 
         await self._transaction(txn)
+
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        row = _schedule_to_row(record, self._serializer)
+        if expected_revision is None:
+            marks = ", ".join(["%s"] * len(row))
+            status_msg = await self._execute(
+                f"""INSERT INTO tf_schedules ({', '.join(row)}) VALUES ({marks})
+                    ON CONFLICT (id) DO NOTHING""",
+                list(row.values()),
+            )
+            return _update_count(status_msg) > 0
+        row["revision"] = expected_revision + 1
+        columns = [c for c in row if c not in _SCHEDULE_CLAIM_COLUMNS]
+        status_msg = await self._execute(
+            f"""UPDATE tf_schedules SET {', '.join(f'{c}=%s' for c in columns)}
+                WHERE id=%s AND revision=%s""",
+            [*(row[c] for c in columns), record.id, expected_revision],
+        )
+        if _update_count(status_msg) == 0:
+            return False
+        record.revision = expected_revision + 1
+        return True
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         row = await self._fetchone("SELECT * FROM tf_schedules WHERE id=%s", (schedule_id,))
@@ -1481,7 +1521,7 @@ class PostgresPersistence(_PGBase):
     ) -> bool:
         status = document.get("status", "running")
         if expected_revision is not None:
-            payload = json.dumps({**document, "revision": expected_revision + 1}, default=str)
+            payload = dump_workflow_document({**document, "revision": expected_revision + 1})
             row = await self._fetchone(
                 """UPDATE tf_workflows SET document_json=%s::jsonb, status=%s,
                    updated_at=(SELECT EXTRACT(EPOCH FROM now()))
@@ -1497,7 +1537,7 @@ class PostgresPersistence(_PGBase):
                    EXCLUDED.document_json, '{revision}',
                    to_jsonb(COALESCE((tf_workflows.document_json->>'revision')::bigint, 0) + 1)),
                status=EXCLUDED.status, updated_at=(SELECT EXTRACT(EPOCH FROM now()))""",
-            (workflow_id, json.dumps({**document, "revision": 1}, default=str), status),
+            (workflow_id, dump_workflow_document({**document, "revision": 1}), status),
         )
         return True
 
@@ -1505,7 +1545,7 @@ class PostgresPersistence(_PGBase):
         row = await self._fetchone(
             "SELECT document_json FROM tf_workflows WHERE id=%s", (workflow_id,)
         )
-        return dict(row["document_json"]) if row else None
+        return load_workflow_document(row["document_json"]) if row else None
 
     async def list_workflows(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0
@@ -1518,10 +1558,30 @@ class PostgresPersistence(_PGBase):
         total_row = await self._fetchone(f"SELECT COUNT(*) AS n FROM tf_workflows {where}", params)
         total = int(total_row["n"]) if total_row else 0
         rows = await self._fetchall(
-            f"SELECT document_json FROM tf_workflows {where} ORDER BY created_at LIMIT %s OFFSET %s",
+            f"SELECT document_json FROM tf_workflows {where} ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
             (*params, limit, offset),
         )
-        return Page(items=[dict(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
+        return Page(items=[load_workflow_document(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
+
+    async def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        # One statement per batch, so a workflow that moves between the statuses
+        # is seen under one of them; one index range per status.
+        ranges = " UNION ALL ".join(
+            """(SELECT id, document_json FROM tf_workflows
+                WHERE status=%s AND id>%s ORDER BY id LIMIT %s)"""
+            for _ in statuses
+        )
+        query = f"SELECT * FROM ({ranges}) AS batch ORDER BY id LIMIT %s"
+        after = ""
+        while True:
+            params = [value for status in statuses for value in (status, after, batch_size)]
+            rows = await self._fetchall(query, (*params, batch_size))
+            if not rows:
+                return
+            after = rows[-1]["id"]
+            yield [load_workflow_document(row["document_json"]) for row in rows]
 
     # -- outbox ----------------------------------------------------------------------
     async def consume_outbox(
@@ -2000,6 +2060,10 @@ def _row_to_execution(row: dict[str, Any]) -> ExecutionRecord:
     )
 
 
+#: Written by claims and releases only.
+_SCHEDULE_CLAIM_COLUMNS = frozenset({"id", "locked_by", "lease_expires"})
+
+
 def _schedule_to_row(record: ScheduleRecord, serializer: JSONSerializer) -> dict[str, Any]:
     return {
         "id": record.id,
@@ -2112,6 +2176,39 @@ def _row_to_dead_letter(row: dict[str, Any]) -> DeadLetterRecord:
         archived=bool(row.get("archived")),
         archived_at=_ts("archived_at"),
         tenant=row.get("tenant"),
+    )
+
+
+async def _insert_execution(cursor: Any, record: ExecutionRecord) -> None:
+    """Store *record*, ending earlier claims, inside the caller's transaction."""
+    await cursor.execute(
+        """UPDATE tf_executions
+           SET status='lost', finished_at=(SELECT EXTRACT(EPOCH FROM now()))
+           WHERE invocation_id=%s AND status='running' AND id<>%s""",
+        (record.invocation_id, record.id),
+    )
+    await cursor.execute(
+        """INSERT INTO tf_executions
+           (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
+            result_ref, error, exc_type, traceback, fence, lease_expires)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT (id) DO NOTHING""",
+        (
+            record.id,
+            record.invocation_id,
+            record.attempt,
+            record.status.value,
+            record.worker_id,
+            record.started_at.timestamp() if record.started_at else None,
+            record.finished_at.timestamp() if record.finished_at else None,
+            record.duration,
+            record.result_ref,
+            record.error,
+            record.exc_type,
+            record.traceback,
+            record.fence,
+            record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+        ),
     )
 
 

@@ -245,6 +245,68 @@ async def test_failed_enqueue_is_retried_after_the_lease(pair, monkeypatch) -> N
     assert await _enqueued(first) == {"a": 1, "join": 1}
 
 
+# -- payloads over the limit ------------------------------------------------------
+@pytest.mark.parametrize("fanout", [False, True], ids=["step", "map"])
+async def test_refused_payload_fails_its_step_once(pair, fanout) -> None:
+    """A limit lowered while the workflow waits: no reservation is left behind."""
+    first, _ = pair
+    big = "x" * 5_000
+    refused = Step(task="b", map_over=["ok", big]) if fanout else Step(task="b", args=(big,))
+    handle = await first.run_workflow(Workflow(steps=[Step(task="a"), refused]))
+    failures: list[Any] = []
+    for scheduler in pair:
+        scheduler.config.payload_max_bytes = 1_000
+        scheduler.subscribe(failures.append, "WorkflowStepFailed")
+    await _finish(first, "a")
+    await _advance_everywhere(pair, handle.id)
+
+    state = await handle.status()
+    step = state["state"]["steps"]["b"]
+    assert (state["status"], step["status"]) == ("failed", "failed")
+    assert "exceeding payload_max_bytes=1000" in step["error"]
+    slot = step["fanout"][1] if fanout else step
+    assert slot["invocation_id"] is None and "reserved_at" not in slot
+    assert len(failures) == 1
+    assert await _enqueued(first) == ({"a": 1, "b": 1} if fanout else {"a": 1})
+
+
+async def test_crash_before_failing_a_refused_step_is_recovered(pair, monkeypatch) -> None:
+    first, second = pair
+    steps = [Step(task="a"), Step(task="b", args=("x" * 5_000,))]
+    handle = await first.run_workflow(Workflow(steps=steps))
+    for scheduler in pair:
+        scheduler.config.payload_max_bytes = 1_000
+
+    async def died(*args: Any) -> None: ...
+
+    monkeypatch.setattr(first._workflows, "_fail_refused", died)
+    await _finish(first, "a")
+    await first._workflows.advance(handle.id)
+    assert (await handle.status())["state"]["steps"]["b"]["status"] == "running"
+
+    await second._workflows.recover()  # the lease has not expired
+    assert (await handle.status())["status"] == "running"
+    _expire_leases(monkeypatch)
+    await second._workflows.recover()
+    assert (await handle.status())["status"] == "failed"
+    assert await _enqueued(first) == {"a": 1}
+
+
+async def test_retried_step_stays_accepted_across_a_crash(pair, monkeypatch) -> None:
+    first, second = pair
+    handle = await first.run_workflow(Workflow(steps=[Step(task="b", args=("x" * 5_000,))]))
+    await _finish(first, "b", TaskState.FAILED)
+    await first._workflows.advance(handle.id)
+    for scheduler in pair:
+        scheduler.config.payload_max_bytes = 1_000
+    with monkeypatch.context() as patch:
+        _crash_before_enqueue(patch, first)
+        assert await first.retry_workflow(handle.id)
+    _expire_leases(monkeypatch)
+    await second._workflows.recover()
+    assert await _enqueued(first) == {"b": 2}
+
+
 async def test_engine_recovers_a_lost_completion_event(tmp_path, monkeypatch) -> None:
     """The worker dies after acking the last member and before advancing."""
     scheduler = Scheduler(config=fast_config(cleanup_interval=0.1))
@@ -352,3 +414,102 @@ async def test_old_step_whose_invocation_is_gone_is_not_run_again(pair, monkeypa
     _expire_leases(monkeypatch)
     await _advance_everywhere(pair, handle.id)
     assert await _enqueued(first) == {}
+
+
+# -- cancellation between reserving and enqueuing (#279) -------------------------
+def _before_first_enqueue(
+    monkeypatch: pytest.MonkeyPatch, scheduler: Scheduler, action: Any
+) -> None:
+    """Run *action* after the reservation was saved and before it is enqueued."""
+    enqueue = scheduler.enqueue
+    pending = [action]
+
+    async def stalled(*args: Any, **kwargs: Any) -> Any:
+        if pending:
+            await pending.pop()()
+        return await enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler, "enqueue", stalled)
+
+
+async def _only_workflow(scheduler: Scheduler) -> str:
+    page = await scheduler.persistence.list_workflows()
+    return str(page.items[0]["id"])
+
+
+async def _statuses(scheduler: Scheduler) -> dict[str, TaskState]:
+    page = await scheduler.persistence.list_invocations(InvocationFilter(), limit=1000)
+    return {invocation.task_name: invocation.status for invocation in page.items}
+
+
+async def test_step_enqueued_after_a_cancel_does_not_run(pair, monkeypatch) -> None:
+    first, second = pair
+
+    async def cancel() -> None:
+        assert await second.cancel_workflow(await _only_workflow(second)) is True
+
+    _before_first_enqueue(monkeypatch, first, cancel)
+    handle = await first.run_workflow(Workflow(steps=[Step(task="a"), Step(task="b")]))
+    assert await _statuses(first) == {"a": TaskState.CANCELLED}
+    state = await handle.status()
+    assert state["status"] == "cancelled"
+    assert state["state"]["steps"]["a"]["status"] == "cancelled"
+
+
+async def test_map_stops_enqueuing_after_a_cancel(pair, monkeypatch) -> None:
+    first, second = pair
+    monkeypatch.setattr(runtime, "_CANCEL_CHECK_SECONDS", 0.0, raising=False)
+
+    async def cancel() -> None:
+        assert await second.cancel_workflow(await _only_workflow(second)) is True
+
+    _before_first_enqueue(monkeypatch, first, cancel)
+    await first.run_workflow(Workflow(steps=[Step(task="a", map_over=list(range(5)))]))
+    # The first member was past its check; it is cancelled afterwards.
+    assert await _enqueued(first) == {"a": 1}
+    assert await _statuses(first) == {"a": TaskState.CANCELLED}
+
+
+async def test_step_enqueued_after_the_workflow_failed_does_not_run(pair, monkeypatch) -> None:
+    first, second = pair
+    group = ParallelGroup([Step(task="a"), Step(task="b")])
+    handle = await first.run_workflow(Workflow(steps=[group, Step(task="c", depends_on=("a",))]))
+    await _finish(first, "a")
+
+    async def fail() -> None:
+        await _finish(second, "b", TaskState.FAILED)
+        await second._workflows.advance(handle.id)
+
+    _before_first_enqueue(monkeypatch, first, fail)
+    await first._workflows.advance(handle.id)
+    assert (await handle.status())["status"] == "failed"
+    assert (await _statuses(first))["c"] is TaskState.CANCELLED
+
+
+async def test_cancel_check_leaves_finished_steps_alone(pair, monkeypatch) -> None:
+    first, second = pair
+    handle = await first.run_workflow(Workflow(steps=[Step(task="a"), Step(task="b")]))
+    await _finish(first, "a")
+    enqueue = first.enqueue
+
+    async def finishes_at_once(*args: Any, **kwargs: Any) -> Any:
+        enqueued = await enqueue(*args, **kwargs)
+        await _finish(second, "b")
+        await second._workflows.advance(handle.id)
+        return enqueued
+
+    monkeypatch.setattr(first, "enqueue", finishes_at_once)
+    await first._workflows.advance(handle.id)
+    assert (await handle.status())["status"] == "completed"
+    assert await _statuses(first) == {"a": TaskState.SUCCEEDED, "b": TaskState.SUCCEEDED}
+
+
+async def test_recovery_does_not_enqueue_for_a_cancelled_workflow(pair, monkeypatch) -> None:
+    first, second = pair
+    with monkeypatch.context() as crashing:
+        _crash_before_enqueue(crashing, first)
+        handle = await first.run_workflow(Workflow(steps=[Step(task="a")]))
+    assert await handle.cancel() is True
+    monkeypatch.setattr(runtime, "_DISPATCH_LEASE_SECONDS", 0.0)
+    await second._workflows.recover()
+    assert await _enqueued(second) == {}

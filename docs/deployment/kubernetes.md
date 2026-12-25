@@ -10,10 +10,11 @@ One pod, with two containers sharing one SQLite database on the claim:
 - **scheduler** — fires due schedules; executes nothing itself.
 - **worker** — executes queued runs. Its scheduler engine is off.
 
-An init container creates the schedules that do not exist yet, by running a
-module you provide; `examples/distributed/schedules.py` is a working example.
-Do not use `@schedule()` for this: with a persistent store, it adds another
-copy of the schedule on every scheduler start, and each copy fires.
+For schedules without task arguments, `@schedule()` on the task is enough: the
+scheduler stores each one once, however often it starts. Schedules that pass
+arguments need the init container, which runs a module you provide to create the
+ones that do not exist yet; `examples/distributed/schedules.py` is a working
+example. Remove the init container if you do not need it.
 
 ### Replica limits
 

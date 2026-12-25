@@ -171,7 +171,7 @@ Every error uses the console envelope:
 | 403 | `invalid_token` |
 | 404 | `submission_not_found` |
 | 409 | `not_cancellable` |
-| 422 | `validation_error`, `unknown_task`, `invalid_arguments`, `reserved_kwarg`, `invalid_status`, `invalid_submission` |
+| 422 | `validation_error`, `unknown_task`, `invalid_arguments`, `reserved_kwarg`, `invalid_status`, `invalid_submission`, `payload_too_large` |
 
 ## Python client
 

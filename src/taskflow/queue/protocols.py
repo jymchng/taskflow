@@ -68,18 +68,41 @@ class QueueBackend(Protocol):
         ...
 
     async def renew_lease(self, claimed: ClaimedMessage, *, lease_seconds: float) -> datetime:
-        """Extend the lease of a claimed message; returns the new expiry."""
+        """Extend the lease of a claimed message; returns the new expiry.
+
+        Raises ``MessageNotFoundError`` when the message is no longer in flight
+        and, with the ``fenced_claims`` capability, when it was claimed again.
+        """
         ...
 
-    async def acknowledge(self, message_id: str, *, queue: str) -> None:
-        """Confirm successful processing; removes the message permanently."""
+    async def acknowledge(
+        self, message_id: str, *, queue: str, claim: ClaimedMessage | None = None
+    ) -> None:
+        """Confirm successful processing; removes the message permanently.
+
+        *claim* is what :meth:`dequeue` returned. With it, a caller whose lease
+        was lost and whose message was claimed again gets
+        ``MessageNotFoundError`` and nothing changes; without it, whichever
+        claim is in flight is settled. Workers pass it only to backends that
+        declare the ``fenced_claims`` capability, so others may omit the
+        parameter.
+        """
         ...
 
     async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
     ) -> None:
         """Negative acknowledgement: discard, requeue immediately, or requeue
-        after *delay* seconds (when ``delayed_delivery`` is supported)."""
+        after *delay* seconds (when ``delayed_delivery`` is supported).
+
+        *claim* works as in :meth:`acknowledge`.
+        """
         ...
 
     async def recover_expired(self) -> int:

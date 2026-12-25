@@ -76,6 +76,7 @@ _task_logger = logging.getLogger("taskflow.task")
 
 # Reused transition guards: allocating a frozenset per claim/finalize is pure
 # overhead on the hot path.
+_FROM_QUEUED = frozenset({TaskState.QUEUED})
 _FROM_CLAIMABLE = frozenset({TaskState.QUEUED, TaskState.CLAIMED})
 _FROM_CLAIMED = frozenset({TaskState.CLAIMED})
 _FROM_EXECUTING = frozenset({TaskState.CLAIMED, TaskState.RUNNING})
@@ -345,14 +346,7 @@ class Worker:
                 if self._stop_requested.is_set() or self._state is not WorkerState.RUNNING:
                     # Draining: hand the claim back instead of starting work
                     # that shutdown is not waiting for.
-                    try:
-                        await self._scheduler.queue.reject(
-                            claimed.message.id, queue=claimed.message.queue, requeue=True
-                        )
-                    except Exception:
-                        logger.warning(
-                            "could not requeue claimed message while draining", exc_info=True
-                        )
+                    await self._return_message(claimed)
                     self._capacity.release()
                     break
                 task = asyncio.create_task(self._process(claimed), name=self._process_task_name)
@@ -425,42 +419,35 @@ class Worker:
         # resolved against this worker's advertised capabilities. A mismatch
         # requeues the message (no claim, no execution, no fault counting).
         if not self._can_serve(definition):
-            await self._scheduler.queue.reject(message.id, queue=message.queue, requeue=True)
+            await self._return_message(claimed)
             await asyncio.sleep(self._mismatch_backoff)  # avoid a hot mismatch loop
             return
 
         # Queue-wait deadline (PRD 5.3): refuse executions whose wait budget
         # expired before they could start; they become TIMED_OUT, not FAILED.
+        # A claimed one is no longer waiting: the claim below decides about it.
         queue_wait_expired, waited = self._queue_wait_expired(invocation, definition)
-        if queue_wait_expired:
+        if queue_wait_expired and invocation.status is not TaskState.CLAIMED:
             await self._expire_queue_wait(claimed, invocation, definition, waited)
             return
 
         # Atomic duplicate-delivery guard.
-        updated = await persistence.transition_invocation(
-            message.invocation_id,
-            to_status=TaskState.CLAIMED,
-            expected_from=_FROM_CLAIMABLE,
-            worker_id=self._worker_id,
-            attempts=message.attempt + 1,
-        )
-        if updated is None:
-            await self._settle_unclaimable(claimed)
-            return
-
         execution_id = new_id("exe")
         started_at = utcnow()
-        await persistence.start_execution(
+        updated = await self._claim(
             ExecutionRecord(
                 id=execution_id,
                 invocation_id=message.invocation_id,
-                attempt=updated.attempts,
+                attempt=message.attempt + 1,
                 worker_id=self._worker_id,
                 started_at=started_at,
                 fence=claimed.lease.fence,
                 lease_expires_at=claimed.lease.expires_at,
             )
         )
+        if updated is None:
+            await self._settle_unclaimable(claimed)
+            return
 
         timeout = self._effective_timeout(invocation, definition)
         context = self._build_context(updated, execution_id, started_at, timeout, definition)
@@ -510,7 +497,7 @@ class Worker:
         finally:
             if soft_timeout_task is not None:
                 soft_timeout_task.cancel()
-            self._heartbeat.untrack(message.id)
+            self._heartbeat.untrack(execution_id)
             if slots_acquired:
                 await self._release_slots(definition, invocation, execution_id)
 
@@ -519,6 +506,25 @@ class Worker:
             await self._finalize(claimed, updated, definition, context, execution_id, outcome)
         except LeaseLostError:
             self._discard_stale(message.invocation_id)
+
+    async def _claim(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        persistence = self._scheduler.persistence
+        claim = getattr(persistence, "claim_invocation", None)
+        if claim is not None:
+            updated: TaskInvocation | None = await claim(execution)
+            return updated
+        # Third-party backend predating atomic claims. A claim without an
+        # execution record cannot be recovered, so it must stay claimable here.
+        updated = await persistence.transition_invocation(
+            execution.invocation_id,
+            to_status=TaskState.CLAIMED,
+            expected_from=_FROM_CLAIMABLE,
+            worker_id=execution.worker_id,
+            attempts=execution.attempt,
+        )
+        if updated is not None:
+            await persistence.start_execution(execution)
+        return updated
 
     def _supports_fencing(self) -> bool:
         persistence = self._scheduler.persistence
@@ -591,12 +597,21 @@ class Worker:
         message = claimed.message
         try:
             await self._scheduler.queue.reject(
-                message.id, queue=message.queue, requeue=True, delay=delay
+                message.id,
+                queue=message.queue,
+                requeue=True,
+                delay=delay,
+                **self._claim_argument(claimed),
             )
         except Exception as exc:
             logger.warning(
                 "could not requeue message %s: %r (lease expiry will redeliver)", message.id, exc
             )
+
+    def _claim_argument(self, claimed: ClaimedMessage) -> dict[str, ClaimedMessage]:
+        """Backends that cannot check the claim may not take the argument."""
+        fenced = getattr(self._scheduler.queue.capabilities(), "fenced_claims", False)
+        return {"claim": claimed} if fenced else {}
 
     async def _hand_back(self, claimed: ClaimedMessage, execution_id: str) -> None:
         """Stop the local attempt, release the record, then requeue the message.
@@ -634,7 +649,7 @@ class Worker:
             )
             return
         finally:
-            self._heartbeat.untrack(message.id)
+            self._heartbeat.untrack(execution_id)
         try:
             await persistence.complete_execution(
                 execution_id,
@@ -984,9 +999,7 @@ class Worker:
             updated = await scheduler.persistence.transition_invocation(
                 invocation.id,
                 to_status=TaskState.FAILED,
-                expected_from=frozenset(
-                    {TaskState.PENDING, TaskState.QUEUED, TaskState.CLAIMED, TaskState.SCHEDULED}
-                ),
+                expected_from=frozenset({TaskState.PENDING, TaskState.QUEUED, TaskState.SCHEDULED}),
                 last_error=error,
                 finished_at=utcnow(),
             )
@@ -1065,7 +1078,9 @@ class Worker:
 
     async def _safe_ack(self, claimed: ClaimedMessage) -> None:
         try:
-            await self._scheduler.queue.acknowledge(claimed.message.id, queue=claimed.message.queue)
+            await self._scheduler.queue.acknowledge(
+                claimed.message.id, queue=claimed.message.queue, **self._claim_argument(claimed)
+            )
         except Exception as exc:
             logger.warning(
                 "acknowledge failed for message %s: %r (lease expiry will redeliver)",
@@ -1170,7 +1185,7 @@ class Worker:
         updated = await self._scheduler.persistence.transition_invocation(
             invocation.id,
             to_status=TaskState.TIMED_OUT,
-            expected_from=_FROM_CLAIMABLE,
+            expected_from=_FROM_QUEUED,
             last_error=error,
             finished_at=utcnow(),
             worker_id=self._worker_id,
