@@ -57,6 +57,14 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Cancelling a task while its worker submits a retry, or a `schedule_once` run
+  just as it fires, can no longer be undone; the task could run after it was
+  reported as cancelled.
+- A task that fails finally always gets exactly one dead letter. It had none when
+  the worker died just after writing the failure, and a redelivered message of a
+  task no worker knows added a second one. Custom persistence backends should
+  implement the `transition_effects` capability; see
+  `docs/development/custom_backend.md`.
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the
