@@ -76,6 +76,7 @@ _task_logger = logging.getLogger("taskflow.task")
 
 # Reused transition guards: allocating a frozenset per claim/finalize is pure
 # overhead on the hot path.
+_FROM_QUEUED = frozenset({TaskState.QUEUED})
 _FROM_CLAIMABLE = frozenset({TaskState.QUEUED, TaskState.CLAIMED})
 _FROM_CLAIMED = frozenset({TaskState.CLAIMED})
 _FROM_EXECUTING = frozenset({TaskState.CLAIMED, TaskState.RUNNING})
@@ -431,36 +432,29 @@ class Worker:
 
         # Queue-wait deadline (PRD 5.3): refuse executions whose wait budget
         # expired before they could start; they become TIMED_OUT, not FAILED.
+        # A claimed one is no longer waiting: the claim below decides about it.
         queue_wait_expired, waited = self._queue_wait_expired(invocation, definition)
-        if queue_wait_expired:
+        if queue_wait_expired and invocation.status is not TaskState.CLAIMED:
             await self._expire_queue_wait(claimed, invocation, definition, waited)
             return
 
         # Atomic duplicate-delivery guard.
-        updated = await persistence.transition_invocation(
-            message.invocation_id,
-            to_status=TaskState.CLAIMED,
-            expected_from=_FROM_CLAIMABLE,
-            worker_id=self._worker_id,
-            attempts=message.attempt + 1,
-        )
-        if updated is None:
-            await self._settle_unclaimable(claimed)
-            return
-
         execution_id = new_id("exe")
         started_at = utcnow()
-        await persistence.start_execution(
+        updated = await self._claim(
             ExecutionRecord(
                 id=execution_id,
                 invocation_id=message.invocation_id,
-                attempt=updated.attempts,
+                attempt=message.attempt + 1,
                 worker_id=self._worker_id,
                 started_at=started_at,
                 fence=claimed.lease.fence,
                 lease_expires_at=claimed.lease.expires_at,
             )
         )
+        if updated is None:
+            await self._settle_unclaimable(claimed)
+            return
 
         timeout = self._effective_timeout(invocation, definition)
         context = self._build_context(updated, execution_id, started_at, timeout, definition)
@@ -519,6 +513,25 @@ class Worker:
             await self._finalize(claimed, updated, definition, context, execution_id, outcome)
         except LeaseLostError:
             self._discard_stale(message.invocation_id)
+
+    async def _claim(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        persistence = self._scheduler.persistence
+        claim = getattr(persistence, "claim_invocation", None)
+        if claim is not None:
+            updated: TaskInvocation | None = await claim(execution)
+            return updated
+        # Third-party backend predating atomic claims. A claim without an
+        # execution record cannot be recovered, so it must stay claimable here.
+        updated = await persistence.transition_invocation(
+            execution.invocation_id,
+            to_status=TaskState.CLAIMED,
+            expected_from=_FROM_CLAIMABLE,
+            worker_id=execution.worker_id,
+            attempts=execution.attempt,
+        )
+        if updated is not None:
+            await persistence.start_execution(execution)
+        return updated
 
     def _supports_fencing(self) -> bool:
         persistence = self._scheduler.persistence
@@ -984,9 +997,7 @@ class Worker:
             updated = await scheduler.persistence.transition_invocation(
                 invocation.id,
                 to_status=TaskState.FAILED,
-                expected_from=frozenset(
-                    {TaskState.PENDING, TaskState.QUEUED, TaskState.CLAIMED, TaskState.SCHEDULED}
-                ),
+                expected_from=frozenset({TaskState.PENDING, TaskState.QUEUED, TaskState.SCHEDULED}),
                 last_error=error,
                 finished_at=utcnow(),
             )
@@ -1170,7 +1181,7 @@ class Worker:
         updated = await self._scheduler.persistence.transition_invocation(
             invocation.id,
             to_status=TaskState.TIMED_OUT,
-            expected_from=_FROM_CLAIMABLE,
+            expected_from=_FROM_QUEUED,
             last_error=error,
             finished_at=utcnow(),
             worker_id=self._worker_id,
