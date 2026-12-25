@@ -51,6 +51,11 @@ async def waits() -> None:
     await asyncio.Event().wait()
 
 
+@task(name="reflect", description="Return the argument unchanged.")
+async def reflect(value: object) -> object:
+    return value
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(data_dir=tmp_path / "data", tick_interval=0.05, api_token=TOKEN)
@@ -58,7 +63,7 @@ def settings(tmp_path: Path) -> Settings:
 
 @pytest.fixture
 def app(settings: Settings) -> FastAPI:
-    return create_app(settings, tasks=[echo, boom, queuey, binary, waits])
+    return create_app(settings, tasks=[echo, boom, queuey, binary, waits, reflect])
 
 
 @pytest.fixture
@@ -408,3 +413,17 @@ def test_result_without_a_json_form_reports_an_error(app: FastAPI) -> None:
         assert body.json()["result"] is None
         assert body.json()["error"] == "result cannot be represented as JSON"
         assert client.get("/api/submissions", headers=AUTH).status_code == 200
+
+
+def test_submitted_type_tags_are_plain_data(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[object] = []
+    monkeypatch.setattr("tests.fixtures.typed_args.on_call", called.append, raising=False)
+    body = {"__tf": "enum", "cls": "tests.fixtures.typed_args.on_call", "v": "x"}
+    response = client.post(
+        "/api/submissions", json={"task_name": "reflect", "args": [body]}, headers=AUTH
+    )
+    assert response.status_code == 201, response.text
+    assert _wait_settled(client, response.json()["id"])["result"] == body
+    assert called == []

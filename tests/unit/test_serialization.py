@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+from collections import OrderedDict
 from datetime import UTC, date, datetime, time, timezone
 from decimal import Decimal
 from enum import Enum
@@ -224,3 +225,48 @@ def test_corrupt_stored_arguments_stay_unreadable(container: type, payload: str)
     assert find_unreadable(value, {}) is not None
     again = serializer.deserialize_arguments(serializer.serialize(value).decode(), container)
     assert again == value
+
+
+# -- type tags from untrusted data ------------------------------------------
+CALLS: list[object] = []
+
+
+def record_call(*args: object, **kwargs: object) -> str:
+    CALLS.append((args, kwargs))
+    return "called"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"__tf": "enum", "cls": f"{__name__}.record_call", "v": "x"},
+        {"__tf": "tuple", "v": [1]},
+        {"__tf": "unknown", "v": 1},
+        {"__tf": 1},
+        {"__tf": {"__tf": "tuple", "v": []}, "at": datetime(2026, 1, 1, tzinfo=UTC)},
+        OrderedDict({"__tf": "secret", "v": "env:HOME"}),
+    ],
+)
+def test_a_dict_that_looks_like_a_type_tag_stays_a_dict(value: dict[str, object]) -> None:
+    serializer = JSONSerializer(allow_all=True)
+    CALLS.clear()
+    for wrapped in (value, [value], {"a": value}, (value,)):
+        stored = serializer.serialize(wrapped)
+        assert serializer.deserialize(stored) == wrapped
+    kwargs = serializer.serialize({"a": value}).decode()
+    assert serializer.deserialize_arguments(kwargs, dict) == {"a": value}
+    assert CALLS == []
+
+
+@pytest.mark.parametrize(
+    ("tag", "content"),
+    [("enum", "x"), ("dataclass", {"x": 1}), ("pydantic", {"x": 1})],
+)
+def test_a_class_tag_only_builds_a_class_of_its_kind(tag: str, content: object) -> None:
+    serializer = JSONSerializer(allow_all=True)
+    CALLS.clear()
+    for path in (f"{__name__}.record_call", "decimal.Decimal"):
+        payload = json.dumps({"__tf": tag, "cls": path, "v": content}).encode()
+        with pytest.raises(DeserializationError, match=f"is not a class the {tag} tag"):
+            serializer.deserialize(payload)
+    assert CALLS == []

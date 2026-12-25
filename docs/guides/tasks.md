@@ -130,6 +130,13 @@ await scheduler.enqueue(send_report, api_key=SecretRef("env:REPORT_API_KEY"))
 and offers `resolve()` for `env:` style references. Sensitive-looking keys are
 redacted by `taskflow.secrets.redact_mapping` for application logging.
 
+## Arguments from untrusted sources
+
+taskflow marks values that JSON has no form for with a `__tf` key when it stores
+them. A dict of yours that has such a key, for example from a request body, is
+stored as data and reaches the task unchanged; it is never decoded as a type.
+Validate its content in the task as usual.
+
 ## Arguments that can no longer be read
 
 Enum, dataclass and pydantic arguments are stored with the path of their class.

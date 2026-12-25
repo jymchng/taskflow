@@ -163,6 +163,12 @@ versions follow [Semantic Versioning](https://semver.org).
   work, which failed the start or one of their operations with `deadlock
   detected`. On an up-to-date database it takes no table locks at all, so it does
   not wait for a running backup either.
+- Security: task arguments that came from outside as JSON could contain a
+  taskflow type tag (`{"__tf": ...}`). The SQLite, Redis and PostgreSQL backends
+  decoded it when they loaded the task and called whatever importable object it
+  named, whatever `serialization_allowed_imports` said. Such a dict is now stored
+  and returned as data, and a tag can only build an enum, dataclass or pydantic
+  model. Versions before this one cannot read a stored dict with a `__tf` key.
 - `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
   write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
   between the two writes left a run that stayed `scheduled` forever. Custom
