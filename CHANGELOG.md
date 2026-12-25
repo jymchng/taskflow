@@ -232,6 +232,12 @@ versions follow [Semantic Versioning](https://semver.org).
 - Composite `and` triggers end when a member has no more fires. They raised
   `AttributeError`, so the last fire was never dispatched and the engine retried
   the schedule forever. Exclusions of a nested composite are now respected.
+- Workflow wait steps: `wait_timeout` is enforced; a step with both a task and
+  `wait_for_event` runs its task after the event, with the payload as argument;
+  an event for another wait step is no longer lost while the workflow is
+  suspended. This also applies to workflows that are already suspended.
+- A workflow step that is being enqueued while the workflow is cancelled or
+  fails is now cancelled too, instead of running in a finished workflow.
 
 ### Performance
 
