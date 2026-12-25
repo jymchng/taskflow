@@ -186,11 +186,12 @@ async def test_shared_cron_spec_schedules_fire_independently(engine_scheduler) -
     engine = scheduler._engine
     first = await scheduler.schedule_cron(noop, cron="* * * * *")
     second = await scheduler.schedule_cron(noop, cron="* * * * *")
-    # A brand-new schedule has no last_run: the first (late) tick only records
-    # its advancement; the second tick sees a regular due fire.
+    # A brand-new schedule has no last_run: its late first fire is dispatched
+    # from the persisted due time, the second tick sees a regular due fire.
     clock.advance(61.0)
     await engine.tick_once(clock.now())
     fires_before = engine.fires_dispatched
+    assert fires_before == 2
     clock.advance(60.0)
 
     await engine.tick_once(clock.now())
@@ -198,7 +199,7 @@ async def test_shared_cron_spec_schedules_fire_independently(engine_scheduler) -
     assert engine.fires_dispatched - fires_before == 2
     for schedule in (first, second):
         record = await scheduler.get_schedule_record(schedule.id)
-        assert record.run_count == 1
+        assert record.run_count == 2
         assert record.next_run_at is not None
     from taskflow.persistence.protocols import InvocationFilter
 
@@ -208,8 +209,8 @@ async def test_shared_cron_spec_schedules_fire_independently(engine_scheduler) -
     second_page = await scheduler.persistence.list_invocations(
         InvocationFilter(schedule_id=second.id), limit=10
     )
-    assert len(first_page.items) == len(second_page.items) == 1
-    assert first_page.items[0].id != second_page.items[0].id
+    assert len(first_page.items) == len(second_page.items) == 2
+    assert {i.id for i in first_page.items}.isdisjoint(i.id for i in second_page.items)
 
 
 async def test_once_schedule_completes_after_tick(engine_scheduler) -> None:

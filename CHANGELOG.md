@@ -50,6 +50,12 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
+- Scheduler: the first fire of a schedule is no longer lost when the engine
+  reaches it late (after a restart or a slow tick). It now follows the
+  schedule's misfire policy for one-shot, cron, calendar and interval
+  schedules. A one-shot dropped by `skip` has its invocation cancelled, and a
+  one-shot whose invocation was already started or cancelled is not
+  dispatched again.
 
 ### Performance
 
