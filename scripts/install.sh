@@ -7,9 +7,9 @@
 # the chosen prefix (default: ~/.local) and needs no sudo.
 #
 # Examples:
-#   scripts/install.sh                          # latest taskflow from PyPI
+#   scripts/install.sh                          # the checkout this script is in
 #   scripts/install.sh --version 0.3.0          # a pinned release
-#   scripts/install.sh --from-source .           # this checkout (wheel build)
+#   scripts/install.sh --from-source ../other    # another checkout (wheel build)
 #   scripts/install.sh --prefix /opt/taskflow    # custom prefix
 #   scripts/install.sh --system                 # opt in to sudo/system install
 #   scripts/install.sh --dry-run                # print the plan, change nothing
@@ -22,6 +22,9 @@ set -euo pipefail
 
 PROG="install.sh"
 PACKAGE="taskflow"
+# The name "taskflow" on PyPI belongs to an unrelated OpenStack library, so
+# releases are installed from this repository's tags instead.
+REPO_URL="https://github.com/jymchng/taskflow"
 MIN_PY_MAJOR=3
 MIN_PY_MINOR=12
 DEFAULT_PYTHON="3.12"
@@ -74,8 +77,8 @@ Usage:
   ${PROG} [options]
 
 Options:
-  --version <ver>     taskflow version to install (default: latest release)
-  --from-source <p>   install from a local checkout instead of the package index
+  --version <ver>     install this release from GitHub, e.g. 0.3.0
+  --from-source <p>   install from this checkout (default: the one ${PROG} is in)
   --prefix <dir>      install prefix (default: ~/.local)
   --system            opt in to a system-wide install using sudo/root
   --dry-run           show what would happen without changing anything
@@ -164,6 +167,15 @@ PREFIX="${PREFIX%/}"
 
 if [ -n "$TASKFLOW_VERSION" ] && [ -n "$FROM_SOURCE" ]; then
     warn "--version is ignored when installing from source"
+fi
+
+if [ -z "$TASKFLOW_VERSION" ] && [ -z "$FROM_SOURCE" ]; then
+    SCRIPT_PATH="${BASH_SOURCE[0]:-}" # empty when the script is piped into bash
+    if [ -f "$SCRIPT_PATH" ] && [ -f "$(dirname "$SCRIPT_PATH")/../src/taskflow/__init__.py" ]; then
+        FROM_SOURCE="$(dirname "$SCRIPT_PATH")/.."
+    else
+        die "nothing to install: ${PROG} is not in a taskflow checkout. Pass --version <ver> for a release or --from-source <path> for a checkout."
+    fi
 fi
 
 if [ -n "$FROM_SOURCE" ]; then
@@ -396,6 +408,17 @@ bootstrap_uv() {
 }
 
 # ---------------------------------------------------------------------------
+# what to install
+# ---------------------------------------------------------------------------
+requirement() {
+    if [ -n "$FROM_SOURCE" ]; then
+        printf '%s' "$FROM_SOURCE"
+    else
+        printf '%s' "$PACKAGE @ $REPO_URL/archive/refs/tags/v${TASKFLOW_VERSION#v}.tar.gz"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # interpreter selection
 # ---------------------------------------------------------------------------
 ensure_python() {
@@ -442,14 +465,7 @@ install_with_uv() {
     export UV_TOOL_BIN_DIR="$PREFIX/bin"
     export UV_TOOL_DIR="$PREFIX/share/uv/tools"
 
-    args=(tool install --force --python "$PYTHON")
-    if [ -n "$FROM_SOURCE" ]; then
-        args+=("$FROM_SOURCE")
-    elif [ -n "$TASKFLOW_VERSION" ]; then
-        args+=("${PACKAGE}==${TASKFLOW_VERSION}")
-    else
-        args+=("$PACKAGE")
-    fi
+    args=(tool install --force --python "$PYTHON" "$(requirement)")
 
     step "Installing taskflow with uv into $PREFIX"
     log "    UV_TOOL_BIN_DIR=$UV_TOOL_BIN_DIR"
@@ -465,13 +481,7 @@ install_with_pip() {
     local venv="$PREFIX/share/taskflow/venv"
     local spec
 
-    if [ -n "$FROM_SOURCE" ]; then
-        spec="$FROM_SOURCE"
-    elif [ -n "$TASKFLOW_VERSION" ]; then
-        spec="${PACKAGE}==${TASKFLOW_VERSION}"
-    else
-        spec="$PACKAGE"
-    fi
+    spec="$(requirement)"
 
     if ! "$PYTHON" -m pip --version >/dev/null 2>&1; then
         die "Python at $PYTHON has no pip. Install pip or rerun without --no-uv so uv can manage the environment."

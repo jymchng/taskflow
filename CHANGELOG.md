@@ -321,6 +321,12 @@ versions follow [Semantic Versioning](https://semver.org).
   on SQLite, Redis and PostgreSQL. Datetimes, bytes, `Decimal` and `UUID` arrived
   as strings, tuples as lists. Workflows stored by earlier versions still load,
   and older instances can work on the same workflows.
+- `scripts/install.sh` installs this project. Without options, and with
+  `--version`, it asked PyPI for `taskflow`, which is OpenStack's unrelated
+  library, and failed. It now installs the checkout it is in, or the release tag
+  on GitHub for `--version`; copied out of a checkout, it needs one of
+  `--version` and `--from-source`. The documentation no longer says to
+  `pip install taskflow`.
 
 ### Performance
 

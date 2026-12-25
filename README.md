@@ -145,8 +145,12 @@ pip install -e ".[all]"              # every runtime integration
 pip install -e ".[dev]"              # tests, linting and type checking
 ```
 
-`sqlite` is an (empty) extra because SQLite ships with Python. From PyPI,
-replace `-e .` with the package name, e.g. `pip install "taskflow[web]"`.
+`sqlite` is an (empty) extra because SQLite ships with Python.
+
+**This project is not on PyPI.** `taskflow` there is OpenStack's unrelated
+library, so do not `pip install taskflow`. To install a release without a
+checkout, name its tag:
+`pip install "taskflow[web] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"`.
 
 The installer's flags, what it puts where, and uninstall steps are documented
 in [docs/installation.md](docs/installation.md).

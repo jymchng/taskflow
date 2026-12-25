@@ -49,8 +49,8 @@ tool instead of creating duplicates, and it only ever touches the
 ## Options
 
 ```
---version <ver>     taskflow version to install (default: latest release)
---from-source <p>   install from a local checkout instead of the package index
+--version <ver>     install this release from GitHub, e.g. 0.3.0
+--from-source <p>   install from this checkout (default: the one install.sh is in)
 --prefix <dir>      install prefix (default: ~/.local)
 --system            opt in to a system-wide install using sudo/root
 --dry-run           show what would happen without changing anything
@@ -61,9 +61,9 @@ tool instead of creating duplicates, and it only ever touches the
 Examples:
 
 ```bash
-./scripts/install.sh                          # latest taskflow from the package index
+./scripts/install.sh                          # the checkout the script is in
 ./scripts/install.sh --version 0.3.0          # a pinned release
-./scripts/install.sh --from-source .          # this checkout, built as a wheel
+./scripts/install.sh --from-source ../other   # another checkout, built as a wheel
 ./scripts/install.sh --prefix "$HOME/.taskflow"  # everything under a custom prefix
 ./scripts/install.sh --dry-run                # print the plan, change nothing
 ```
@@ -127,14 +127,23 @@ The installer prints the exact uninstall command for the method it used.
 If you already have Python 3.12+:
 
 ```bash
-pip install taskflow                 # core: memory + SQLite, no dependencies
-pip install "taskflow[web]"          # web console / remote submission API
-pip install "taskflow[all]"          # every runtime integration
+pip install -e .                     # core: memory + SQLite, no dependencies
+pip install -e ".[web]"              # web console / remote submission API
+pip install -e ".[all]"              # every runtime integration
 ```
 
-From a checkout use `pip install -e .` (optionally with an extra such as
-`".[redis]"`). See [getting_started.md](getting_started.md) for the first
-task and [pyproject.toml](../pyproject.toml) for the full extras list.
+Without a checkout, install a release by its tag:
+
+```bash
+pip install "taskflow[web] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"
+```
+
+> **Do not run `pip install taskflow` in a new environment.** That name on PyPI
+> is OpenStack's unrelated TaskFlow library. Once this project is installed,
+> `pip install "taskflow[redis]"`, as the CLI's hints suggest, adds the extra to
+> it and does not replace it.
+
+See [getting_started.md](getting_started.md) for the first task and [pyproject.toml](../pyproject.toml) for the full extras list.
 
 ## Troubleshooting
 
@@ -157,7 +166,7 @@ home, or use `--system`.
 
 **Unsupported OS**
 Only Linux (including WSL) and macOS are supported. On other systems use
-`pip install taskflow` with your own Python 3.12+.
+[pip](#pip--uv) with your own Python 3.12+.
 
 **Want to see the plan first?**
 Run with `--dry-run`; nothing is downloaded or written.
