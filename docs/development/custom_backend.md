@@ -84,6 +84,10 @@ backend is first-class: implement the protocol, pass the suite, ship it.
   `renew_execution_lease(execution_id, *, fence, lease_seconds) -> bool`: one
   atomic update that succeeds only while the execution is running under that
   fence. Without it, tasks longer than the lease are requeued while running.
+- **Atomic claims**: implement `claim_invocation(execution) -> TaskInvocation |
+  None` in one atomic operation (see `persistence/protocols.py`). Without it
+  workers change the status and store the execution in two steps, so a duplicate
+  message can take a `CLAIMED` invocation from a live worker.
 - **Fenced transitions**: declare `fenced_transitions=True` in
   `PersistenceCapabilities` only if `transition_invocation(owner=...)` checks,
   atomically with the status, that `owner.execution_id` is running under

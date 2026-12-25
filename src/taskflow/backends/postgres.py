@@ -938,41 +938,45 @@ class PostgresPersistence(_PGBase):
         return _row_to_invocation(row, self._serializer) if row else None
 
     # -- executions ----------------------------------------------------------
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        async def txn(cursor: Any) -> TaskInvocation | None:
+            # Executions first, then the invocation: recovery locks them in this
+            # order too. The UPDATE then reads both in a fresh snapshot.
+            await cursor.execute(
+                """SELECT 1 FROM tf_executions
+                   WHERE invocation_id=%s AND status='running' FOR UPDATE""",
+                (execution.invocation_id,),
+            )
+            await cursor.execute(
+                "SELECT 1 FROM tf_invocations WHERE id=%s FOR UPDATE", (execution.invocation_id,)
+            )
+            await cursor.execute(
+                """UPDATE tf_invocations i
+                   SET status='claimed', worker_id=%s, attempts=%s,
+                       updated_at=(SELECT EXTRACT(EPOCH FROM now()))
+                   WHERE id=%s AND (status='queued' OR (status='claimed' AND NOT EXISTS (
+                       SELECT 1 FROM tf_executions e
+                       WHERE e.invocation_id=i.id AND e.status='running'
+                         AND e.lease_expires > (SELECT EXTRACT(EPOCH FROM now())))))
+                   RETURNING *""",
+                (execution.worker_id, execution.attempt, execution.invocation_id),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            updated = _row_to_invocation(_describe(cursor, row), self._serializer)
+            await _insert_execution(cursor, execution)
+            return updated
+
+        return await self._transaction(txn)
+
     async def start_execution(self, record: ExecutionRecord) -> None:
         async def txn(cursor: Any) -> None:
             # Serializes concurrent starts, so each one sees the previous claim.
             await cursor.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (record.invocation_id,)
             )
-            await cursor.execute(
-                """UPDATE tf_executions
-                   SET status='lost', finished_at=(SELECT EXTRACT(EPOCH FROM now()))
-                   WHERE invocation_id=%s AND status='running' AND id<>%s""",
-                (record.invocation_id, record.id),
-            )
-            await cursor.execute(
-                """INSERT INTO tf_executions
-                   (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
-                    result_ref, error, exc_type, traceback, fence, lease_expires)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT (id) DO NOTHING""",
-                (
-                    record.id,
-                    record.invocation_id,
-                    record.attempt,
-                    record.status.value,
-                    record.worker_id,
-                    record.started_at.timestamp() if record.started_at else None,
-                    record.finished_at.timestamp() if record.finished_at else None,
-                    record.duration,
-                    record.result_ref,
-                    record.error,
-                    record.exc_type,
-                    record.traceback,
-                    record.fence,
-                    record.lease_expires_at.timestamp() if record.lease_expires_at else None,
-                ),
-            )
+            await _insert_execution(cursor, record)
 
         await self._transaction(txn)
 
@@ -2174,6 +2178,39 @@ def _row_to_dead_letter(row: dict[str, Any]) -> DeadLetterRecord:
         archived=bool(row.get("archived")),
         archived_at=_ts("archived_at"),
         tenant=row.get("tenant"),
+    )
+
+
+async def _insert_execution(cursor: Any, record: ExecutionRecord) -> None:
+    """Store *record*, ending earlier claims, inside the caller's transaction."""
+    await cursor.execute(
+        """UPDATE tf_executions
+           SET status='lost', finished_at=(SELECT EXTRACT(EPOCH FROM now()))
+           WHERE invocation_id=%s AND status='running' AND id<>%s""",
+        (record.invocation_id, record.id),
+    )
+    await cursor.execute(
+        """INSERT INTO tf_executions
+           (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
+            result_ref, error, exc_type, traceback, fence, lease_expires)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT (id) DO NOTHING""",
+        (
+            record.id,
+            record.invocation_id,
+            record.attempt,
+            record.status.value,
+            record.worker_id,
+            record.started_at.timestamp() if record.started_at else None,
+            record.finished_at.timestamp() if record.finished_at else None,
+            record.duration,
+            record.result_ref,
+            record.error,
+            record.exc_type,
+            record.traceback,
+            record.fence,
+            record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+        ),
     )
 
 

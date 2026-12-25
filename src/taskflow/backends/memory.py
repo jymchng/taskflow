@@ -548,15 +548,47 @@ class MemoryPersistence:
             return self._invocations.get(entry[0])
 
     # -- executions --------------------------------------------------------
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        async with self._lock:
+            invocation = self._invocations.get(execution.invocation_id)
+            if invocation is None:
+                return None
+            now = utcnow()
+            if invocation.status is TaskState.CLAIMED:
+                for earlier_id in self._executions_by_invocation.get(invocation.id, ()):
+                    earlier = self._executions[earlier_id]
+                    expires = earlier.lease_expires_at
+                    if (
+                        earlier.status is ExecutionStatus.RUNNING
+                        and expires is not None
+                        and expires > now
+                    ):
+                        return None
+            elif invocation.status is not TaskState.QUEUED:
+                return None
+            updated = invocation.copy_with(
+                status=TaskState.CLAIMED,
+                worker_id=execution.worker_id,
+                attempts=execution.attempt,
+                updated_at=now,
+            )
+            self._invocations[invocation.id] = updated
+            self._insert_execution(execution)
+            return updated
+
     async def start_execution(self, record: ExecutionRecord) -> None:
         async with self._lock:
-            for earlier_id in self._executions_by_invocation.get(record.invocation_id, ()):
-                earlier = self._executions[earlier_id]
-                if earlier.status is ExecutionStatus.RUNNING:
-                    earlier.status = ExecutionStatus.LOST
-                    earlier.finished_at = utcnow()
-            self._executions[record.id] = record
-            self._executions_by_invocation.setdefault(record.invocation_id, []).append(record.id)
+            self._insert_execution(record)
+
+    def _insert_execution(self, record: ExecutionRecord) -> None:
+        """Store *record*, ending earlier claims; the lock is held."""
+        for earlier_id in self._executions_by_invocation.get(record.invocation_id, ()):
+            earlier = self._executions[earlier_id]
+            if earlier.status is ExecutionStatus.RUNNING:
+                earlier.status = ExecutionStatus.LOST
+                earlier.finished_at = utcnow()
+        self._executions[record.id] = record
+        self._executions_by_invocation.setdefault(record.invocation_id, []).append(record.id)
 
     async def complete_execution(
         self,

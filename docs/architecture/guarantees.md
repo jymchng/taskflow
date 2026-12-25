@@ -93,8 +93,14 @@ What fencing does not cover:
 ## Duplicate delivery
 
 Redelivery of a message whose invocation is already terminal is detected by
-the claim CAS (status no longer in `{QUEUED, CLAIMED}`) and acked without
+the claim and acked without
 executing. Verified by `test_duplicate_delivery_is_executed_once`.
+
+A claim moves the invocation to `CLAIMED` and stores the attempt with its lease
+in one atomic operation. While that lease is valid, no other worker can claim
+the invocation; a duplicate message is deferred as described below. An
+invocation left `CLAIMED` by a dead worker can be claimed again once the lease
+has expired.
 
 A message whose invocation is still `RUNNING` is **never acked and never used
 to take the invocation over**. The worker cannot tell a crashed owner from a
@@ -171,10 +177,16 @@ happens before the original message is acked.
 On backends with real transactions (SQLite, PostgreSQL), saving an invocation
 and its dispatch intent commit in **one transaction**; the engine relays
 outbox rows to the queue afterwards. This prevents committing a task record
-with no dispatch intent. The relay itself is at-least-once: a crash between
-enqueue and mark-sent can duplicate a *delivery* (not an execution) — handled
-by duplicate-delivery protection. Redis uses an atomic list relay with the
-same documented caveat.
+with no dispatch intent. Redis uses an atomic list relay.
+
+A scheduler claims records under a 30 second lease before relaying them, so any
+number of schedulers relay each record once. If one dies, another relays its
+records after the lease. The relay is still at-least-once: a crash between
+enqueue and mark-sent, or a queue call that stalls past the lease, can duplicate
+a *delivery*, which duplicate-delivery protection handles.
+
+**Rolling upgrades:** schedulers of an older version relay without a lease and
+their workers claim in two steps. Duplicates end once the last one has stopped.
 
 ## Workflow transitions
 

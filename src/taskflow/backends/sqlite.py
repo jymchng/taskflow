@@ -1021,38 +1021,40 @@ class SQLitePersistence:
         return await self._db.run(_read)
 
     # -- executions ----------------------------------------------------------
-    async def start_execution(self, record: ExecutionRecord) -> None:
-        def _write() -> None:
-            def txn(conn: sqlite3.Connection) -> None:
-                conn.execute(
-                    """UPDATE executions SET status='lost', finished_at=?
-                       WHERE invocation_id=? AND status='running' AND id<>?""",
-                    (_db_now(conn), record.invocation_id, record.id),
-                )
-                conn.execute(
-                    """INSERT OR REPLACE INTO executions
-                       (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
-                        result_ref, error, exc_type, traceback, fence, lease_expires)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        def _write() -> TaskInvocation | None:
+            def txn(conn: sqlite3.Connection) -> TaskInvocation | None:
+                now_ts = _db_now(conn)
+                cursor = conn.execute(
+                    """UPDATE invocations
+                       SET status='claimed', worker_id=?, attempts=?, updated_at=?
+                       WHERE id=? AND (status='queued' OR (status='claimed' AND NOT EXISTS (
+                           SELECT 1 FROM executions
+                           WHERE invocation_id=? AND status='running' AND lease_expires > ?)))""",
                     (
-                        record.id,
-                        record.invocation_id,
-                        record.attempt,
-                        record.status.value,
-                        record.worker_id,
-                        record.started_at.timestamp() if record.started_at else None,
-                        record.finished_at.timestamp() if record.finished_at else None,
-                        record.duration,
-                        record.result_ref,
-                        record.error,
-                        record.exc_type,
-                        record.traceback,
-                        record.fence,
-                        record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+                        execution.worker_id,
+                        execution.attempt,
+                        now_ts,
+                        execution.invocation_id,
+                        execution.invocation_id,
+                        now_ts,
                     ),
                 )
+                if cursor.rowcount == 0:
+                    return None
+                _insert_execution(conn, execution)
+                row = conn.execute(
+                    "SELECT * FROM invocations WHERE id=?", (execution.invocation_id,)
+                ).fetchone()
+                return _row_to_invocation(row, self._serializer)
 
-            self._db.transaction(txn)
+            return self._db.transaction(txn)
+
+        return await self._db.run(_write)
+
+    async def start_execution(self, record: ExecutionRecord) -> None:
+        def _write() -> None:
+            self._db.transaction(lambda conn: _insert_execution(conn, record))
 
         await self._db.run(_write)
 
@@ -2395,6 +2397,37 @@ def _row_to_dead_letter(row: sqlite3.Row) -> DeadLetterRecord:
         archived=bool(row["archived"]) if "archived" in row.keys() else False,  # noqa: SIM118 - sqlite3.Row keys()
         archived_at=from_epoch(row["archived_at"]) if row["archived_at"] else None,
         tenant=row["tenant"] if "tenant" in row.keys() else None,  # noqa: SIM118 - sqlite3.Row keys()
+    )
+
+
+def _insert_execution(conn: sqlite3.Connection, record: ExecutionRecord) -> None:
+    """Store *record*, ending earlier claims, inside the caller's transaction."""
+    conn.execute(
+        """UPDATE executions SET status='lost', finished_at=?
+           WHERE invocation_id=? AND status='running' AND id<>?""",
+        (_db_now(conn), record.invocation_id, record.id),
+    )
+    conn.execute(
+        """INSERT OR REPLACE INTO executions
+           (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
+            result_ref, error, exc_type, traceback, fence, lease_expires)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            record.id,
+            record.invocation_id,
+            record.attempt,
+            record.status.value,
+            record.worker_id,
+            record.started_at.timestamp() if record.started_at else None,
+            record.finished_at.timestamp() if record.finished_at else None,
+            record.duration,
+            record.result_ref,
+            record.error,
+            record.exc_type,
+            record.traceback,
+            record.fence,
+            record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+        ),
     )
 
 
