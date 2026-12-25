@@ -93,6 +93,8 @@ _RESULT_GRACE_SECONDS = 1.0
 _ALL_SCHEDULES = 2**31 - 1
 #: How often one task's declarations are planned anew after a lost write.
 _DECLARATION_ATTEMPTS = 50
+#: How often ``resume_schedule`` starts over after a concurrent change.
+_RESUME_ATTEMPTS = 10
 
 __all__ = ["BulkRetryResult", "Scheduler"]
 
@@ -846,23 +848,47 @@ class Scheduler:
         await self._audit("schedule.pause", "schedule", schedule_id, actor=actor)
 
     async def resume_schedule(self, schedule_id: str, *, actor: str = "api") -> None:
+        """Let a schedule fire again, from its next run that is still ahead.
+
+        Runs missed while it was paused are skipped, except that of a one-off.
+        A schedule whose ``end_at`` leaves no further run becomes ``COMPLETED``.
+        """
         await self._ensure_started()
-        record = await self.get_schedule_record(schedule_id)
-        if record is None:
-            raise ScheduleNotFoundError(schedule_id)
-        now = await self.persistence.now()
-        trigger = build_trigger(record.trigger, default_timezone=record.timezone)
-        anchor = record.start_at or record.created_at or now
-        record.next_run_at = _owed_one_off(record, trigger) or trigger.next_fire_time(
-            after=max(to_utc(now), to_utc(record.next_run_at or now)),
-            anchor=to_utc(anchor),
-            last_fire=record.last_run_at,
+        for _attempt in range(_RESUME_ATTEMPTS):
+            stored = await self.get_schedule_record(schedule_id)
+            if stored is None:
+                raise ScheduleNotFoundError(schedule_id)
+            if stored.status is ScheduleStatus.ACTIVE and stored.next_run_at is not None:
+                return  # nothing to resume, and a run that is due stays due
+            # A copy: the memory backend hands out the record it stores.
+            record = dataclasses.replace(stored)
+            expected_revision = stored.revision
+            now = await self.persistence.now()
+            trigger = build_trigger(record.trigger, default_timezone=record.timezone)
+            record.next_run_at = _next_run(record, trigger, now)
+            ended = (
+                record.end_at is not None
+                and record.next_run_at is not None
+                and to_utc(record.next_run_at) > to_utc(record.end_at)
+            )
+            record.status = ScheduleStatus.COMPLETED if ended else ScheduleStatus.ACTIVE
+            if await self._compare_and_save(record, expected_revision=expected_revision):
+                break
+        else:
+            raise ConfigurationError(f"schedule {schedule_id} kept changing; it was not resumed")
+        if ended:
+            logger.info("schedule %s ended at %s; it has no run left", schedule_id, record.end_at)
+            self._note_schedule_removed(schedule_id)
+        else:
+            self._note_schedule_saved(record)
+            self.events.emit(_event("ScheduleResumed", schedule_id=schedule_id))
+        await self._audit(
+            "schedule.resume",
+            "schedule",
+            schedule_id,
+            actor=actor,
+            details={"status": record.status.value},
         )
-        record.status = ScheduleStatus.ACTIVE
-        await self.persistence.save_schedule(record)
-        self._note_schedule_saved(record)
-        self.events.emit(_event("ScheduleResumed", schedule_id=schedule_id))
-        await self._audit("schedule.resume", "schedule", schedule_id, actor=actor)
 
     async def cancel_schedule(self, schedule_id: str, *, actor: str = "api") -> None:
         await self._ensure_started()
@@ -909,6 +935,7 @@ class Scheduler:
         record = await self.get_schedule_record(schedule_id)
         if record is None:
             raise ScheduleNotFoundError(schedule_id)
+        timing = (dict(record.trigger), record.timezone, record.start_at)
         if trigger is not None:
             record.trigger = dict(trigger)
             build_trigger(record.trigger, default_timezone=timezone or record.timezone)  # validation
@@ -928,16 +955,11 @@ class Scheduler:
             record.priority = priority
         now = await self.persistence.now()
         built = build_trigger(record.trigger, default_timezone=record.timezone)
-        anchor = record.start_at or record.created_at or now
         if trigger is not None and isinstance(built, OnceTrigger):
-            owed: datetime | None = to_utc(built.run_at)  # asked for just now
+            record.next_run_at = to_utc(built.run_at)  # asked for just now
         else:
-            owed = _owed_one_off(record, built)
-        record.next_run_at = owed or built.next_fire_time(
-            after=max(to_utc(now), to_utc(record.next_run_at or now)),
-            anchor=to_utc(anchor),
-            last_fire=record.last_run_at,
-        )
+            same_timing = timing == (record.trigger, record.timezone, record.start_at)
+            record.next_run_at = _next_run(record, built, now, keep=same_timing)
         record.status = ScheduleStatus.ACTIVE
         await self.persistence.save_schedule(record)
         self._note_schedule_saved(record)
@@ -2229,6 +2251,27 @@ def _saves_run_with_schedule(persistence: Any) -> bool:
         next((c for c in type(persistence).__mro__ if name in vars(c)), None) for name in names
     }
     return len(owners) == 1
+
+
+def _next_run(
+    record: ScheduleRecord, trigger: Any, now: datetime, *, keep: bool = True
+) -> datetime | None:
+    """The run *record* continues with: with *keep*, its stored one if still ahead.
+
+    Computing it anew would move jittered and fixed-delay runs. Every change of
+    the timing recomputes the stored one, so it always belongs to the trigger.
+    """
+    if (owed := _owed_one_off(record, trigger)) is not None:
+        return owed
+    now = to_utc(now)
+    if keep and record.next_run_at is not None and to_utc(record.next_run_at) > now:
+        return record.next_run_at
+    upcoming: datetime | None = trigger.next_fire_time(
+        after=max(now, to_utc(record.start_at or now)),
+        anchor=to_utc(record.start_at or record.created_at or now),
+        last_fire=record.last_run_at,
+    )
+    return upcoming
 
 
 def _owed_one_off(record: ScheduleRecord, trigger: Any) -> datetime | None:

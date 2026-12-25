@@ -137,7 +137,7 @@ OpenAPI document: `/api/openapi.json`.
 | PATCH | `/api/schedules/{id}` | Update trigger/queue/description/limits/enabled |
 | DELETE | `/api/schedules/{id}` | Delete (`204`) |
 | POST | `/api/schedules/{id}/pause` | Pause |
-| POST | `/api/schedules/{id}/resume` | Resume and recompute the next fire |
+| POST | `/api/schedules/{id}/resume` | Resume from the next fire that is still ahead |
 | POST | `/api/schedules/{id}/run-now` | Dispatch immediately (`202`, returns the run) |
 | GET | `/api/runs?schedule_id=&status=&limit=&offset=` | One page of runs, newest first |
 | GET | `/api/runs/{id}` | One run, enriched with its latest execution |
