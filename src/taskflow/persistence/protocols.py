@@ -53,6 +53,9 @@ class PersistenceCapabilities:
     # ``transition_invocation(owner=...)`` is enforced atomically and
     # ``start_execution`` ends earlier claims on the same invocation.
     fenced_transitions: bool = False
+    # ``transition_invocation`` takes ``headers``, ``scheduled_at``, ``dispatch``
+    # and ``dead_letter``, and writes them in the same atomic operation.
+    transition_effects: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +69,7 @@ class PersistenceCapabilities:
             "dead_letter": self.dead_letter,
             "idempotency": self.idempotency,
             "fenced_transitions": self.fenced_transitions,
+            "transition_effects": self.transition_effects,
         }
 
 
@@ -142,6 +146,10 @@ class PersistenceBackend(Protocol):
         last_error: str | None = None,
         result_id: str | None = None,
         owner: ExecutionClaim | None = None,
+        headers: dict[str, str] | None = None,
+        scheduled_at: datetime | None = None,
+        dispatch: TaskMessage | None = None,
+        dead_letter: DeadLetterRecord | None = None,
     ) -> TaskInvocation | None:
         """Atomic compare-and-set state transition.
 
@@ -150,6 +158,10 @@ class PersistenceBackend(Protocol):
         With *owner*, the same atomic operation also requires that execution to
         be running under that fence. Callers pass it only to backends that
         declare the ``fenced_transitions`` capability.
+        A successful transition also replaces the record's *headers* and
+        *scheduled_at*, puts *dispatch* into the outbox and stores *dead_letter*,
+        all in the same atomic operation; a refused one writes none of them.
+        Callers pass these only to backends that declare ``transition_effects``.
         ``None`` fields are left unchanged; pass explicit values to overwrite
         (including ``None`` where semantically needed).
         """

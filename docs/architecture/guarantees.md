@@ -165,7 +165,21 @@ after its retry was submitted. A worker that dies in between leaves it to be
 declared lost, and the same attempt runs again; if the retry message was already
 submitted, it may start the task without waiting for the retry delay. A worker
 that lost its lease meanwhile, for example in a slow `on_retry` hook, does not
-submit the retry.
+submit the retry. When the outbox is used, the retry message and the move to
+`QUEUED` are one atomic operation.
+
+## Dead letters
+
+A task that fails finally gets exactly one dead letter for it: the terminal
+state (`FAILED`, or `TIMED_OUT`, also when the queue-wait deadline passed or no
+worker knows the task) and the dead letter are written in one atomic operation.
+A run that fails again after a manual retry gets another one. Two exceptions:
+
+- A schedule fire refused for its payload size is a `FAILED` run without a dead
+  letter, because it was never accepted.
+- A persistence backend without the `transition_effects` capability stores the
+  dead letter just after the state. A worker that dies in between leaves the task
+  without one. All built-in backends declare it.
 
 ## Timeouts and termination
 
@@ -183,7 +197,11 @@ submit the retry.
 ## Cancellation
 
 - Pending/queued/retrying: CAS to `CANCELLED`; queued messages are acked
-  without executing at claim time.
+  without executing at claim time. A worker about to submit a retry does not
+  bring the task back: it changes the status only while it is still `RETRYING`.
+  The same holds for a one-off run (`schedule_once`) cancelled as it fires.
+  Workers of earlier versions, and backends without the `transition_effects`
+  capability, can still undo a cancel at that moment.
 - Running: cooperative — the executor cancels the asyncio task (async kinds)
   or signals the context (thread/process kinds).
 - Workflows: cancel cancels running steps and marks pending ones cancelled.

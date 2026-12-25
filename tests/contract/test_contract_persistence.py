@@ -16,7 +16,9 @@ from tests.fixtures.typed_args import TYPED_VALUES, describe
 
 from taskflow.checkpoints import CheckpointManager
 from taskflow.core.invocation import TaskInvocation
+from taskflow.core.messages import TaskMessage
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
+from taskflow.dispatcher.dispatcher import _message_from_json
 from taskflow.persistence.models import (
     DeadLetterRecord,
     EventRecord,
@@ -1391,3 +1393,98 @@ async def test_concurrent_claims_have_one_winner(stack):
     [winner] = [result for result in results if result is not None]
     [execution] = (await persistence.get_execution_history("inv-claim")).items
     assert execution.worker_id == winner.worker_id
+
+
+# -- effects of a transition ----------------------------------------------------------
+@pytest.mark.parametrize("owned", [False, True], ids=["any", "owned"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_transition_writes_its_effects_atomically(stack, owned):
+    """Headers, outbox message and dead letter follow the status, or none does."""
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    assert persistence.capabilities().transition_effects
+    now = datetime.now(tz=UTC)
+    await persistence.save_invocation(
+        TaskInvocation(
+            id="inv-effects",
+            task_name="demo",
+            queue="q",
+            args=((1, 2),),
+            status=TaskState.QUEUED,
+            created_at=now,
+            headers={"old": "1"},
+        )
+    )
+    claim = ExecutionRecord(
+        id="exe-effects",
+        invocation_id="inv-effects",
+        attempt=1,
+        worker_id="w",
+        started_at=now,
+        fence=3,
+        lease_expires_at=now + timedelta(seconds=60),
+    )
+    assert await persistence.claim_invocation(claim)
+
+    async def move(expected: TaskState, *, fence: int = 3, name: str):
+        owner = {"owner": ExecutionClaim("exe-effects", fence)} if owned else {}
+        return await persistence.transition_invocation(
+            "inv-effects",
+            to_status=TaskState.FAILED,
+            expected_from=frozenset({expected, TaskState.PENDING}),
+            headers={"new": '\u00e9/"x"'},
+            scheduled_at=now + timedelta(hours=1),
+            dispatch=TaskMessage(
+                id=f"msg-{name}",
+                invocation_id="inv-effects",
+                task_name="demo",
+                queue="q",
+                payload=b"\x00\xff",
+                created_at=now,
+            ),
+            dead_letter=DeadLetterRecord(
+                id=f"dlq-{name}",
+                invocation_id="inv-effects",
+                task_name="demo",
+                queue="q",
+                error="ValueError: \u00e9",
+                exc_type="ValueError",
+                attempts=2,
+                created_at=now,
+                classification="poison",
+                args_json='[[1, 2], {"a": {}}, []]',
+                kwargs_json="{}",
+            ),
+            **owner,
+        )
+
+    assert await move(TaskState.RETRYING, name="wrong-status") is None
+    if owned:
+        assert await move(TaskState.CLAIMED, fence=2, name="wrong-fence") is None
+    unchanged = await persistence.get_invocation("inv-effects")
+    assert (unchanged.status, unchanged.headers) == (TaskState.CLAIMED, {"old": "1"})
+    assert unchanged.scheduled_at is None
+    assert await persistence.count_unsent_outbox() == 0
+    assert (await persistence.list_dead_letters(archived=None)).total == 0
+
+    updated = await move(TaskState.CLAIMED, name="done")
+    stored = await persistence.get_invocation("inv-effects")
+    assert stored.copy_with(updated_at=now) == updated.copy_with(updated_at=now)
+    assert (updated.status, updated.headers) == (TaskState.FAILED, {"new": '\u00e9/"x"'})
+    assert updated.args == ((1, 2),)
+    assert abs(updated.scheduled_at - now - timedelta(hours=1)) < timedelta(milliseconds=1)
+    assert (await persistence.count_by_status([TaskState.FAILED])) == {"failed": 1}
+    [letter] = (await persistence.list_dead_letters()).items
+    assert letter == await persistence.get_dead_letter("dlq-done")
+    assert (letter.error, letter.classification, letter.attempts) == (
+        "ValueError: \u00e9",
+        "poison",
+        2,
+    )
+    assert json.loads(letter.args_json) == [[1, 2], {"a": {}}, []]
+    [record] = await persistence.consume_outbox(limit=10)
+    message = _message_from_json(record.message_json)
+    assert (message.id, message.payload) == ("msg-done", b"\x00\xff")
+    # Repeating it, as after a crash, is refused and adds nothing.
+    assert await move(TaskState.CLAIMED, name="again") is None
+    assert (await persistence.list_dead_letters(archived=None)).total == 1

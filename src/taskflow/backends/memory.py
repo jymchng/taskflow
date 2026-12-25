@@ -419,6 +419,7 @@ class MemoryPersistence:
             dead_letter=True,
             idempotency=True,
             fenced_transitions=True,
+            transition_effects=True,
         )
 
     # Test/introspection helper: raw schedule record (same object the engine mutates).
@@ -435,18 +436,19 @@ class MemoryPersistence:
         async with self._lock:
             self._invocations[invocation.id] = invocation
             if dispatch is not None:
-                import json as _json
+                self._add_to_outbox(dispatch)
 
-                payload = _json.dumps(
-                    _message_to_dict(dispatch), separators=(",", ":"), default=str
-                )
-                outbox_record = OutboxRecord(
-                    id=new_id("out"),
-                    invocation_id=invocation.id,
-                    message_json=payload,
-                    created_at=utcnow(),
-                )
-                self._outbox[outbox_record.id] = outbox_record
+    def _add_to_outbox(self, message: TaskMessage) -> None:
+        import json as _json
+
+        payload = _json.dumps(_message_to_dict(message), separators=(",", ":"), default=str)
+        record = OutboxRecord(
+            id=new_id("out"),
+            invocation_id=message.invocation_id,
+            message_json=payload,
+            created_at=utcnow(),
+        )
+        self._outbox[record.id] = record
 
     async def get_invocation(self, invocation_id: str) -> TaskInvocation | None:
         async with self._lock:
@@ -466,6 +468,10 @@ class MemoryPersistence:
         last_error: str | None = None,
         result_id: str | None = None,
         owner: ExecutionClaim | None = None,
+        headers: dict[str, str] | None = None,
+        scheduled_at: datetime | None = None,
+        dispatch: TaskMessage | None = None,
+        dead_letter: DeadLetterRecord | None = None,
     ) -> TaskInvocation | None:
         async with self._lock:
             invocation = self._invocations.get(invocation_id)
@@ -494,8 +500,16 @@ class MemoryPersistence:
                 updates["last_error"] = last_error
             if result_id is not None:
                 updates["result_id"] = result_id
+            if headers is not None:
+                updates["headers"] = dict(headers)
+            if scheduled_at is not None:
+                updates["scheduled_at"] = scheduled_at
             updated = invocation.copy_with(**updates)
             self._invocations[invocation_id] = updated
+            if dispatch is not None:
+                self._add_to_outbox(dispatch)
+            if dead_letter is not None:
+                self._dead_letters[dead_letter.id] = dead_letter
             return updated
 
     async def update_invocation_fields(self, invocation_id: str, fields: dict[str, Any]) -> None:
