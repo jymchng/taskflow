@@ -32,6 +32,7 @@ beforeAll(async () => {
   await import("@/pages/ScheduleDetailPage");
   await import("@/pages/ScheduleNewPage");
   await import("@/pages/SubmissionsPage");
+  await import("@/pages/WorkflowsPage");
 }, 30_000);
 
 beforeEach(() => {
@@ -93,7 +94,7 @@ it("leaves focus alone on the first load", async () => {
 });
 
 it("focuses the new page's heading after a link and after the palette", async () => {
-  const user = open("/");
+  const user = open("/workflows");
   await user.click(screen.getAllByRole("link", { name: "Schedules" })[0]);
   await expectHeadingFocus("Schedules");
 
@@ -151,7 +152,8 @@ it("focuses the page heading when the cancelled row leaves the list", async () =
 });
 
 it("skips to the content without adding a history entry", async () => {
-  const user = open("/");
+  const user = open("/workflows");
+  await screen.findByRole("heading", { level: 1, name: "Workflows" });
   const entries = window.history.length;
   await user.click(screen.getByRole("link", { name: "Skip to content" }));
   expect(screen.getByRole("main")).toHaveFocus();

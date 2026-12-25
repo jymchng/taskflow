@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Save } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorState } from "@/components/common/ErrorState";
 import {
@@ -76,10 +76,11 @@ export function ScheduleSettingsForm({ schedule }: { schedule: Schedule }) {
   const { confirmDiscard } = useDirtyGuard(dirty);
 
   // Edit, Cancel and Save unmount with the view they belong to. Hand focus to
-  // its replacement, unless the user has already moved on.
+  // its replacement, unless the user has already moved on. Synchronous, so it
+  // comes before the shell's fallback to the page heading.
   const cardRef = useRef<HTMLDivElement>(null);
   const wasEditing = useRef(editing);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (wasEditing.current === editing) return;
     wasEditing.current = editing;
     if (document.activeElement !== document.body) return;

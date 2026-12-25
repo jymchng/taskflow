@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { cn } from "@/lib/cn";
+import { usePageHeadingFocus } from "@/lib/page-focus";
 
 export interface PageHeaderProps {
   title: string;
@@ -16,6 +17,8 @@ export function PageHeader({
   actions,
   className,
 }: PageHeaderProps) {
+  const headingRef = usePageHeadingFocus();
+
   return (
     <header
       className={cn(
@@ -24,7 +27,11 @@ export function PageHeader({
       )}
     >
       <div className="flex min-w-0 flex-col gap-1">
-        <h1 className="break-words text-2xl font-semibold tracking-tight text-ink sm:text-3xl">
+        <h1
+          ref={headingRef}
+          tabIndex={-1}
+          className="break-words rounded-sm text-2xl font-semibold tracking-tight text-ink sm:text-3xl"
+        >
           {title}
         </h1>
         {description && (

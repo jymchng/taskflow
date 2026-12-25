@@ -138,8 +138,11 @@ There is no local test runner for this slice. `npm run typecheck` and
 - `PATCH /api/schedules/{id}` accepts trigger, queue, description and enabled
   only - task, args and kwargs are fixed at creation. The detail editor does
   not offer them.
-- The dirty guard intercepts links, the command palette and page unloads;
-  browser back/forward inside the SPA is not intercepted.
+- The dirty guard asks before links, the command palette, Back, Forward and page
+  unloads. A declined Back or Forward is undone with the opposite step, so the
+  address bar shows the other page while the prompt is open. It relies on the
+  entry numbers React Router keeps in `history.state`: an entry without one,
+  such as a `#fragment` typed into the address bar, is not guarded.
 - Upcoming runs are whatever `/api/stats` reports for the schedule plus the
   schedule's `next_fire_at`; the console does not project future cron fires.
 - `run-now` has no schedule state to optimistically update; it toasts the
