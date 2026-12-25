@@ -68,6 +68,9 @@ versions follow [Semantic Versioning](https://semver.org).
   fire is within the grace window; it used to run only that one. Fires beyond
   `misfire_catchup_limit` are counted as skipped, catch-up stops at `end_at`, and
   no policy dispatches more than `max_runs`.
+- Composite `and` triggers end when a member has no more fires. They raised
+  `AttributeError`, so the last fire was never dispatched and the engine retried
+  the schedule forever. Exclusions of a nested composite are now respected.
 
 ### Performance
 
