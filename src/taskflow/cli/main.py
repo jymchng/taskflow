@@ -745,6 +745,11 @@ def _run_web(args: argparse.Namespace) -> int:
             "the web console requires the 'web' extra",
             hint="pip install 'taskflow[web]'",
         )
+    from taskflow.webadmin.auth import warn_if_open
+    from taskflow.webadmin.settings import Settings
+
+    settings = Settings.from_env()
+    warn_if_open(settings.host if args.host is None else args.host, settings.api_token)
     uvicorn.run(
         "taskflow.webadmin:create_app",
         factory=True,

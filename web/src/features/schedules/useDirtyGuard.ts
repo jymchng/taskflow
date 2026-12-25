@@ -1,5 +1,6 @@
 import { useCallback, useEffect } from "react";
 
+import { leavesToAddToken } from "@/lib/kept-draft";
 import { addLeaveGuard, confirmLeave } from "@/lib/navigation-guard";
 
 /**
@@ -9,6 +10,9 @@ import { addLeaveGuard, confirmLeave } from "@/lib/navigation-guard";
  *   stops the router's link handler when the user keeps editing;
  * - the command palette, which navigates without a link and asks the shared
  *   leave guard registered here.
+ *
+ * The link to Settings after a missing API token is not guarded: forms keep
+ * their input for that trip with `useKeepDraft`.
  *
  * Browser back/forward inside the SPA is not intercepted - callers should also
  * confirm from their own Cancel button via `confirmDiscard`.
@@ -31,7 +35,8 @@ export function useDirtyGuard(dirty: boolean): {
         event.metaKey ||
         event.ctrlKey ||
         event.shiftKey ||
-        event.altKey
+        event.altKey ||
+        leavesToAddToken(event)
       ) {
         return;
       }

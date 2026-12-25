@@ -63,7 +63,7 @@ Authentication is opt-in and controlled by one environment variable:
 
 | Variable | Meaning |
 |---|---|
-| `TASKFLOW_WEBADMIN_API_TOKEN` | Shared API token. Unset = open access (localhost default); set = required on every `/api/submissions` route. |
+| `TASKFLOW_WEBADMIN_API_TOKEN` | Shared API token. Unset = open access (localhost default); set = required on every `/api/submissions` route, and for every other change (see [web-console.md](web-console.md#api-token)). |
 
 Send the token as either header:
 
@@ -284,7 +284,8 @@ Rules for multi-host:
 ## Security notes
 
 - Set `TASKFLOW_WEBADMIN_API_TOKEN` before binding the service beyond
-  `127.0.0.1`; without it the submission API is open.
+  `127.0.0.1`; without it the whole API is open. With it, viewing schedules,
+  runs and workflows still needs no token.
 - Terminate TLS in front of the service - the token is a bearer secret.
 - The token is not logged, but submitted task arguments are persisted like any
   invocation; do not submit secrets as task arguments.

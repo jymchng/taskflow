@@ -59,13 +59,16 @@ every 5 s; polling stops once everything is terminal and pauses on a hidden tab.
 
 ## API token
 
-`TASKFLOW_WEBADMIN_API_TOKEN` guards the submission endpoints. Settings → API
+`TASKFLOW_WEBADMIN_API_TOKEN` guards the submission endpoints and every change
+to schedules; other reads stay open. Settings → API
 access has a token field: it is stored in `sessionStorage` for the current tab
 by default, and the "Remember on this device" checkbox opts into
 `localStorage` (with a warning, since any user of that browser could then read
 it). The client sends `Authorization: Bearer <token>` on every request and
 never logs the value. A 401 (or a 403 `invalid_token`) shows a reconnect banner
-with a link back to Settings until the rejected resource accepts a request.
+with a link back to Settings until the API accepts the token: a change or a
+submissions request succeeds. The refused form links there as well and gets its
+input back afterwards (`lib/kept-draft.ts`).
 Settings checks a saved token against the submission API. Use Clear
 token to forget it.
 
