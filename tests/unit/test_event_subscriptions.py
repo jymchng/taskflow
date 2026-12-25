@@ -134,7 +134,8 @@ def test_async_listener_without_running_loop_is_dropped_cleanly(caplog):
         warnings.simplefilter("always")
         bus.emit(event)
         gc.collect()
-    assert [str(item.message) for item in caught] == []
+    # Collecting garbage can also report what other tests left open.
+    assert [str(w.message) for w in caught if "never awaited" in str(w.message)] == []
     assert ran == [event]  # the sync listener only
     assert "dropping async handler for TaskSucceeded" in caplog.text
     assert bus.pending_count == 0
