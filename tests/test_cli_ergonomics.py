@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import importlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -94,6 +95,8 @@ def test_help_has_examples_and_exit_codes(capsys):
     assert "taskflow doctor" in out
     assert "exit codes:" in out
     assert "TASKFLOW_DEBUG" in out
+    codes = out.partition("exit codes:")[2].split("\n\n")[0]
+    assert re.findall(r"^  (\d+) ", codes, re.M) == ["0", "1", "2", "3", "130"]
 
 
 def test_doctor_reports_python_and_taskflow(capsys, monkeypatch):

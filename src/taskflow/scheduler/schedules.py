@@ -39,6 +39,8 @@ class ScheduleSpec:
     args: tuple[Any, ...] = ()
     kwargs: dict[str, Any] = field(default_factory=dict)
     key: str | None = None  # identity of a @schedule() declaration on its task
+    #: The trigger as 0.3.0 stored it for the same declaration, if that differs.
+    trigger_of_0_3: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.trigger.get("type") == "event" and self.overlap_policy == "queue":
