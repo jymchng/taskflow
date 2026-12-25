@@ -65,7 +65,8 @@ by default, and the "Remember on this device" checkbox opts into
 `localStorage` (with a warning, since any user of that browser could then read
 it). The client sends `Authorization: Bearer <token>` on every request and
 never logs the value. A 401 (or a 403 `invalid_token`) shows a reconnect banner
-with a link back to Settings; the next successful request clears it. Use Clear
+with a link back to Settings until the rejected resource accepts a request.
+Settings checks a saved token against the submission API. Use Clear
 token to forget it.
 
 ## Types

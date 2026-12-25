@@ -154,6 +154,24 @@ describe("api request handling", () => {
     await api.health();
     expect(isAuthRequired()).toBe(false);
   });
+
+  it("stays flagged while only unprotected endpoints succeed", async () => {
+    mockFetch(
+      jsonResponse(
+        { error: { code: "invalid_token", message: "the API token is invalid" } },
+        403,
+      ),
+    );
+    await expect(api.submissions.list()).rejects.toBeInstanceOf(ApiClientError);
+
+    mockFetch(jsonResponse({ status: "ok", version: "1.0" }));
+    await api.health();
+    expect(isAuthRequired()).toBe(true);
+
+    mockFetch(jsonResponse([]));
+    await api.submissions.list();
+    expect(isAuthRequired()).toBe(false);
+  });
 });
 
 describe("api error normalization", () => {

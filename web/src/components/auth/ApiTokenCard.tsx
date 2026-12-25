@@ -1,6 +1,6 @@
 import { KeyRound } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   Badge,
@@ -20,8 +20,8 @@ import {
   markAuthRequired,
   saveApiToken,
 } from "@/lib/api-token";
-import { normalizeError } from "@/lib/api";
-import { useHealth } from "@/lib/queries";
+import { api, normalizeError } from "@/lib/api";
+import { queryKeys } from "@/lib/queries";
 
 /**
  * Settings card for the webadmin API token. The value is never shown back:
@@ -31,19 +31,25 @@ import { useHealth } from "@/lib/queries";
 export function ApiTokenCard() {
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const health = useHealth();
-
   const [configured, setConfigured] = useState(() => getApiToken() !== null);
   const [remembered, setRemembered] = useState(() => isApiTokenRemembered());
   const [token, setToken] = useState("");
   const [remember, setRemember] = useState(remembered);
 
-  const connected = configured && Boolean(health.data) && !health.error;
+  // Submissions check the token; /api/health answers without one.
+  const check = useQuery({
+    queryKey: queryKeys.submissions({ limit: 1 }),
+    queryFn: ({ signal }) => api.submissions.list({ limit: 1 }, signal),
+    enabled: configured,
+    retry: false,
+  });
+
+  const connected = configured && check.isSuccess;
   const status = !configured
     ? { tone: "neutral" as const, label: "Not configured" }
     : connected
       ? { tone: "success" as const, label: "Connected" }
-      : health.error
+      : check.error
         ? { tone: "warning" as const, label: "Not accepted" }
         : { tone: "info" as const, label: "Checking…" };
 
@@ -103,9 +109,9 @@ export function ApiTokenCard() {
           )}
         </div>
 
-        {configured && health.error && (
+        {configured && check.error && (
           <p className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
-            {normalizeError(health.error).message} Update the token below if the
+            {normalizeError(check.error).message} Update the token below if the
             API rejected it.
           </p>
         )}

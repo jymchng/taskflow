@@ -46,7 +46,7 @@ export function WorkflowStepList({
           key={node.name}
           tabIndex={-1}
           aria-label={`${node.name}: ${statusLabel(node.status)}`}
-          className="flex scroll-mt-20 flex-col gap-3 px-4 py-3"
+          className="flex scroll-mt-20 flex-col gap-3 px-4 py-3 -outline-offset-2"
         >
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="min-w-0 break-all text-sm font-medium text-ink">
