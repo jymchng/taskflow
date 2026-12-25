@@ -113,7 +113,11 @@ versions follow [Semantic Versioning](https://semver.org).
 - Event-triggered schedules (`@schedule(on_event=...)`) stop at `max_runs` and keep
   `run_count` and `last_run_at` right, also with simultaneous events and several
   schedulers. They ran on every event, and SQLite and PostgreSQL logged "failed to
-  fire" for runs that were dispatched.
+  fire" for runs that were dispatched. They also respect `start_at`, `end_at` and
+  `overlap_policy`, and are found among more than 500 active schedules.
+  `overlap_policy="queue"` with `on_event` now raises `ConfigurationError`.
+- PostgreSQL: two processes that take the same new coordination lock at once can
+  no longer both get it.
 - Resuming a schedule no longer skips its next run: each pause and resume of a
   daily 09:00 schedule moved it one more day ahead. The same happened on
   `reschedule()`, where a new trigger also started only after the next run of the

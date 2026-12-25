@@ -373,6 +373,8 @@ linkage, so it holds across multiple schedulers. `replace` is the exception: a
 fire that is already running can only be asked to stop by the process that runs
 it. If a separate worker process runs it, it runs on beside the new one. Use
 `queue` or `forbid` if two must never run at once.
+For event-driven schedules see
+[events.md](events.md#event-triggered-schedules): they do not support `queue`.
 
 ### Schedule lifecycle and preview (PRD 4.7/4.9)
 

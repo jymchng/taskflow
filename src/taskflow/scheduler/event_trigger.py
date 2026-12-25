@@ -4,7 +4,7 @@ An ``EventTrigger`` schedule is never claimed by time polling — its
 ``next_run_at`` stays ``None``. The scheduler engine subscribes to the
 application-event engine; when an event whose type matches (exact or
 ``prefix.*`` wildcard) is emitted, the schedule fires immediately and follows
-the normal misfire/overlap handling with the event's arrival time as the fire
+its overlap policy (except ``queue``) with the event's arrival time as the fire
 time.
 """
 
