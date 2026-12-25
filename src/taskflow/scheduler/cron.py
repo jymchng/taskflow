@@ -10,17 +10,27 @@ Implements standard vixie-cron semantics for the five fields
   restricted, a date matches if either field matches.
 
 Evaluation is timezone-aware: ``next_after`` returns datetimes localized in
-the schedule's timezone. Around DST transitions, nonexistent local times
-resolve with ``fold=0`` semantics; documented behaviour, tested with fixed
-offset zones and a standard zoneinfo zone.
+the schedule's timezone, and the instants it returns strictly increase. Around
+DST transitions:
+
+* **Skipped local times** (clocks go forward) resolve with ``fold=0``
+  semantics: 02:30 runs at the instant that would have been 02:30, which the
+  clock then shows as 03:30. Two local times landing on one instant fire once.
+* **Repeated local times** (clocks go back) follow the vixie-cron convention.
+  An expression whose minute or hour field starts with ``*`` (``*/15 * * * *``,
+  ``0 * * * *``, ``*/30 1 * * *``), or whose hour field covers the whole day,
+  describes a period and runs through both passes. Any other expression
+  (``30 1 * * *``) names fixed local times, which fire in the first pass only.
 
 Extended (second-granularity / 6-field) syntax is available through the
 optional ``croniter`` integration (``taskflow[cron]``); see ``CronTrigger``.
+croniter only matches local wall-clock times there; the timezone and DST rules
+above are the same.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 
 from taskflow._utils import ensure_timezone, to_utc
@@ -38,6 +48,10 @@ _FIELD_RANGES: dict[str, tuple[int, int]] = {
     "month": (1, 12),
     "weekday": (0, 6),
 }
+
+# Clock changes within this distance of an instant can affect its evaluation.
+# Must exceed any single shift (at most 2 h in current zones).
+_TRANSITION_WINDOW = timedelta(hours=3)
 
 
 def _resolve_atom(text: str, aliases: dict[str, int] | None) -> int:
@@ -118,6 +132,7 @@ class CronTrigger:
         "_hours",
         "_minutes",
         "_months",
+        "_repeats",
         "_tz",
         "_use_croniter",
         "expression",
@@ -146,6 +161,11 @@ class CronTrigger:
                 "(extended syntax requires the optional croniter dependency)"
             )
 
+        # Whether local times that occur twice fire twice (see module docstring).
+        self._repeats = (
+            fields[0][0] in "*?" or fields[1][0] in "*?" or self._covers_day(fields[1])
+        )
+
         if self._use_croniter:
             self._croniter: Any = self._make_croniter(self.expression)
             self._minutes = self._hours = self._dom = self._months = self._dow = frozenset()
@@ -163,6 +183,13 @@ class CronTrigger:
 
     # ------------------------------------------------------------------ #
     @staticmethod
+    def _covers_day(hour_expr: str) -> bool:
+        try:
+            return len(parse_cron_field("hour", hour_expr)) == 24
+        except ValueError:
+            return False  # croniter-only syntax, or reported by the parser below
+
+    @staticmethod
     def _croniter_available() -> bool:
         try:
             import croniter  # noqa: F401
@@ -177,15 +204,85 @@ class CronTrigger:
         return croniter(expression)
 
     def next_after(self, after: datetime) -> datetime | None:
-        """First fire strictly after *after* (aware datetime in schedule tz)."""
+        """First fire strictly after the instant *after*, in the schedule tz."""
+        moment = to_utc(after)
+        while True:
+            offset = self._offset(moment - _TRANSITION_WINDOW)
+            if offset != self._offset(moment + _TRANSITION_WINDOW):
+                fire, moment = self._next_near_transition(moment)
+                if fire is not None:
+                    return fire
+                continue  # nothing around the transition; search beyond it
+            wall = self._next_wall(self._wall(moment, offset))
+            if wall is None:
+                return None
+            fire = (wall - offset).replace(tzinfo=UTC)
+            if fire - moment <= _TRANSITION_WINDOW or all(
+                self._offset(fire + d) == offset for d in (-_TRANSITION_WINDOW, _TRANSITION_WINDOW)
+            ):
+                return fire.astimezone(self._tz)
+            # The offset may differ by then. No earlier local time matches, so
+            # restart just before the first instant that could show this one.
+            moment = fire - _TRANSITION_WINDOW
+
+    def _next_near_transition(self, moment: datetime) -> tuple[datetime | None, datetime]:
+        """First fire around the clock change near *moment*, if there is one.
+
+        Also returns the instant up to which the search is complete. Before the
+        change local times use the old offset, afterwards the new one, so each
+        side is an ordinary search on its own timeline.
+        """
+        change = self._transition_near(moment)
+        old = self._offset(moment - _TRANSITION_WINDOW)
+        new = self._offset(moment + _TRANSITION_WINDOW)
+        # Skipped local times keep the old offset past a forward change; fixed
+        # times do not fire again in the pass repeated by a backward one.
+        old_until = change + max(new - old, timedelta(0))
+        new_from = change if new > old or self._repeats else change + (old - new)
+
+        fires: list[datetime] = []
+        wall = self._next_wall(self._wall(moment, old))
+        if wall is not None:
+            fire = (wall - old).replace(tzinfo=UTC)
+            if fire < old_until:
+                fires.append(fire)
+        wall = self._next_wall(self._wall(max(moment, new_from - timedelta(microseconds=1)), new))
+        if wall is not None:
+            fires.append((wall - new).replace(tzinfo=UTC))
+        searched = max(moment, change + _TRANSITION_WINDOW)
+        fire = min(fires, default=searched + _TRANSITION_WINDOW)
+        return (fire.astimezone(self._tz) if fire <= searched else None), searched
+
+    def _transition_near(self, moment: datetime) -> datetime:
+        """The first instant of the new offset within the window (bisection)."""
+        low = moment.replace(microsecond=0) - _TRANSITION_WINDOW
+        high = low + 2 * _TRANSITION_WINDOW + timedelta(seconds=1)
+        old = self._offset(low)
+        while high - low > timedelta(seconds=1):
+            middle = low + timedelta(seconds=(high - low) // timedelta(seconds=2))
+            if self._offset(middle) == old:
+                low = middle
+            else:
+                high = middle
+        return high
+
+    def _offset(self, moment: datetime) -> timedelta:
+        return moment.astimezone(self._tz).utcoffset() or timedelta(0)
+
+    @staticmethod
+    def _wall(moment: datetime, offset: timedelta) -> datetime:
+        """The naive local time *offset* shows at *moment*."""
+        return moment.replace(tzinfo=None) + offset
+
+    def _next_wall(self, naive: datetime) -> datetime | None:
+        """First matching naive local time strictly after *naive*."""
         if self._use_croniter:
             from croniter import croniter
 
-            base = to_utc(after)
-            iterator = croniter(self.expression, base)
-            nxt = iterator.get_next(datetime)
-            return nxt.astimezone(self._tz) if nxt.tzinfo else nxt.replace(tzinfo=self._tz)
-        naive = after.astimezone(self._tz).replace(tzinfo=None)
+            matched: datetime = croniter(self.expression, naive.replace(microsecond=0)).get_next(
+                datetime
+            )
+            return matched
         naive = naive.replace(second=0, microsecond=0) + timedelta(minutes=1)
         for _ in range(500_000):
             if naive.month not in self._months:
@@ -200,7 +297,7 @@ class CronTrigger:
             if naive.minute not in self._minutes:
                 naive = naive + timedelta(minutes=1)
                 continue
-            return naive.replace(tzinfo=self._tz)
+            return naive
         return None  # no matching time within the search horizon
 
     def next_fire_time(

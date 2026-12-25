@@ -3,6 +3,10 @@
 A :class:`CalendarRule` combines day matching (weekday sets, monthly specs,
 explicit dates) with one or more fire times per day. Weekdays use the Python
 convention (0 = Monday ... 6 = Sunday); helpers accept names for clarity.
+
+Clock changes follow the rules for fixed cron times (see ``cron.py``): a
+skipped local time runs one shift later, a repeated one fires in its first pass
+only, and fires strictly increase.
 """
 
 from __future__ import annotations
@@ -139,18 +143,27 @@ class CalendarTrigger:
         self._tz: tzinfo = ensure_timezone(timezone) if isinstance(timezone, str) else timezone
 
     def next_after(self, after: datetime) -> datetime | None:
-        """First fire strictly after *after*, localized in the rule timezone."""
-        local_after = after.astimezone(self._tz)
-        day = local_after.date()
+        """First fire strictly after *after*, localized in the rule timezone.
+
+        A local time skipped by a clock change runs later than the times that
+        follow it, possibly past midnight. So instants are compared, not local
+        times, and the days before and after the match are included.
+        """
+        moment = to_utc(after)
+        day = after.astimezone(self._tz).date() - timedelta(days=1)
+        earliest: datetime | None = None
         for _ in range(5 * 366 + 7):  # search horizon: ~5 years
+            found = [] if earliest is None else [earliest]
             if self.rule.matches_date(day):
                 for fire_time in self.rule.times_for(day):
-                    naive = datetime.combine(day, fire_time)
-                    candidate = naive.replace(tzinfo=self._tz)
-                    if to_utc(candidate) > to_utc(after):
-                        return candidate
+                    candidate = datetime.combine(day, fire_time).replace(tzinfo=self._tz)
+                    if to_utc(candidate) > moment:
+                        found.append(candidate)
+            if earliest is not None:
+                return min(found, key=to_utc)
+            earliest = min(found, key=to_utc, default=None)
             day += timedelta(days=1)
-        return None
+        return earliest
 
     def next_fire_time(
         self,

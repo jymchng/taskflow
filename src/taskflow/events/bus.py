@@ -307,14 +307,17 @@ class EventBus:
             logger.warning("event bus backlog full; dropping handler dispatch for %s", event.name)
             return
         try:
-            task = asyncio.create_task(
-                self._guard_awaitable(result, listener.handler, event),
-                name=f"taskflow-event-{event.name}",
-            )
-        except RuntimeError:  # no running loop: never break the emitter
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # never break the emitter
             _close_awaitable(result)
             logger.warning("no running event loop; dropping async handler for %s", event.name)
             return
+        # Wrap only once a loop is known to exist: a wrapper that is never
+        # scheduled would itself be reported as a coroutine never awaited.
+        task = loop.create_task(
+            self._guard_awaitable(result, listener.handler, event),
+            name=f"taskflow-event-{event.name}",
+        )
         self._pending.add(task)
         task.add_done_callback(self._pending.discard)
 

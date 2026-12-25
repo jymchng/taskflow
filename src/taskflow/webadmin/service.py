@@ -308,7 +308,7 @@ class WebAdminService:
                     description=payload.description,
                     **payload.kwargs,
                 )
-        except (ValueError, TypeError, KeyError) as exc:
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
             raise ApiError(
                 422,
                 "invalid_trigger",
@@ -344,7 +344,7 @@ class WebAdminService:
                         payload.misfire_policy if "misfire_policy" in provided else None
                     ),
                 )
-            except (ValueError, TypeError, KeyError) as exc:
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
                 raise ApiError(
                     422,
                     "invalid_trigger",

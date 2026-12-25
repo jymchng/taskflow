@@ -22,6 +22,7 @@ from taskflow.persistence.models import (
     CheckpointRecord,
     DeadLetterRecord,
     EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -49,6 +50,9 @@ class PersistenceCapabilities:
     json_queries: bool = False
     dead_letter: bool = False
     idempotency: bool = False
+    # ``transition_invocation(owner=...)`` is enforced atomically and
+    # ``start_execution`` ends earlier claims on the same invocation.
+    fenced_transitions: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +65,7 @@ class PersistenceCapabilities:
             "json_queries": self.json_queries,
             "dead_letter": self.dead_letter,
             "idempotency": self.idempotency,
+            "fenced_transitions": self.fenced_transitions,
         }
 
 
@@ -136,11 +141,15 @@ class PersistenceBackend(Protocol):
         next_retry_at: datetime | None = None,
         last_error: str | None = None,
         result_id: str | None = None,
+        owner: ExecutionClaim | None = None,
     ) -> TaskInvocation | None:
         """Atomic compare-and-set state transition.
 
         Returns the updated record, or ``None`` when the current status is not
         in ``expected_from`` (lost race) or the invocation does not exist.
+        With *owner*, the same atomic operation also requires that execution to
+        be running under that fence. Callers pass it only to backends that
+        declare the ``fenced_transitions`` capability.
         ``None`` fields are left unchanged; pass explicit values to overwrite
         (including ``None`` where semantically needed).
         """
@@ -170,7 +179,13 @@ class PersistenceBackend(Protocol):
     async def get_idempotent_invocation(self, key: str) -> TaskInvocation | None: ...
 
     # -- executions ------------------------------------------------------
-    async def start_execution(self, record: ExecutionRecord) -> None: ...
+    async def start_execution(self, record: ExecutionRecord) -> None:
+        """Persist a new running execution.
+
+        Atomically marks every other running execution of the invocation LOST,
+        so an invocation has at most one owner.
+        """
+        ...
 
     async def complete_execution(
         self,
@@ -341,7 +356,25 @@ class PersistenceBackend(Protocol):
     async def list_event_consumers(self, event_id: str) -> list[str]: ...
 
     # -- workflows -------------------------------------------------------
-    async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None: ...
+    async def save_workflow_state(
+        self,
+        workflow_id: str,
+        document: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
+        """Store a workflow document; every save bumps its ``revision``.
+
+        The stored document carries the new number under ``"revision"``,
+        whatever *document* holds. A document stored without one (written
+        before revisions existed) counts as revision ``0``.
+
+        With ``expected_revision`` the save is an atomic compare-and-set: it
+        returns ``False`` and writes nothing when the workflow is missing or
+        its stored revision differs. Without it the save is unconditional.
+        """
+        ...
+
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None: ...
     async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page:
         """One page of workflow documents.

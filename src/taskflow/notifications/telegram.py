@@ -13,6 +13,7 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
+from taskflow.notifications._blocking import BlockingCalls
 from taskflow.notifications.protocols import (
     DeliveryResult,
     Notification,
@@ -66,6 +67,7 @@ class TelegramNotifier:
         self._chat_id = chat_id.strip()
         self._timeout = timeout
         self._transport: TelegramTransport = transport or _urllib_post
+        self._blocking = BlockingCalls(self.name)
 
     def __repr__(self) -> str:
         return (
@@ -92,7 +94,9 @@ class TelegramNotifier:
             "Content-Type": "application/json",
             "User-Agent": "taskflow-notify",
         }
-        status, body = self._transport(self._url, data, headers, self._timeout)
+        status, body = await self._blocking.run(
+            lambda: self._transport(self._url, data, headers, self._timeout)
+        )
         if not 200 <= status < 300:
             raise NotificationError(f"telegram API returned HTTP {status}: {body[:200]}")
         try:

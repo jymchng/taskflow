@@ -285,7 +285,11 @@ so no channel test needs the network.
 
 - The delivery log and dedup cache are per-process and in memory; restarting
   loses them.
-- Transports are synchronous stdlib I/O inside an async adapter: the per-attempt
-  timeout bounds the await, while the underlying socket timeout bounds the
-  blocking call.
+- Transports are synchronous stdlib I/O. Each built-in channel runs them in up
+  to four threads of its own, so a slow or hanging service does not stall the
+  event loop or other channels. The per-attempt timeout ends the wait, not the
+  call: a request that is merely slow may still be delivered after its attempt
+  timed out, and the retry then delivers it again.
+- Custom channels run on the event loop: use async I/O or move blocking calls to
+  a thread in their `send`.
 - No attachments, message editing, threading or provider-specific retry hints.

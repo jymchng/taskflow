@@ -76,6 +76,7 @@ class SchedulerEngine:
         events: Any | None = None,
         clock: Clock | None = None,
         cancel: Callable[[str], Awaitable[bool]] | None = None,
+        recover_workflows: Callable[[], Awaitable[None]] | None = None,
         tick_interval: float = 1.0,
         misfire_grace_seconds: float = 60.0,
         catchup_limit: int = 50,
@@ -101,6 +102,7 @@ class SchedulerEngine:
         self._events = events
         self._clock = clock
         self._cancel = cancel
+        self._recover_workflows = recover_workflows
         self._tick_interval = tick_interval
         self._grace = misfire_grace_seconds
         self._catchup_limit = catchup_limit
@@ -493,10 +495,15 @@ class SchedulerEngine:
             catchup_limit=self._catchup_limit,
             anchor=anchor_utc,
             first_due=schedule.next_run_at,
+            end_at=schedule.end_at,
         )
         claimed_revision = schedule.revision
 
         fires = decision.fire_times
+        if schedule.max_runs is not None:
+            # Like the catch-up limit, this keeps the latest fires.
+            remaining = max(0, schedule.max_runs - schedule.run_count)
+            fires = fires[-remaining:] if remaining else []
         # Overlap policies (PRD 4.6): consult active executions of this
         # schedule before dispatching.
         if fires and schedule.overlap_policy not in (None, "", "allow"):
@@ -542,9 +549,14 @@ class SchedulerEngine:
                 # Already picked up or cancelled (e.g. the engine crashed after
                 # dispatching and the schedule was re-claimed): never restart it.
                 fires = []
-        for fire_time in fires:
+        for index, fire_time in enumerate(fires):
             invocation, message = await self._build_fire(schedule, fire_time, existing_invocation)
-            await self._submit(invocation, message)
+            try:
+                await self._submit(invocation, message)
+            except Exception:
+                if index:
+                    await self._keep_progress(schedule, fires, index)
+                raise
             self.fires_dispatched += 1
             if to_utc(fire_time) < now:
                 self.late_fires += 1
@@ -617,6 +629,19 @@ class SchedulerEngine:
                 decision.skipped_count,
                 policy.value,
             )
+
+    async def _keep_progress(self, schedule: Any, fires: list[datetime], done: int) -> None:
+        """Release a partly dispatched backlog so a retry skips its first *done* fires."""
+        try:
+            await self._coordinator.release(
+                schedule.id,
+                next_run_at=to_utc(fires[done]),
+                run_count=schedule.run_count + done,
+                last_run_at=to_utc(fires[done - 1]),
+                expected_revision=schedule.revision,
+            )
+        except Exception:
+            logger.exception("could not save the catch-up progress of schedule %s", schedule.id)
 
     def _misfire_policy(self, value: str) -> MisfirePolicy:
         """Intern ``MisfirePolicy`` members (construction also validates)."""
@@ -844,3 +869,8 @@ class SchedulerEngine:
         if coordination is not None:
             with contextlib.suppress(Exception):
                 await coordination.cleanup(now=now)
+        if self._recover_workflows is not None:
+            try:
+                await self._recover_workflows()
+            except Exception:
+                logger.exception("workflow recovery failed; continuing")
