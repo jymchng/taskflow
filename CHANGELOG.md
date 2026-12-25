@@ -109,6 +109,10 @@ versions follow [Semantic Versioning](https://semver.org).
   suspends the workflow instead of being run immediately. A step without
   declared `args` that follows a map or wait step now receives that result as
   its first argument.
+- Reusing an idempotency key after it expired, but before cleanup removed it, no
+  longer raises `IntegrityError` on SQLite or silently stops deduplicating on
+  PostgreSQL. On Redis the key and its invocation record are now written
+  together, so concurrent callers cannot both be treated as the first one.
 
 ### Performance
 

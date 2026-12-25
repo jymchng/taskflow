@@ -19,6 +19,7 @@ from taskflow.persistence.models import (
     ScheduleRecord,
     WorkerRecord,
 )
+from taskflow.persistence.protocols import InvocationFilter
 from taskflow.results.protocols import ResultRecord
 
 STACK_BACKENDS = [
@@ -368,6 +369,90 @@ async def test_idempotency_dedup(stack):
     )
     assert duplicate is not None and duplicate.id == "idem-1"  # deduplicated
     assert await persistence.get_invocation("idem-2") is None
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_expired_idempotency_key_is_reserved_again(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    assert await persistence.insert_idempotent_invocation(
+        make_invocation("idem-old"), key="k", expires_at=now + timedelta(seconds=1)
+    ) is None
+    await asyncio.sleep(1.2)
+    assert await persistence.get_idempotent_invocation("k") is None
+
+    # No cleanup ran in between: the expired entry itself must be replaced.
+    later = datetime.now(tz=UTC) + timedelta(minutes=5)
+    assert await persistence.insert_idempotent_invocation(
+        make_invocation("idem-new"), key="k", expires_at=later
+    ) is None
+    assert (await persistence.get_invocation("idem-new")) is not None
+    assert (await persistence.get_idempotent_invocation("k")).id == "idem-new"
+    duplicate = await persistence.insert_idempotent_invocation(
+        make_invocation("idem-dup"), key="k", expires_at=later
+    )
+    assert duplicate is not None and duplicate.id == "idem-new"
+    assert await persistence.get_invocation("idem-dup") is None
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["new-key", "expired-key"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_concurrent_idempotent_inserts_have_one_winner(stack, expired):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    keys = [f"k{index}" for index in range(5)]
+    if expired:
+        for key in keys:
+            await persistence.insert_idempotent_invocation(
+                make_invocation(f"old-{key}"), key=key,
+                expires_at=datetime.now(tz=UTC) + timedelta(seconds=1),
+            )
+        await asyncio.sleep(1.2)
+    expires_at = datetime.now(tz=UTC) + timedelta(minutes=5)
+
+    async def reserve(key: str, caller: int):
+        invocation = make_invocation(f"{key}-caller-{caller}")
+        existing = await persistence.insert_idempotent_invocation(
+            invocation, key=key, expires_at=expires_at
+        )
+        return key, invocation.id, existing.id if existing is not None else None
+
+    outcomes = await asyncio.gather(*(reserve(key, n) for key in keys for n in range(4)))
+    for key in keys:
+        mine = [(own, existing) for k, own, existing in outcomes if k == key]
+        winners = [own for own, existing in mine if existing is None]
+        assert len(winners) == 1
+        assert {existing for _own, existing in mine if existing is not None} == {winners[0]}
+        assert (await persistence.get_idempotent_invocation(key)).id == winners[0]
+        for own, existing in mine:
+            assert (await persistence.get_invocation(own) is None) == (existing is not None)
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_reservation_and_record_are_written_together(stack, monkeypatch):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    save = persistence.save_invocation
+
+    async def slow_save(invocation, **kwargs):
+        await asyncio.sleep(0.2)
+        await save(invocation, **kwargs)
+
+    # A slow separate save would leave a reserved key without its record.
+    monkeypatch.setattr(persistence, "save_invocation", slow_save)
+    expires_at = datetime.now(tz=UTC) + timedelta(minutes=5)
+    results = await asyncio.gather(*(
+        persistence.insert_idempotent_invocation(
+            make_invocation(f"caller-{n}"), key="k", expires_at=expires_at
+        )
+        for n in range(2)
+    ))
+    assert sum(existing is None for existing in results) == 1
+    listed = await persistence.list_invocations(InvocationFilter(status=TaskState.QUEUED))
+    assert listed.total == 1
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
