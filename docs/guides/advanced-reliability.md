@@ -200,6 +200,7 @@ report = await scheduler.diagnostics()
 snapshot = await scheduler.autoscaling_snapshot()
 # queue depths, oldest-message age, invocation counts, worker capacity,
 # outbox backlog — consumable by any autoscaler
+# (no built-in backend measures the oldest-message age yet: it is None)
 ```
 
 CLI: `taskflow diagnose`.

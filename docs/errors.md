@@ -1,9 +1,10 @@
 # Errors
 
-Every error raised by taskflow itself derives from `TaskflowError`. User task
-code may raise anything; those exceptions are captured and re-raised to
-callers of `TaskHandle.result()` without being wrapped unless they cannot be
-reconstructed across a process boundary.
+Errors raised by taskflow itself derive from `TaskflowError`, with these
+exceptions: `AuthorizationError` (a `PermissionError`), `CheckpointError` (a
+`RuntimeError`) and `taskflow.remote.RemoteError`. User task code may raise
+anything; callers of `TaskHandle.result()` get it as a `TaskExecutionError`
+with the original type name, message and traceback, not as the original class.
 
 ## Hierarchy
 
@@ -174,8 +175,7 @@ Guidelines:
   only at a boundary (CLI, worker loop, API handler).
 - Log `exc.to_dict()` rather than parsing `str(exc)` when you need the field,
   value or hint programmatically.
-- `hint` and `context` live on the exception instance. They are not part of
-  `args`, so they are not preserved by `pickle`/`copy`; use `to_dict()` when
-  crossing a serialization boundary.
+- `hint` and `context` live on the exception instance, not in `args`. `pickle`
+  and `copy` keep them; use `to_dict()` for JSON.
 - For failures inside user task code, `TaskExecutionError` carries
   `exc_type_name` and the formatted `traceback` in addition to the message.

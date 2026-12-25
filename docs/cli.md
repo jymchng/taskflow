@@ -18,7 +18,7 @@ Global options go **before** the subcommand:
 | --- | --- |
 | `--version` | Print `taskflow <version>` and exit. |
 | `--config PATH`, `-c PATH` | Load `taskflow.toml`, `.json` or `.yaml` configuration. |
-| `--json` | Emit machine-readable JSON. Also accepted by read-only/diagnostic subcommands. |
+| `--json` | Emit machine-readable JSON. Read-only and diagnostic subcommands have their own `--json`; for those, put it **after** the subcommand. |
 | `--help`, `-h` | Show help, examples and exit codes. |
 
 ```bash
@@ -47,7 +47,7 @@ exits `1`. `--config` must precede the subcommand.
 | `0` | Success (or a healthy `doctor`). |
 | `1` | Operational error: bad config, unreachable backend, unknown id, failed check. |
 | `2` | Usage error: bad arguments, unknown command, destructive command without `--yes`. |
-| `130` | Interrupted with Ctrl+C. |
+| `130` | Interrupted with Ctrl+C. `worker start`, `scheduler start` and `web serve` shut down gracefully instead and exit `0`. |
 
 Expected errors print a single `error:` line and, when a next step is known, a
 `hint:` line to stderr. No traceback is shown for user errors. Set
@@ -66,7 +66,7 @@ Every command group requires an action (`taskflow task --help` lists them).
 ### `version`, `doctor`
 
 - `taskflow version [--json]` prints the package version.
-- `taskflow doctor [--json] [--config PATH]` checks the local install and
+- `taskflow [--config PATH] doctor [--json]` checks the local install and
   exits `0` when the core is healthy, `1` on hard failures.
 
 `doctor` checks:
@@ -92,7 +92,7 @@ not remote services.
 
 ```bash
 taskflow doctor
-taskflow doctor --config taskflow.toml --json
+taskflow --config taskflow.toml doctor --json
 ```
 
 ### `worker start`
@@ -149,7 +149,8 @@ extra; without it the command prints an `error:`/`hint:` pair and exits `1`.
 - `--port` binds the server (default `8000`).
 - `--config PATH` is accepted for parity with the global option; the console
   itself reads its settings from `TASKFLOW_WEBADMIN_*` environment variables
-  (see [web-console.md](web-console.md)).
+  (see [web-console.md](web-console.md)). `TASKFLOW_WEBADMIN_HOST` and
+  `TASKFLOW_WEBADMIN_PORT` apply to `python -m taskflow.webadmin` only.
 
 The command runs until Ctrl+C, so it does not support `--json`. Remote clients
 can then submit work with `taskflow remote` (see below).
@@ -276,8 +277,9 @@ taskflow remote cancel inv_123 --url http://127.0.0.1:8000
 
 Each `--arg` is parsed as JSON when valid (numbers, booleans, objects) and
 kept as a string otherwise. `remote cancel` prints the updated submission
-(status `cancelled`); cancelling a submission that already started or finished
-exits `1` with the service's hint. Exit code `1` covers HTTP errors (unknown
+(status `cancelled`). A running submission is cancelled cooperatively: the
+command exits `0` and may still print `running`. Cancelling a finished
+submission exits `1` with the service's hint. Exit code `1` covers HTTP errors (unknown
 task, bad arguments, unreachable service, not cancellable), `2` covers usage
 errors.
 

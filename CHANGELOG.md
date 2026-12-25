@@ -355,6 +355,11 @@ versions follow [Semantic Versioning](https://semver.org).
 - `scripts/install.sh` checks the prefix before it downloads anything, downloads
   nothing with `--dry-run`, and with `--no-uv` no longer leaves a broken
   virtualenv that made every later run fail.
+- Documentation: the examples were run against the code and the wrong ones
+  corrected. The quickstarts in the README and `docs/getting_started.md` failed
+  because they never registered their task. The distributed example now leaves
+  execution to its worker process, as it says, and the custom queue example no
+  longer fails each time it is idle.
 
 ### Performance
 
