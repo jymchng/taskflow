@@ -145,6 +145,27 @@ workflow = Workflow(steps=[Step(task=resize, map_over=[640, 1280, 1920])])
   renders it as ASCII with `taskflow workflow graph <id>`, and the web console
   draws it at `/workflows/<id>`).
 
+### Value types
+
+Inputs, step arguments, map items, compensation arguments and event payloads
+keep their types on every backend: datetimes, tuples, sets, bytes, `Decimal`,
+`UUID`, `SecretRef`, non-finite floats, enums, dataclasses and pydantic models,
+also nested. The limits are those of the default JSON serializer: string and
+integer enums become plain values, dict keys must be strings (others become
+strings), and other objects are stored as text. The memory backend stores no
+JSON and therefore keeps even those. On PostgreSQL, `emit_event` rejects payloads
+with `nan` or infinity, because its event log cannot store them.
+
+The stored document holds the plain JSON earlier versions wrote, plus a `typed`
+list for the values plain JSON cannot represent. Documents of earlier versions
+load as before, with the values already turned into strings and lists.
+
+During a rolling upgrade, older instances read the plain values, as they always
+did, and carry the typed ones along, so a step enqueued by an older instance
+still gets strings and lists while one enqueued by an upgraded instance gets the
+real types. If a process cannot import an enum or model class, it sees the plain
+value and logs a warning; the typed copy is kept for the others.
+
 ### Wait steps
 
 **With or without a task.** Without a task, the event payload is the step's

@@ -255,6 +255,10 @@ versions follow [Semantic Versioning](https://semver.org).
   starves old workflows while new ones keep arriving. New persistence method
   `iter_workflows()`, which custom backends should implement; SQLite databases
   migrate to schema version 4 on connect (one new index).
+- Workflow inputs, step arguments, map items and event payloads keep their types
+  on SQLite, Redis and PostgreSQL. Datetimes, bytes, `Decimal` and `UUID` arrived
+  as strings, tuples as lists. Workflows stored by earlier versions still load,
+  and older instances can work on the same workflows.
 
 ### Performance
 

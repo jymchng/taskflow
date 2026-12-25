@@ -45,6 +45,10 @@ from taskflow.persistence.models import (
     WorkerRecord,
 )
 from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.workflow_documents import (
+    dump_workflow_document,
+    load_workflow_document,
+)
 from taskflow.queue.capabilities import QueueCapabilities
 from taskflow.results.protocols import ResultRecord
 from taskflow.serialization.json_serializer import JSONSerializer
@@ -1700,7 +1704,7 @@ class SQLitePersistence:
                        VALUES (?,?,?,?,?)""",
                     (
                         workflow_id,
-                        json.dumps({**document, "revision": revision + 1}, default=str),
+                        dump_workflow_document({**document, "revision": revision + 1}),
                         document.get("status", "running"),
                         created,
                         now_ts,
@@ -1717,7 +1721,7 @@ class SQLitePersistence:
             rows = self._db.query("SELECT document_json FROM workflows WHERE id=?", (workflow_id,))
             if not rows:
                 return None
-            return json.loads(rows[0]["document_json"])
+            return load_workflow_document(rows[0]["document_json"])
 
         return await self._db.run(_read)
 
@@ -1736,7 +1740,7 @@ class SQLitePersistence:
                 f"SELECT document_json FROM workflows {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             )
-            return Page(items=[json.loads(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
+            return Page(items=[load_workflow_document(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
 
         return await self._db.run(_read)
 
@@ -1758,7 +1762,7 @@ class SQLitePersistence:
         after = ""
         while rows := await self._db.run(partial(_read, after)):
             after = rows[-1]["id"]
-            yield [json.loads(row["document_json"]) for row in rows]
+            yield [load_workflow_document(row["document_json"]) for row in rows]
 
     # -- outbox ---------------------------------------------------------------------
     async def consume_outbox(
