@@ -105,7 +105,8 @@ to take the invocation over**. The worker cannot tell a crashed owner from a
 live one, so it returns the message to the queue with a delay (half its
 `lease_seconds`, at most 5 seconds) and counts it as `deferred`. Two things
 move a record from `RUNNING` back to `QUEUED`, each atomically: recovery, once
-the attempt's recorded lease has expired, and a draining worker handing back
+the attempt's recorded lease has expired (the attempt becomes `LOST` in the same
+operation), and a draining worker handing back
 its own task. After a crash the task therefore restarts within about the
 remaining lease plus one recovery interval plus one deferral delay. Verified on
 memory and SQLite by `tests/reliability/test_running_redelivery.py`.
