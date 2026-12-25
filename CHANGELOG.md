@@ -50,6 +50,12 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
+- Workflows: a `map_over` step over an empty collection succeeds instead of
+  never finishing, ordered map results and `wait_for_event` payloads are
+  passed to dependent steps as documented, and a `wait_for_event` entry step
+  suspends the workflow instead of being run immediately. A step without
+  declared `args` that follows a map or wait step now receives that result as
+  its first argument.
 
 ### Performance
 
