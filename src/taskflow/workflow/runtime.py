@@ -157,6 +157,7 @@ class WorkflowRuntime:
     def __init__(self, scheduler: Any) -> None:
         self._scheduler = scheduler
         self._recovery_rounds: dict[str, AsyncIterator[list[dict[str, Any]]]] = {}
+        self._recovery_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ #
     # Atomic transitions
@@ -330,18 +331,19 @@ class WorkflowRuntime:
 
     async def _next_recovery_batch(self, status: str, limit: int) -> list[dict[str, Any]]:
         """Continue this status' round, or start the next one when it is over."""
-        try:
-            if (current := self._recovery_rounds.get(status)) is not None:
-                async for batch in current:
+        async with self._recovery_lock:  # overlapping passes share the round
+            try:
+                if (current := self._recovery_rounds.get(status)) is not None:
+                    async for batch in current:
+                        return batch
+                self._recovery_rounds[status] = started = self._iterate((status,), limit)
+                async for batch in started:
                     return batch
-            self._recovery_rounds[status] = started = self._iterate((status,), limit)
-            async for batch in started:
-                return batch
-            self._recovery_rounds.pop(status)
-        except Exception:
-            self._recovery_rounds.pop(status, None)  # start over next time
-            raise
-        return []
+                del self._recovery_rounds[status]
+            except BaseException:
+                self._recovery_rounds.pop(status, None)  # start over next time
+                raise
+            return []
 
     def _iterate(
         self, statuses: tuple[str, ...], batch_size: int

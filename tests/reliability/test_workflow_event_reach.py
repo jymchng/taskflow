@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -178,8 +179,6 @@ async def test_event_is_not_delivered_twice_to_a_workflow_that_moves(
 
 
 async def test_parallel_waits_get_events_emitted_at_the_same_time(scheduler) -> None:
-    import asyncio
-
     group = ParallelGroup([Step(name=n, wait_for_event=n) for n in ("a", "b", "c")])
     handles = [await scheduler.run_workflow(Workflow(steps=[group])) for _ in range(3)]
     await asyncio.gather(*(scheduler.emit_event(name) for name in ("a", "b", "c")))
@@ -215,6 +214,12 @@ async def test_recovery_covers_a_shrinking_list_in_one_round(scheduler) -> None:
     ids = await _suspend(scheduler, "never", copies=6, wait_timeout=0)
     for _ in range(3):  # 6 workflows, 2 per pass; each leaves the list when visited
         await scheduler._workflows.recover(limit=2)
+    assert {await _status(scheduler, w) for w in ids} == {"failed"}
+
+
+async def test_overlapping_recovery_passes_share_a_round(scheduler) -> None:
+    ids = await _suspend(scheduler, "never", copies=6, wait_timeout=0)
+    await asyncio.gather(*(scheduler._workflows.recover(limit=2) for _ in range(3)))
     assert {await _status(scheduler, w) for w in ids} == {"failed"}
 
 
