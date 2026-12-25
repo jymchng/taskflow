@@ -264,8 +264,10 @@ class WorkerConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkerConfig:
-        known = {f.name for f in fields(cls)}
-        filtered = {k: v for k, v in data.items() if k in known}
+        unknown = sorted(set(data) - {f.name for f in fields(cls)}, key=str)
+        if unknown:
+            raise ConfigurationError(f"unknown WorkerConfig fields: {unknown}")
+        filtered = dict(data)
         if isinstance(filtered.get("queues"), str):
             filtered["queues"] = tuple(q.strip() for q in filtered["queues"].split(",") if q.strip())
         if isinstance(filtered.get("queues"), list):

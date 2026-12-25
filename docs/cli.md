@@ -35,7 +35,9 @@ Configuration precedence, highest first: command flag, `TASKFLOW_*` environment
 variable, `--config` file, built-in default. It applies to every command that
 builds a scheduler. Any `SchedulerConfig` field can be set as
 `TASKFLOW_<FIELD>` (`TASKFLOW_DEFAULT_QUEUE`, `TASKFLOW_TICK_INTERVAL`);
-`backend` and `sqlite_path` are read from the file only. An invalid value
+`backend` and `sqlite_path` are read from the file only: these commands print a
+`warning:` on stderr when `TASKFLOW_BACKEND` or `TASKFLOW_SQLITE_PATH` is set.
+An invalid value, or an unknown key in `[taskflow]` or `[taskflow.worker]`,
 exits `1`. `--config` must precede the subcommand.
 
 ## Exit codes

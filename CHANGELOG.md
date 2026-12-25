@@ -54,6 +54,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 - Web console: an open dialog no longer moves keyboard focus when the page
   behind it re-renders, for example on each poll of a running submission.
+- An unknown key in `[taskflow.worker]` (`WorkerConfig.from_dict`) is a
+  `ConfigurationError`, as in `[taskflow]`; it was ignored. The CLI warns on
+  stderr when `TASKFLOW_BACKEND` or `TASKFLOW_SQLITE_PATH` is set, because it
+  reads both from the config file only.
 - CLI: `worker start` applies `[taskflow.worker]`, and every command that
   builds a scheduler applies `TASKFLOW_*` environment variables; both were
   ignored. Precedence is flag, environment, file, default. Concurrency above
