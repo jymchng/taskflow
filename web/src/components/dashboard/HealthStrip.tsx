@@ -9,9 +9,9 @@ import { statusLabel, toneForStatus } from "@/lib/status";
 
 function Meta({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex items-center gap-1.5">
+    <div className="flex min-w-0 items-baseline gap-1.5">
       <dt className="text-subtle">{label}</dt>
-      <dd className="font-mono text-muted">{value}</dd>
+      <dd className="min-w-0 break-all font-mono text-muted">{value}</dd>
     </div>
   );
 }
@@ -60,8 +60,8 @@ export function HealthStrip() {
         </div>
       </div>
 
-      <div className="flex items-center gap-4">
-        <dl className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
+      <div className="flex min-w-0 items-center gap-4">
+        <dl className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1 text-xs">
           <Meta label="Version" value={data.version} />
           <Meta label="Database" value={data.database} />
         </dl>

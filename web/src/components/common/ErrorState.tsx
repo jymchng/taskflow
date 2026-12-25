@@ -33,10 +33,10 @@ export function ErrorState({
         <AlertTriangle aria-hidden="true" className="size-4 shrink-0" />
         {title}
       </div>
-      <p className="text-sm text-danger/90">{error.message}</p>
-      {error.hint && <p className="text-xs text-danger/80">{error.hint}</p>}
+      <p className="text-sm text-danger">{error.message}</p>
+      {error.hint && <p className="text-xs text-danger">{error.hint}</p>}
       <div className="flex items-center gap-3">
-        <span className="font-mono text-2xs text-danger/70">{error.code}</span>
+        <span className="font-mono text-2xs text-danger">{error.code}</span>
         {onRetry && (
           <Button size="sm" variant="secondary" onClick={onRetry}>
             <RotateCw aria-hidden="true" className="size-3.5" />

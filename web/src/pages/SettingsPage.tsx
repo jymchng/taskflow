@@ -123,7 +123,7 @@ function ConnectionCard() {
                 <span className="font-mono text-xs">{data.version}</span>
               </InfoRow>
               <InfoRow label="Database">
-                <span className="font-mono text-xs">{data.database}</span>
+                <span className="min-w-0 break-all font-mono text-xs">{data.database}</span>
               </InfoRow>
               <InfoRow label="API base URL">
                 <code className="truncate rounded bg-surface-2 px-1.5 py-0.5 font-mono text-xs">

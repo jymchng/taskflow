@@ -84,4 +84,33 @@ describe("ApiTokenCard", () => {
     expect(sessionStorage.getItem(KEY)).toBeNull();
     expect(localStorage.getItem(KEY)).toBeNull();
   });
+
+  it("reports a token the protected endpoints reject", async () => {
+    // /api/health needs no token, so it says nothing about this one.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: unknown) =>
+        String(input).includes("/submissions")
+          ? new Response(
+              JSON.stringify({
+                error: {
+                  code: "invalid_token",
+                  message: "the API token is invalid",
+                },
+              }),
+              { status: 403 },
+            )
+          : new Response(JSON.stringify({ status: "ok", version: "0.3.0" })),
+      ),
+    );
+    const user = userEvent.setup();
+    renderCard();
+
+    await user.type(screen.getByLabelText("API token"), "wrong");
+    await user.click(screen.getByRole("button", { name: "Save token" }));
+
+    expect(await screen.findByText("Not accepted")).toBeInTheDocument();
+    expect(screen.getByText(/the API token is invalid/)).toBeInTheDocument();
+    expect(screen.queryByText("Connected")).not.toBeInTheDocument();
+  });
 });

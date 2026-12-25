@@ -15,7 +15,7 @@ export function Meta({
   return (
     <div className={cn("flex min-w-0 flex-col gap-0.5", className)}>
       <dt className="text-xs text-subtle">{label}</dt>
-      <dd className="min-w-0 text-sm text-ink">{children}</dd>
+      <dd className="min-w-0 break-words text-sm text-ink">{children}</dd>
     </div>
   );
 }
