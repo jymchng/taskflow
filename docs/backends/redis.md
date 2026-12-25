@@ -48,7 +48,22 @@ scheduler = Scheduler(
   client scans every 10 seconds. During a rolling upgrade, a priority seen only
   on an old instance can therefore wait about 11 seconds the first time;
   priority 0 and priorities already indexed are found at once.
-- Delivery counters live in `taskflow:q:{queue}:deliveries` hashes.
+- Delivery counters live in `taskflow:q:{queue}:deliveries` hashes. `reject()`
+  uses them to refuse an owner whose message has been delivered again since. If
+  one `RedisQueue` object claims a message again after losing its lease, its
+  first `reject()` is refused too; the message returns when the lease expires.
+- Outbox records being relayed sit in `taskflow:outbox:processing` with a claim
+  in `taskflow:outbox:claims`. If the relay fails or its process dies, they are
+  relayed again once the claim expires (after 30 seconds by default).
+- Invocation and schedule hashes hold their arguments twice when they contain
+  types plain JSON lacks (datetimes, tuples, bytes and so on): `args`/`kwargs`
+  as plain JSON, and `args_typed`/`kwargs_typed` with the types and a digest of
+  the plain field. The typed copy is used only while that digest matches.
+  During a rolling upgrade, tasks run by older instances still get the plain
+  form. If an older instance changes the arguments (a dead-letter retry with new
+  `kwargs`), the plain form it wrote is used. Records written by earlier versions
+  have no typed copy and load as before. Arguments the JSON serializer cannot
+  encode (a task with its own `serializer`) are stored as plain JSON only.
 - Persistence data is hash-per-record with index sets; consider Redis AOF
   persistence for durability, and expect O(n) scans for filtered admin lists.
 - Evictions (`maxmemory-policy allkeys-lru`) can silently lose tasks — use

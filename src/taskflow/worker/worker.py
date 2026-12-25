@@ -8,7 +8,8 @@ Acknowledgement strategy (PRD 31.3) — the default favors reliable recovery:
    executing* (duplicate delivery protection);
 3. execute, keeping the queue lease renewed while running;
 4. atomically move the invocation into its terminal (or ``RETRYING``) state;
-   a lost race means ownership was lost (lease expired, another worker
+   the move also requires this worker's own execution to be the running one,
+   so a lost race means ownership was lost (lease expired, another worker
    claimed) — the stale worker raises ``LeaseLostError`` and **never
    acknowledges or persists results**;
 5. only after the record transition and result persistence succeed is the
@@ -54,11 +55,17 @@ from taskflow.events.events import (
     WorkerStopped,
 )
 from taskflow.exceptions import (
+    DeserializationError,
     LeaseLostError,
     TaskNotFoundError,
 )
 from taskflow.execution.executor import ExecutionOutcome
-from taskflow.persistence.models import DeadLetterRecord, ExecutionRecord, WorkerRecord
+from taskflow.persistence.models import (
+    DeadLetterRecord,
+    ExecutionClaim,
+    ExecutionRecord,
+    WorkerRecord,
+)
 from taskflow.results.protocols import ResultRecord
 from taskflow.retry.policies import RetryPolicy
 from taskflow.worker.adaptive import AdaptiveConcurrencyController, ResizableSemaphore
@@ -81,6 +88,10 @@ _MAX_DEFER_SECONDS = 5.0
 _ABANDON_TIMEOUT = 5.0
 
 __all__ = ["Worker"]
+
+
+class _ClaimLostError(LeaseLostError):
+    """Raised by the worker itself, never by task or middleware code."""
 
 
 class Worker:
@@ -146,6 +157,7 @@ class Worker:
         self._task_started: dict[asyncio.Task[None], float] = {}
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_requested = asyncio.Event()
+        self._fenced = self._supports_fencing()
         self._heartbeat = HeartbeatManager(
             persistence=scheduler.persistence,
             queue=scheduler.queue,
@@ -469,8 +481,9 @@ class Worker:
                 # Critical middleware: a raised exception fails the attempt.
                 if len(scheduler.middlewares):
                     await scheduler.middlewares.run_before_execution(context, definition)
-                await persistence.transition_invocation(
-                    message.invocation_id,
+                await self._transition_owned(
+                    claimed,
+                    execution_id,
                     to_status=TaskState.RUNNING,
                     expected_from=_FROM_CLAIMED,
                     started_at=started_at,
@@ -489,6 +502,9 @@ class Worker:
                 # Worker shutdown: hand the task back for fast redelivery.
                 await self._hand_back(claimed, execution_id)
                 raise
+            except _ClaimLostError:
+                self._discard_stale(message.invocation_id)
+                return
             except Exception as exc:
                 outcome = ExecutionOutcome(status="failed", exception=exc)
         finally:
@@ -502,10 +518,40 @@ class Worker:
         try:
             await self._finalize(claimed, updated, definition, context, execution_id, outcome)
         except LeaseLostError:
-            logger.warning(
-                "lost ownership of invocation %s; discarding local result", message.invocation_id
+            self._discard_stale(message.invocation_id)
+
+    def _supports_fencing(self) -> bool:
+        persistence = self._scheduler.persistence
+        if getattr(persistence.capabilities(), "fenced_transitions", False):
+            return True
+        logger.warning(
+            "%s does not declare fenced_transitions: a worker that lost its lease can still "
+            "overwrite the outcome of the worker that took over",
+            type(persistence).__name__,
+        )
+        return False
+
+    async def _transition_owned(
+        self, claimed: ClaimedMessage, execution_id: str, **changes: Any
+    ) -> TaskInvocation:
+        """Move the invocation only while this attempt still owns it.
+
+        Raises :class:`LeaseLostError` otherwise. On a backend without
+        ``fenced_transitions`` only the status is compared.
+        """
+        if self._fenced:
+            changes["owner"] = ExecutionClaim(execution_id, claimed.lease.fence)
+        invocation_id = claimed.message.invocation_id
+        updated = await self._scheduler.persistence.transition_invocation(invocation_id, **changes)
+        if updated is None:
+            raise _ClaimLostError(
+                f"invocation {invocation_id} is no longer owned by {execution_id}"
             )
-            self.counts["skipped_stale"] += 1
+        return updated
+
+    def _discard_stale(self, invocation_id: str) -> None:
+        logger.warning("lost ownership of invocation %s; discarding local result", invocation_id)
+        self.counts["skipped_stale"] += 1
 
     async def _settle_unclaimable(self, claimed: ClaimedMessage) -> None:
         """Ack a stale duplicate, or defer a message that is still needed."""
@@ -559,6 +605,10 @@ class Worker:
         invocation, so the record and the attempt are settled before a new
         owner appears. An attempt left RUNNING would later expire and pull the
         invocation away from that new owner.
+
+        Without proof of ownership neither the record nor the message is
+        touched, since both may belong to another worker by now. If the message
+        is still ours, its lease expires and it is redelivered.
         """
         message = claimed.message
         try:
@@ -567,11 +617,25 @@ class Worker:
             logger.exception("could not cancel attempt %s while draining", execution_id)
         persistence = self._scheduler.persistence
         try:
-            await persistence.transition_invocation(
-                message.invocation_id,
+            await self._transition_owned(
+                claimed,
+                execution_id,
                 to_status=TaskState.QUEUED,
                 expected_from=_FROM_EXECUTING,
             )
+        except LeaseLostError:
+            self._discard_stale(message.invocation_id)
+            return
+        except Exception:
+            logger.warning(
+                "could not release invocation %s; lease recovery will requeue it",
+                message.invocation_id,
+                exc_info=True,
+            )
+            return
+        finally:
+            self._heartbeat.untrack(message.id)
+        try:
             await persistence.complete_execution(
                 execution_id,
                 fence=claimed.lease.fence,
@@ -580,12 +644,7 @@ class Worker:
                 finished_at=utcnow(),
             )
         except Exception:
-            logger.warning(
-                "could not release invocation %s; lease recovery will requeue it",
-                message.invocation_id,
-                exc_info=True,
-            )
-        self._heartbeat.untrack(message.id)
+            logger.warning("could not mark attempt %s abandoned", execution_id, exc_info=True)
         await self._return_message(claimed)
 
     async def _stop_attempt(self, execution_id: str) -> None:
@@ -639,14 +698,13 @@ class Worker:
         scheduler = self._scheduler
         persistence = scheduler.persistence
         finished_at = utcnow()
-        updated = await persistence.transition_invocation(
-            invocation.id,
+        updated = await self._transition_owned(
+            claimed,
+            execution_id,
             to_status=TaskState.SUCCEEDED,
             expected_from=_FROM_EXECUTING,
             finished_at=finished_at,
         )
-        if updated is None:
-            raise LeaseLostError(f"invocation {invocation.id} was re-claimed elsewhere")
         await self._save_result(invocation, "return", outcome.result, None, definition=definition)
         await persistence.complete_execution(
             execution_id,
@@ -685,15 +743,14 @@ class Worker:
         scheduler = self._scheduler
         persistence = scheduler.persistence
         finished_at = utcnow()
-        updated = await persistence.transition_invocation(
-            invocation.id,
+        await self._transition_owned(
+            claimed,
+            execution_id,
             to_status=TaskState.CANCELLED,
             expected_from=_FROM_EXECUTING,
             finished_at=finished_at,
             last_error="cancelled",
         )
-        if updated is None:
-            raise LeaseLostError(f"invocation {invocation.id} was re-claimed elsewhere")
         await self._save_result(invocation, "cancelled", None, outcome.exception, definition=definition)
         await persistence.complete_execution(
             execution_id,
@@ -776,15 +833,14 @@ class Worker:
         else:
             target = TaskState.TIMED_OUT if timed_out else TaskState.RUNNING
 
-        updated = await persistence.transition_invocation(
-            invocation.id,
+        updated = await self._transition_owned(
+            claimed,
+            execution_id,
             to_status=target,
             expected_from=_FROM_EXECUTING,
             last_error=f"{type(exc).__name__}: {exc}",
             finished_at=utcnow(),
         )
-        if updated is None:
-            raise LeaseLostError(f"invocation {invocation.id} was re-claimed elsewhere")
         if will_retry:
             # Carry poison-tracking markers on the record AND on the retry
             # submission (which re-saves the invocation) so consecutive
@@ -797,18 +853,21 @@ class Worker:
 
         if len(scheduler.middlewares):
             await scheduler.middlewares.run_on_failure(context, definition, exc)
-        await persistence.complete_execution(
-            execution_id,
-            fence=claimed.lease.fence,
-            status=ExecutionStatus.TIMED_OUT if timed_out else ExecutionStatus.FAILED,
-            error=f"{type(exc).__name__}: {exc}",
-            exc_type=type(exc).__name__,
-            traceback=_traceback_of(exc),
-            duration=outcome.duration,
-            finished_at=utcnow(),
-        )
+
+        async def finish_execution() -> None:
+            await persistence.complete_execution(
+                execution_id,
+                fence=claimed.lease.fence,
+                status=ExecutionStatus.TIMED_OUT if timed_out else ExecutionStatus.FAILED,
+                error=f"{type(exc).__name__}: {exc}",
+                exc_type=type(exc).__name__,
+                traceback=_traceback_of(exc),
+                duration=outcome.duration,
+                finished_at=utcnow(),
+            )
 
         if will_retry:
+            await finish_execution()
             delay = policy.delay_for(attempt)
             self._emit(
                 TaskRetried(
@@ -829,17 +888,19 @@ class Worker:
 
         # Exhausted (or poisoned): terminal FAILED / TIMED_OUT + dead letter.
         final_target = TaskState.TIMED_OUT if timed_out else TaskState.FAILED
-        final = await persistence.transition_invocation(
-            invocation.id,
+        await self._transition_owned(
+            claimed,
+            execution_id,
             to_status=final_target,
             expected_from=frozenset({target}),
             finished_at=utcnow(),
         )
-        if final is None:
-            raise LeaseLostError(f"invocation {invocation.id} was re-claimed elsewhere")
         await self._save_result(
             invocation, "timeout" if timed_out else "exception", None, exc, definition=definition
         )
+        # Only now: a finished execution no longer proves ownership, and recovery
+        # would not find an invocation whose execution is not running.
+        await finish_execution()
         await persistence.save_dead_letter(
             self._build_dead_letter(
                 invocation,
@@ -1172,6 +1233,12 @@ class Worker:
     async def _execute_with_breaker(
         self, definition: Any, invocation: TaskInvocation, context: TaskContext, timeout: float | None
     ) -> ExecutionOutcome:
+        arguments_error = invocation.arguments_error
+        if arguments_error is not None:
+            # Never run a task with stand-in arguments. Failing the attempt lets
+            # a retry reach a worker that can read them; it is not the task's
+            # own failure, so it does not count for the circuit breaker.
+            raise DeserializationError(f"cannot read the task arguments: {arguments_error}")
         breaker_spec = getattr(definition, "circuit_breaker", None)
         if breaker_spec is None:
             return await self._scheduler.executor.execute(

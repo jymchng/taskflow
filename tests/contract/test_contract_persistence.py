@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -11,11 +12,15 @@ from tests.contract.services import (
     require_postgres,
     reset_postgres,
 )
+from tests.fixtures.typed_args import TYPED_VALUES, describe
 
+from taskflow.checkpoints import CheckpointManager
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
 from taskflow.persistence.models import (
     DeadLetterRecord,
+    EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     ScheduleRecord,
     WorkerRecord,
@@ -121,6 +126,60 @@ async def test_invocation_roundtrip(stack):
     assert loaded.kwargs == {"x": 2}
     assert loaded.status is TaskState.QUEUED
     assert loaded.tags == ("alpha",)
+
+
+@pytest.mark.parametrize("write", ["save", "idempotent"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_invocation_arguments_keep_their_types(stack, write):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    args = tuple(TYPED_VALUES.values())
+    invocation = make_invocation("typed").copy_with(args=args, kwargs=dict(TYPED_VALUES))
+    if write == "save":
+        await persistence.save_invocation(invocation)
+    else:
+        assert await persistence.insert_idempotent_invocation(
+            invocation, key="k", expires_at=datetime.now(tz=UTC) + timedelta(hours=1)
+        ) is None
+
+    loaded = await persistence.get_invocation("typed")
+    assert describe(loaded.args) == describe(args)
+    assert describe(loaded.kwargs) == describe(TYPED_VALUES)
+
+    # A state change and a second save of the loaded record keep them too.
+    changed = await persistence.transition_invocation(
+        "typed", to_status=TaskState.RUNNING, expected_from=frozenset({TaskState.QUEUED})
+    )
+    await persistence.save_invocation(changed)
+    loaded = await persistence.get_invocation("typed")
+    assert describe(loaded.args) == describe(args)
+    assert describe(loaded.kwargs) == describe(TYPED_VALUES)
+
+    await persistence.save_invocation(loaded.copy_with(args=(), kwargs={"x": "plain"}))
+    loaded = await persistence.get_invocation("typed")
+    assert (loaded.args, loaded.kwargs) == ((), {"x": "plain"})
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_schedule_arguments_keep_their_types(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    record = _due_schedule("typed", now - timedelta(seconds=1))
+    record.args = tuple(TYPED_VALUES.values())
+    record.kwargs = dict(TYPED_VALUES)
+    await persistence.save_schedule(record)
+
+    loaded = await persistence.get_schedule("typed")
+    listed = (await persistence.list_schedules()).items[0]
+    claimed = (
+        await persistence.claim_due_schedules(
+            now=now, scheduler_id="sched-a", lease_seconds=60, limit=5
+        )
+    )[0]
+    for found in (loaded, listed, claimed):
+        assert describe(found.args) == describe(tuple(TYPED_VALUES.values()))
+        assert describe(found.kwargs) == describe(TYPED_VALUES)
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
@@ -514,6 +573,87 @@ async def test_workflow_documents(stack):
     assert page.total >= 1
 
 
+async def _store_without_revision(persistence, workflow_id: str) -> None:
+    """Rewrite a stored workflow the way versions before revisions wrote it."""
+    document = await persistence.get_workflow_state(workflow_id)
+    document.pop("revision")
+    kind = type(persistence).__name__
+    if kind == "MemoryPersistence":
+        persistence._workflows[workflow_id].revision = 0
+    elif kind == "SQLitePersistence":
+        persistence._db.execute(
+            "UPDATE workflows SET document_json=? WHERE id=?", (json.dumps(document), workflow_id)
+        )
+    elif kind == "RedisPersistence":
+        await persistence.client.set(persistence.key("wf", workflow_id), json.dumps(document))
+    else:
+        await persistence._execute(
+            "UPDATE tf_workflows SET document_json=%s::jsonb WHERE id=%s",
+            (json.dumps(document), workflow_id),
+        )
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_saves_are_compare_and_set(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    save = persistence.save_workflow_state
+    document = {
+        "id": "wf1", "definition": {"steps": []}, "state": {"steps": {}, "n": None}, "status": "running",
+    }
+    # A compare-and-set never creates; the unconditional save does.
+    assert await save("wf1", document, expected_revision=0) is False
+    assert await persistence.get_workflow_state("wf1") is None
+    assert await save("wf1", document) is True
+    assert await persistence.get_workflow_state("wf1") == {**document, "revision": 1}
+
+    def attempt(n):
+        return save("wf1", {**document, "state": {"steps": {}, "n": n}}, expected_revision=1)
+
+    outcomes = await asyncio.gather(*(attempt(n) for n in range(8)))
+    assert sorted(outcomes) == [False] * 7 + [True]
+    loaded = await persistence.get_workflow_state("wf1")
+    assert loaded["revision"] == 2
+    assert loaded["state"] == {"steps": {}, "n": outcomes.index(True)}  # losers wrote nothing
+
+    # An unconditional save also invalidates what others have read.
+    assert await save("wf1", document) is True
+    assert await save("wf1", document, expected_revision=2) is False
+    assert (await persistence.get_workflow_state("wf1"))["revision"] == 3
+
+    # Editing a loaded document changes nothing until it is saved.
+    loaded = await persistence.get_workflow_state("wf1")
+    loaded["definition"]["steps"].append("draft")
+    assert (await persistence.get_workflow_state("wf1"))["definition"] == {"steps": []}
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_stored_without_revision_counts_as_zero(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    document = {"id": "wf1", "definition": {"steps": []}, "state": {}, "status": "running"}
+    await persistence.save_workflow_state("wf1", document)
+    await _store_without_revision(persistence, "wf1")
+    assert await persistence.save_workflow_state("wf1", document, expected_revision=1) is False
+    assert await persistence.save_workflow_state("wf1", document, expected_revision=0) is True
+    assert (await persistence.get_workflow_state("wf1"))["revision"] == 1
+    await _store_without_revision(persistence, "wf1")
+    assert await persistence.save_workflow_state("wf1", document) is True
+    assert (await persistence.get_workflow_state("wf1"))["revision"] == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_is_listed_under_its_current_status_only(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    document = {"id": "wf1", "definition": {"steps": []}, "state": {}, "status": "running"}
+    await persistence.save_workflow_state("wf1", document)
+    finished = {**document, "status": "completed"}
+    assert await persistence.save_workflow_state("wf1", finished, expected_revision=1)
+    assert (await persistence.list_workflows(status="running")).total == 0
+    assert (await persistence.list_workflows(status="completed")).total == 1
+
+
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_workflow_list_returns_documents(stack):
     """Listed items are the plain documents ``get_workflow_state`` returns."""
@@ -530,6 +670,7 @@ async def test_workflow_list_returns_documents(stack):
     }
     for workflow_id, document in documents.items():
         await persistence.save_workflow_state(workflow_id, document)
+        document["revision"] = 1  # added by the first save
 
     page = await persistence.list_workflows()
     assert page.total == 2
@@ -843,3 +984,156 @@ async def test_redis_recovery_does_not_expire_a_lease_renewed_meanwhile(monkeypa
     assert await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0) == []
     monkeypatch.undo()
     assert (await persistence.get_invocation("inv-lease")).status is TaskState.RUNNING
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_owned_transition_requires_the_running_execution(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    assert persistence.capabilities().fenced_transitions
+    await _running_execution(persistence, expires_in=-5)
+
+    async def succeed(execution_id: str, fence: int):
+        return await persistence.transition_invocation(
+            "inv-lease",
+            to_status=TaskState.SUCCEEDED,
+            expected_from=frozenset({TaskState.RUNNING, TaskState.QUEUED}),
+            owner=ExecutionClaim(execution_id, fence),
+        )
+
+    assert await succeed("missing", 7) is None
+    assert await succeed("exe-lease", 6) is None
+    assert (await persistence.get_invocation("inv-lease")).status is TaskState.RUNNING
+    # Recovery ends the claim even though the status is still an expected one.
+    await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0)
+    assert await succeed("exe-lease", 7) is None
+    assert (await persistence.get_invocation("inv-lease")).status is TaskState.QUEUED
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_owned_transition_succeeds_for_the_owner(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=60)
+    owner = ExecutionClaim("exe-lease", 7)
+    wrong_state = await persistence.transition_invocation(
+        "inv-lease",
+        to_status=TaskState.SUCCEEDED,
+        expected_from=frozenset({TaskState.CLAIMED}),
+        owner=owner,
+    )
+    assert wrong_state is None
+    updated = await persistence.transition_invocation(
+        "inv-lease",
+        to_status=TaskState.SUCCEEDED,
+        expected_from=frozenset({TaskState.RUNNING}),
+        owner=owner,
+    )
+    assert updated is not None and updated.status is TaskState.SUCCEEDED
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_starting_an_execution_ends_earlier_claims(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=60)
+
+    def successor(number: int) -> ExecutionRecord:
+        now = datetime.now(tz=UTC)
+        return ExecutionRecord(
+            id=f"exe-{number}",
+            invocation_id="inv-lease",
+            attempt=1,
+            started_at=now,
+            fence=number,
+            lease_expires_at=now + timedelta(seconds=60),
+        )
+
+    await asyncio.gather(*(persistence.start_execution(successor(n)) for n in range(10, 18)))
+
+    history = (await persistence.get_execution_history("inv-lease")).items
+    assert len(history) == 9
+    running = [item for item in history if item.status is ExecutionStatus.RUNNING]
+    assert len(running) == 1 and running[0].id != "exe-lease"
+    assert {item.status for item in history if item is not running[0]} == {ExecutionStatus.LOST}
+    assert not await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)
+
+
+JSON_VALUES = [
+    {"a": [1, {"b": None}]}, {}, [1, "a", None], [], "text", "", "null", '"quoted"', "nul\x00 \ud800",
+    None, 0, 1, True, False, 1.5, -0.0, 1e16, 10**30, [float("nan"), float("inf"), float("-inf")],
+]
+
+
+@pytest.mark.parametrize("value", JSON_VALUES, ids=repr)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_json_values_round_trip(stack, value):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    manager = CheckpointManager(invocation_id="i", task_name="t", store=persistence)
+    await manager.save(value)
+    # repr tells 1 from True and 1.0, and shows NaN.
+    assert repr((await manager.load()).payload) == repr(value)
+
+    text = json.dumps(value)
+    await persistence.append_event(
+        EventRecord(
+            id="e", event_type="t", payload_json=text, attributes_json=text,
+            occurred_at=datetime.now(tz=UTC),
+        )
+    )
+    listed = (await persistence.list_events()).items[0]
+    for event in (await persistence.get_event("e"), listed):
+        assert repr(json.loads(event.payload_json)) == repr(value)
+        assert repr(json.loads(event.attributes_json)) == repr(value)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_instances_starting_together_do_not_deadlock(stack):
+    persistence, _results, _coord = stack
+    for _ in range(5):
+        await asyncio.gather(*(persistence.connect() for _ in range(8)))
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_reads_json_stored_as_jsonb_by_earlier_versions(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    for table, column in (
+        ("tf_checkpoints", "payload_json"),
+        ("tf_events", "payload_json"),
+        ("tf_events", "attributes_json"),
+    ):
+        await persistence._execute(
+            f"""ALTER TABLE {table} ALTER COLUMN {column} DROP DEFAULT,
+                ALTER COLUMN {column} TYPE JSONB USING {column}::jsonb,
+                ALTER COLUMN {column} SET DEFAULT '{{}}'::jsonb"""
+        )
+    values = [{"a": 1}, [1, "a"], "text", "{}", None, 0, False]
+
+    async def store_like_earlier_versions(prefix: str) -> None:
+        for index, value in enumerate(values):
+            await persistence._execute(
+                """INSERT INTO tf_checkpoints (invocation_id, task_name, payload_json)
+                   VALUES (%s, 't', %s::jsonb)""",
+                (f"{prefix}{index}", json.dumps(value)),
+            )
+            await persistence._execute(
+                """INSERT INTO tf_events (id, event_type, payload_json, attributes_json)
+                   VALUES (%s, 't', %s::jsonb, %s::jsonb)""",
+                (f"{prefix}{index}", json.dumps(value), json.dumps(value)),
+            )
+
+    await store_like_earlier_versions("before")
+    # Several instances may start at once.
+    await asyncio.gather(*(persistence.connect() for _ in range(4)))
+    # An instance of an earlier version may still be running next to them.
+    await store_like_earlier_versions("after")
+    for prefix in ("before", "after"):
+        for index, value in enumerate(values):
+            checkpoint = await persistence.get_checkpoint(f"{prefix}{index}")
+            event = await persistence.get_event(f"{prefix}{index}")
+            for text in (checkpoint.payload_json, event.payload_json, event.attributes_json):
+                assert repr(json.loads(text)) == repr(value)

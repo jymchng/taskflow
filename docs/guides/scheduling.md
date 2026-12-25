@@ -15,6 +15,41 @@ handle = await scheduler.enqueue_at(report_task, datetime=datetime(...), report_
 — durable across restarts, with misfire policy applied if the time passes
 while the scheduler is down.
 
+A `run_at` that has already passed runs at once. The misfire policy applies here
+too: with `misfire_policy="skip"`, a `run_at` older than `misfire_grace_seconds`
+is dropped and the invocation becomes `cancelled`. Naive datetimes are read as
+UTC, not local time.
+
+### One-shot runs stuck since an earlier version
+
+Earlier versions never ran a one-shot whose `run_at` had passed when it was
+stored, or that was paused and resumed, or rescheduled without a later time. Its
+schedule stayed `active` without a next run and its invocation `scheduled`. They
+are not run automatically after an upgrade, because the work may be long out of
+date. Decide for each one:
+
+```python
+offset = 0
+while (page := await scheduler.list_schedules(status="active", offset=offset)).items:
+    for record in page.items:
+        if (
+            record.trigger.get("type") == "once"
+            and record.next_run_at is None
+            and record.last_run_at is None
+            and "invocation_id" in record.options
+        ):
+            print(record.id, record.task_name, record.trigger["run_at"])
+            # Run it now (once, also with several schedulers; "skip" cancels it):
+            #   await scheduler.resume_schedule(record.id)
+            # Or drop it:
+            #   await scheduler.task_handle(record.options["invocation_id"]).cancel()
+            #   await scheduler.delete_schedule(record.id)
+    offset += len(page.items)
+```
+
+`taskflow schedule resume <id>` does the same. In the web console, pause the
+schedule first, then resume it.
+
 ## Intervals: fixed-rate vs fixed-delay
 
 ```python
@@ -38,10 +73,21 @@ await scheduler.schedule_cron(cleanup, cron="0 */6 * * *")
 ```
 
 Five-field expressions with ranges, steps, lists, month/weekday names, the
-cron dom/dow OR rule, and timezone-aware evaluation (DST: nonexistent local
-times resolve with fold=0 semantics — documented in
-`scheduler/cron.py`). Six-field/extended syntax delegates to croniter when
-`taskflow[cron]` is installed.
+cron dom/dow OR rule, and timezone-aware evaluation. Six-field/extended syntax
+delegates to croniter when `taskflow[cron]` is installed; it follows the same
+timezone and DST rules.
+
+When clocks change, each instant fires at most once:
+
+| Clocks | Expression | Behaviour |
+|---|---|---|
+| Forward (02:00 → 03:00) | `30 2 * * *` | the skipped time runs one shift later, at 03:30 (fold=0 semantics) |
+| Back (02:00 → 01:00) | `*/15 * * * *`, `0 * * * *`, `*/30 1 * * *` | runs through both passes of the repeated hour |
+| Back (02:00 → 01:00) | `30 1 * * *`, `0,30 1 * * *` | fixed local times fire once, in the first pass |
+
+An expression runs through both passes when its minute or hour field starts
+with `*`, or its hour field covers the whole day (the vixie-cron convention).
+Use `timezone="UTC"` for schedules that must ignore clock changes.
 
 ## Calendar rules
 
@@ -56,6 +102,12 @@ await scheduler.schedule_calendar(report, rule=CalendarRule.nth_weekday_of_month
 await scheduler.schedule_calendar(export, rule=CalendarRule.on_dates([date(2026, 12, 31)], [time(23, 0)]))
 ```
 
+Clock changes follow the rules for fixed cron times above: a skipped time runs
+one shift later (02:30 at 03:30), possibly after a later configured time, and a
+repeated time fires in the first pass only. Composite triggers inherit the rules
+of their members. Intervals, including `align_to`, count elapsed time and are
+not affected.
+
 Custom providers: subclass or compose `CalendarRule` (or register a new
 trigger type in `scheduler/triggers.py`).
 
@@ -69,7 +121,7 @@ its `misfire_policy`:
 | `skip` | drop missed fires; jump to the next future fire |
 | `fire_once` (default) | coalesce everything missed into one execution now |
 | `fire_latest` | run only the most recent missed fire |
-| `fire_all` | run every missed fire, capped by `misfire_catchup_limit` (latest kept) |
+| `fire_all` | run every missed fire, capped by `misfire_catchup_limit` (latest kept, see below) |
 
 A fire within `misfire_grace_seconds` of its scheduled time is normal
 operation, not a misfire. The policy also covers a schedule's very first fire:
@@ -78,6 +130,20 @@ like any other. A one-shot dropped by `skip` has its invocation `cancelled`.
 A one-shot invocation that was already started or cancelled is not dispatched
 again. Configure globally
 (`SchedulerConfig.misfire_*`) or per schedule (`misfire_policy=`).
+
+`fire_all` runs every fire since the schedule's due time, also when the newest is
+within the grace window. Limits:
+
+- **`misfire_catchup_limit`** (default 50): the latest fires run. Older ones are
+  dropped for good, not deferred to a later tick, and counted in the engine's
+  `misfires` and `skipped_by_reason["misfire:fire_all"]`.
+- **`max_runs`**: catch-up only uses the runs that are left, on the latest fires.
+- **`end_at`**: fires after it are not caught up.
+
+Several schedulers do not repeat each other's catch-up: one claims the schedule
+and dispatches its backlog. If a dispatch fails, the retry continues from that
+fire. Delivery stays at-least-once: a scheduler that crashes mid-backlog, or
+takes longer than `scheduler_lease_seconds`, can cause fires to be dispatched again.
 
 ## Managing schedules
 

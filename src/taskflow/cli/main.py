@@ -59,6 +59,9 @@ _OPTIONAL_INTEGRATIONS: tuple[tuple[str, str, str], ...] = (
 #: ``backend`` values the CLI can build a scheduler from.
 _CLI_BACKENDS = ("memory", "sqlite")
 
+#: File-only ``[taskflow]`` keys that look settable as ``TASKFLOW_<KEY>``.
+_FILE_ONLY_KEYS = ("backend", "sqlite_path")
+
 _EPILOG = """\
 examples:
   taskflow version
@@ -351,6 +354,7 @@ def _load_config(
     In the file, ``[taskflow.worker]`` wins over the equivalent ``worker_*``
     keys of ``[taskflow]``.
     """
+    _warn_unused_variables()
     data = load_config_file(config_path) if config_path else {}
     scheduler_data = _table(data.get("scheduler", data), "scheduler")
     worker_data = _table(data.get("worker", scheduler_data.get("worker", {})), "worker")
@@ -391,6 +395,18 @@ def _load_config(
         backend=backend,
         sqlite_path=scheduler_data.get("sqlite_path", "taskflow.sqlite3"),
     )
+
+
+def _warn_unused_variables() -> None:
+    """Warn on stderr about ``TASKFLOW_*`` variables the CLI does not read."""
+    for key in _FILE_ONLY_KEYS:
+        variable = ENV_PREFIX + key.upper()
+        if os.environ.get(variable):
+            print(
+                f"warning: {variable} is set but not used; "
+                f"set `{key}` under [taskflow] in the --config file",
+                file=sys.stderr,
+            )
 
 
 def _table(value: Any, name: str) -> dict[str, Any]:
@@ -556,18 +572,11 @@ def _run_doctor(args: argparse.Namespace) -> int:
 
 
 async def _build_scheduler(loaded: _CliConfig) -> Any:
-    from taskflow.execution.asyncio_executor import AsyncioExecutor
     from taskflow.scheduler.scheduler import Scheduler
 
     config = loaded.scheduler
-    # The executor has its own cap: size it for the most the worker may run,
-    # or an adaptive worker could never grow past its starting concurrency.
-    limit = loaded.worker.concurrency
-    if loaded.worker.adaptive_concurrency:
-        limit = max(limit, loaded.worker.max_concurrency)
-    executor = AsyncioExecutor(concurrency=limit)
     if loaded.backend != "sqlite":
-        return Scheduler(config=config, executor=executor)
+        return Scheduler(config=config)
 
     from taskflow.backends.sqlite import (
         SQLiteCoordination,
@@ -582,7 +591,6 @@ async def _build_scheduler(loaded: _CliConfig) -> Any:
     # dispatches going to a discarded in-memory queue.
     return Scheduler(
         config=config,
-        executor=executor,
         queue=SQLiteQueue(path),
         persistence=SQLitePersistence(path),
         results=SQLiteResultStore(path),
@@ -811,6 +819,7 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
                         "queue": inv.queue,
                         "status": inv.status.value,
                         "attempts": inv.attempts,
+                        "arguments_error": inv.arguments_error,
                     }
                     for inv in page.items
                 ],
@@ -896,6 +905,7 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
                         "run_count": record.run_count,
                         "overlap": record.overlap_policy,
                         "revision": record.revision,
+                        "arguments_error": record.arguments_error,
                     }
                     for record in page.items
                 ],

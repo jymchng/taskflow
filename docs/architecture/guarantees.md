@@ -12,7 +12,8 @@ acks a message only after:
 1. the invocation record reached a terminal (or `RETRYING`) state via an
    atomic compare-and-set, **and**
 2. the result record is durably persisted, **and**
-3. the execution record is finalized (fence-checked).
+3. the execution record is finalized (fence-checked). It stays running until
+   then, so an attempt that dies earlier is still found by recovery.
 
 Crash windows and their consequences:
 
@@ -42,12 +43,31 @@ per-queue INCR (Redis). Claim sequence:
 3. worker B claims (fence=6);
 4. A finishes and attempts to finalize.
 
-A's finalization path does `transition_invocation(..., expected_from=
-{CLAIMED, RUNNING})` — but the record is now CLAIMED by B (or QUEUED) — the
-CAS fails, A raises `LeaseLostError` and **never acks or writes results**.
-Additionally `complete_execution` is rejected when the supplied fence does not
-match the attempt record's fence. Result: stale owners cannot corrupt state;
-B's result is authoritative.
+Status alone cannot tell A from B, because B's claim is also `CLAIMED` or
+`RUNNING`. Every transition a worker makes after its claim therefore carries an
+`ExecutionClaim` (its execution id and fence), and the backend checks in the
+same atomic operation that this execution is still running. A's execution
+stopped running when recovery marked it `LOST`, or when B's execution started:
+starting one ends every earlier running execution of the invocation. A's
+compare-and-set fails, A raises `LeaseLostError` and **never acks, requeues or
+writes results**. B's result is authoritative. This covers success, failure,
+retry, timeout, cancellation, starting the task body, and handing a task back
+while draining; it is verified by
+`test_stale_owner_cannot_settle_the_new_owners_claim`.
+
+What fencing does not cover:
+
+- **Side effects of A's task body.** It may have run to completion.
+- **Events and failure hooks.** A stale attempt that timed out still emits
+  `TaskTimedOut` and runs `on_timeout` before its outcome is refused.
+- **Backends without the `fenced_transitions` capability.** The worker logs a
+  warning when it is created and compares only the status, so a stale owner can
+  still overwrite the new owner's outcome. All built-in backends declare it.
+- **Rolling upgrades from a version without fencing.** Stored records keep
+  their format and need no migration, and claims made by the previous version
+  finish or are recovered normally. Workers of the previous version are not
+  fenced, though: until the last one has stopped, a stale one can still
+  overwrite a newer claim.
 
 ## Leases and heartbeats
 
@@ -101,6 +121,10 @@ evaluating the same due schedule produce exactly one dispatch per fire —
 verified by `test_two_schedulers_do_not_double_fire` (two schedulers, one
 SQLite file).
 
+A `fire_all` backlog is dispatched under one such claim, verified by
+`test_backlog_is_dispatched_once_by_two_schedulers`. If the scheduler crashes
+part-way, or the claim lease expires first, fires can be dispatched again.
+
 ## Clock drift
 
 Claim and misfire predicates compare against the **backend clock** where the
@@ -125,6 +149,9 @@ happens before the original message is acked.
   *abandoned*, not killed. Python cannot safely terminate arbitrary sync code,
   and taskflow does not pretend otherwise. Long tasks should poll
   `context.is_cancelled()` for cooperative shutdown.
+- **Process task whose child dies**: that attempt fails and follows the retry
+  policy; process tasks in other children are not affected. The task may have
+  done part of its work before the child died, so it should be idempotent.
 
 ## Cancellation
 
@@ -144,12 +171,42 @@ enqueue and mark-sent can duplicate a *delivery* (not an execution) — handled
 by duplicate-delivery protection. Redis uses an atomic list relay with the
 same documented caveat.
 
+## Workflow transitions
+
+A workflow document changes only by compare-and-set on its `revision`. A
+transition is computed on a private copy, saved, and only then are its events,
+cancellations and enqueues performed; a process that loses the save reloads and
+starts over. Concurrent completions on any number of schedulers therefore
+enqueue each step, map member and compensation once per attempt.
+
+Steps are **reserved, then enqueued**: the winning save already contains the
+invocation id.
+
+- Crash before the save: nothing happened; the next advance repeats the work.
+- Crash after the save, before the enqueue: the reservation has no invocation
+  record. When it is 60 seconds old, the next advance enqueues it under the
+  same id and logs a warning.
+- The next advance comes from another step's completion or from the engine,
+  which advances unfinished workflows every `cleanup_interval` (60 s), up to
+  100 running and 100 compensating ones per pass. Without a running engine only
+  completion events recover a workflow.
+
+This is at-least-once, not exactly-once. A step can be enqueued twice if one
+enqueue call stalls for more than 30 seconds and then still succeeds. Backends
+without the outbox capability, and schedulers with the engine disabled, save
+the invocation and send its message separately: a crash between those two loses
+the message, as for any other task.
+
+Documents without a `revision` (written by 0.3.0 and earlier) count as revision
+0 and are upgraded by their next save. Older processes save without comparing,
+so duplicates remain possible until every scheduler and worker is upgraded.
+
 ## What is NOT guaranteed
 
 - Exactly-once execution (see above).
 - Durable workflow execution across scheduler crashes — workflow state is
-  persisted, but continuation depends on a running scheduler; a crash
-  mid-advance is recovered by the next completion event. **Planned**: durable
+  persisted and a crash mid-advance is recovered (see above), but
+  continuation depends on a running scheduler. **Planned**: durable
   execution engines (ADR 0006).
 - Hard termination of running threads/processes on shutdown — after the
   grace period, tasks are cancelled cooperatively; blocking code that ignores

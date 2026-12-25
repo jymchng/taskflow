@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from email.message import EmailMessage
 from typing import Any
 
+from taskflow.notifications._blocking import BlockingCalls
 from taskflow.notifications.protocols import (
     DeliveryResult,
     Notification,
@@ -72,6 +73,7 @@ class EmailNotifier:
         self._starttls = starttls
         self._timeout = timeout
         self._smtp_factory = smtp_factory
+        self._blocking = BlockingCalls(self.name)
 
     def __repr__(self) -> str:
         password = "***" if self._password else None
@@ -103,6 +105,16 @@ class EmailNotifier:
     async def send(self, message: Notification) -> DeliveryResult:
         started = time.monotonic()
         msg = self._build_message(message)
+        await self._blocking.run(lambda: self._deliver(msg))
+        return DeliveryResult(
+            channel=self.name,
+            notification_id=message.id,
+            ok=True,
+            duration=time.monotonic() - started,
+        )
+
+    def _deliver(self, msg: EmailMessage) -> None:
+        """One blocking SMTP session."""
         smtp = self._connect()
         try:
             if not self._use_ssl and self._starttls:
@@ -124,9 +136,3 @@ class EmailNotifier:
                     smtp.close()
                 except Exception:
                     pass
-        return DeliveryResult(
-            channel=self.name,
-            notification_id=message.id,
-            ok=True,
-            duration=time.monotonic() - started,
-        )

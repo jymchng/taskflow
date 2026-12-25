@@ -535,7 +535,7 @@ export interface components {
             /**
              * Run At
              * Format: date-time
-             * @description ISO-8601 instant; naive values are treated as UTC.
+             * @description ISO-8601 instant; naive values are treated as UTC. Must fall in the years 1 to 9999 once converted to UTC.
              */
             run_at: string;
         };
@@ -582,6 +582,8 @@ export interface components {
             queue: string;
             /** Attempts */
             attempts: number;
+            /** Arguments Error */
+            arguments_error?: string | null;
         };
         /**
          * RunPage
@@ -649,6 +651,8 @@ export interface components {
             /** Description */
             description?: string | null;
             stats: components["schemas"]["ScheduleStats"];
+            /** Arguments Error */
+            arguments_error?: string | null;
         };
         /** ScheduleNextRuns */
         ScheduleNextRuns: {
@@ -783,6 +787,8 @@ export interface components {
             result?: unknown | null;
             /** Error */
             error?: string | null;
+            /** Arguments Error */
+            arguments_error?: string | null;
         };
         /** TaskInfo */
         TaskInfo: {

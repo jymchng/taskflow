@@ -7,12 +7,14 @@ from datetime import datetime
 from typing import Any
 
 from taskflow.core.states import ExecutionStatus, ScheduleStatus
+from taskflow.core.unreadable import find_unreadable
 
 __all__ = [
     "AuditRecord",
     "CheckpointRecord",
     "DeadLetterRecord",
     "EventRecord",
+    "ExecutionClaim",
     "ExecutionRecord",
     "OutboxRecord",
     "ScheduleRecord",
@@ -40,6 +42,18 @@ class ExecutionRecord:
     # Fencing: incremented on every claim; result writes must match.
     fence: int = 0
     lease_expires_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionClaim:
+    """Proof of ownership: the execution a worker started, and its fence.
+
+    The claim holds while that execution is running. It ends when recovery
+    marks the execution lost or another execution of the invocation starts.
+    """
+
+    execution_id: str
+    fence: int
 
 
 @dataclass(slots=True)
@@ -78,6 +92,14 @@ class ScheduleRecord:
     # How overlapping fires behave: allow | forbid | replace | queue | coalesce.
     overlap_policy: str = "allow"
     tenant: str | None = None
+
+    @property
+    def arguments_error(self) -> str | None:
+        """Why this process cannot read the arguments, or ``None``.
+
+        See :attr:`taskflow.core.invocation.TaskInvocation.arguments_error`.
+        """
+        return find_unreadable(self.args, self.kwargs)
 
 
 @dataclass(slots=True)
@@ -154,6 +176,7 @@ class WorkflowRecord:
     status: str = "running"
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    revision: int = 0
 
 
 @dataclass(slots=True)

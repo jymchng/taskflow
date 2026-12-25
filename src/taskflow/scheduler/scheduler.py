@@ -60,13 +60,17 @@ from taskflow.results.protocols import ResultRecord
 from taskflow.scheduler.coordinator import ScheduleCoordinator
 from taskflow.scheduler.engine import SchedulerEngine
 from taskflow.scheduler.schedules import Schedule, ScheduleSpec
-from taskflow.scheduler.triggers import build_trigger, trigger_to_spec
+from taskflow.scheduler.triggers import OnceTrigger, build_trigger, trigger_to_spec
 from taskflow.serialization.registry import SerializerRegistry
 from taskflow.worker.worker import Worker
 from taskflow.workflow.runtime import WorkflowRuntime
 from taskflow.workflow.workflow import Step, Workflow, WorkflowHandle
 
 logger = logging.getLogger("taskflow.scheduler")
+
+_UNSUCCESSFUL = frozenset({TaskState.FAILED, TaskState.TIMED_OUT, TaskState.CANCELLED})
+#: How long ``result()`` waits for the error of a task already marked unsuccessful.
+_RESULT_GRACE_SECONDS = 1.0
 
 __all__ = ["Scheduler"]
 
@@ -110,7 +114,9 @@ class Scheduler:
         self.queue = queue or _default_queue_backend()
         self.persistence = persistence or _default_persistence_backend()
         self.results = results or _default_result_backend()
-        self.executor = executor or AsyncioExecutor(concurrency=self.config.worker_concurrency)
+        self.executor = executor or AsyncioExecutor(
+            concurrency=self.config.executor_concurrency()
+        )
         self.router = _normalize_router(routing, self.config)
         self.serializers = SerializerRegistry(
             json_allowed_imports=self.config.serialization_allowed_imports or None,
@@ -178,6 +184,7 @@ class Scheduler:
                     events=self.events,
                     clock=self.clock,
                     cancel=self.handle_cancel,
+                    recover_workflows=self._workflows.recover,
                     tick_interval=self.config.tick_interval,
                     misfire_grace_seconds=self.config.misfire_grace_seconds,
                     catchup_limit=self.config.misfire_catchup_limit,
@@ -465,6 +472,9 @@ class Scheduler:
         Reserved keyword arguments (``delay``, ``options``, ...) are taskflow
         options; if a task argument collides with one, pass the argument
         positionally or through ``options``. Returns a :class:`TaskHandle`.
+
+        ``options["invocation_id"]`` is reserved for the workflow runtime,
+        which saves the id before enqueuing.
         """
         await self._ensure_started()
         definition = self.registry.resolve(task)
@@ -491,7 +501,7 @@ class Scheduler:
         )
         now = await self.persistence.now()
         invocation = TaskInvocation(
-            id=new_id("inv"),
+            id=merged_options.get("invocation_id") or new_id("inv"),
             task_name=definition.name,
             args=args,
             kwargs=dict(call_kwargs),
@@ -783,7 +793,7 @@ class Scheduler:
         now = await self.persistence.now()
         trigger = build_trigger(record.trigger, default_timezone=record.timezone)
         anchor = record.start_at or record.created_at or now
-        record.next_run_at = trigger.next_fire_time(
+        record.next_run_at = _owed_one_off(record, trigger) or trigger.next_fire_time(
             after=max(to_utc(now), to_utc(record.next_run_at or now)),
             anchor=to_utc(anchor),
             last_fire=record.last_run_at,
@@ -859,7 +869,11 @@ class Scheduler:
         now = await self.persistence.now()
         built = build_trigger(record.trigger, default_timezone=record.timezone)
         anchor = record.start_at or record.created_at or now
-        record.next_run_at = built.next_fire_time(
+        if trigger is not None and isinstance(built, OnceTrigger):
+            owed: datetime | None = to_utc(built.run_at)  # asked for just now
+        else:
+            owed = _owed_one_off(record, built)
+        record.next_run_at = owed or built.next_fire_time(
             after=max(to_utc(now), to_utc(record.next_run_at or now)),
             anchor=to_utc(anchor),
             last_fire=record.last_run_at,
@@ -940,7 +954,7 @@ class Scheduler:
         built = build_trigger(record.trigger, default_timezone=record.timezone)
         now = await self.persistence.now()
         anchor = record.start_at or record.created_at or now
-        record.next_run_at = built.next_fire_time(
+        record.next_run_at = _owed_one_off(record, built) or built.next_fire_time(
             after=to_utc(now),
             anchor=to_utc(anchor),
             last_fire=record.last_run_at,
@@ -1049,6 +1063,10 @@ class Scheduler:
             anchor=to_utc(anchor),
             last_fire=None,
         )
+        if invocation_id is not None and isinstance(trigger, OnceTrigger):
+            # Its run is already stored, so the fire is owed even if run_at has
+            # passed, before the call or while saving.
+            initial = to_utc(trigger.run_at)
         queue_name = spec.queue or self.router.route(task_name, definition=self.registry.get_or_none(task_name))
         record = ScheduleRecord(
             id=new_id("sch"),
@@ -1211,6 +1229,7 @@ class Scheduler:
             "tenant": invocation.tenant,
             "workflow_id": invocation.workflow_id,
             "last_error": invocation.last_error,
+            "arguments_error": invocation.arguments_error,
         }
 
     async def handle_wait(self, invocation_id: str, timeout: float | None) -> TaskState:
@@ -1230,25 +1249,31 @@ class Scheduler:
                 await asyncio.sleep(self.config.result_poll_interval)
 
     async def handle_result(self, invocation_id: str, timeout: float | None) -> Any:
-        from taskflow.exceptions import TaskCancelledError, TaskExecutionError
+        from taskflow.exceptions import TaskCancelledError, TaskExecutionError, TaskTimeoutError
 
-        deadline = None
-        if timeout is not None:
-            deadline = asyncio.get_running_loop().time() + timeout
+        clock = asyncio.get_running_loop().time
+        deadline = None if timeout is None else clock() + timeout
+        give_up: float | None = None
         while True:
             record = await self.results.get_result(invocation_id)
             if record is not None:
                 return self._unpack_result(record)
             invocation = await self.persistence.get_invocation(invocation_id)
-            if invocation is not None and invocation.status in (TaskState.FAILED, TaskState.TIMED_OUT):
-                raise TaskExecutionError(
-                    invocation.last_error or f"task {invocation.task_name} failed",
-                    exc_type_name="TaskExecutionError",
-                )
-            if invocation is not None and invocation.status is TaskState.CANCELLED:
-                raise TaskCancelledError(f"task {invocation.task_name} was cancelled")
+            if invocation is not None and invocation.status in _UNSUCCESSFUL:
+                # Workers store the error just after the status, so give it a
+                # moment before settling for the summary on the record.
+                if give_up is None:
+                    ran = invocation.started_at is not None
+                    give_up = clock() + (_RESULT_GRACE_SECONDS if ran else 0.0)
+                if clock() >= give_up or (deadline is not None and clock() >= deadline):
+                    if invocation.status is TaskState.CANCELLED:
+                        raise TaskCancelledError(f"task {invocation.task_name} was cancelled")
+                    message = invocation.last_error or f"task {invocation.task_name} failed"
+                    if invocation.status is TaskState.TIMED_OUT:
+                        raise TaskTimeoutError(message)
+                    raise TaskExecutionError(message, exc_type_name="TaskExecutionError")
             if deadline is not None:
-                remaining = deadline - asyncio.get_running_loop().time()
+                remaining = deadline - clock()
                 if remaining <= 0:
                     raise TimeoutError(f"result for task {invocation_id} not available within the timeout")
                 await asyncio.sleep(min(self.config.result_poll_interval, remaining))
@@ -1793,6 +1818,20 @@ def _event(name: str, /, **fields: Any) -> Any:
 
     cls = getattr(_events, name)
     return cls(**fields)
+
+
+def _owed_one_off(record: ScheduleRecord, trigger: Any) -> datetime | None:
+    """``run_at`` of a one-off schedule that has not fired yet, however late.
+
+    Computing the next fire after now would lose it once ``run_at`` has passed.
+    One stored without a due time owes nothing unless ``schedule_once`` made it:
+    ``@schedule(at=...)`` with a past date never fires.
+    """
+    if not isinstance(trigger, OnceTrigger) or record.last_run_at is not None:
+        return None
+    if record.next_run_at is None and "invocation_id" not in (record.options or {}):
+        return None
+    return to_utc(trigger.run_at)
 
 
 def _rule_to_dict(rule: Any) -> dict[str, Any]:

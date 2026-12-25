@@ -102,6 +102,11 @@ def crunch(numbers: list[int]): ...
 
 Blocking code never runs on the event loop. Process mode requires
 module-level, picklable tasks and does not support `TaskContext` injection.
+A child process that dies (killed, out of memory, `os._exit`) fails only the
+attempt it was running; that attempt follows the task's retry policy, and other
+process tasks carry on. The next attempt gets a new child. If the operating
+system kills children under memory pressure, lower the executor's concurrency:
+retries alone will only repeat the crash.
 Timeouts for thread/process tasks mark the attempt `timed_out` but cannot
 kill the worker thread — see
 [architecture/guarantees.md](../architecture/guarantees.md#timeouts-and-termination).
@@ -117,3 +122,18 @@ await scheduler.enqueue(send_report, api_key=SecretRef("env:REPORT_API_KEY"))
 `SecretRef` persists only the reference string, renders `***` in logs/reprs,
 and offers `resolve()` for `env:` style references. Sensitive-looking keys are
 redacted by `taskflow.secrets.redact_mapping` for application logging.
+
+## Arguments that can no longer be read
+
+Enum, dataclass and pydantic arguments are stored with the path of their class.
+If a process cannot import it (the class was renamed, or a dashboard runs without
+the application code), the record is still returned, and `arguments_error` on the
+invocation or schedule says why. Only the affected values are replaced, by
+`taskflow.core.unreadable.UnreadableValue`. Saving the record again keeps their
+stored form.
+
+A worker never calls a task with such a value. The attempt fails with
+`DeserializationError` and follows the task's retry policy, so another worker may
+still run it. After the last attempt the task is dead-lettered. Make the class
+importable again and retry it, or replace the argument:
+`scheduler.retry_dead_letter(id, kwargs_override={...})`.

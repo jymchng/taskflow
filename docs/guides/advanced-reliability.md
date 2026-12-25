@@ -141,7 +141,8 @@ async def import_dataset(context) -> dict:
 
 Checkpoints persist through the configured backend (memory/SQLite/Redis/
 PostgreSQL), are versioned (`save(payload, version=n)`) and atomically
-upserted. Payloads must be JSON-serializable. Compatibility across task code
+upserted. Payloads must be JSON-serializable: any JSON value, not only objects.
+NaN and infinity are kept too, on every backend. Compatibility across task code
 changes is the author's responsibility — use the version field.
 
 ## Audit log (PRD 17.4 / SEC-005)

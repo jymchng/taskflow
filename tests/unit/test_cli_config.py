@@ -224,6 +224,41 @@ def test_invalid_flag_is_rejected(flags, capsys) -> None:
     )
 
 
+@pytest.mark.parametrize("command", [("worker", "start"), ("config", "validate")], ids=" ".join)
+def test_unknown_worker_key_is_rejected(write_config, command, capsys) -> None:
+    path = write_config("[taskflow.worker]\nconcurency = 3\nqueue = 'a'\n")
+    message = "unknown WorkerConfig fields: ['concurency', 'queue']"
+    _assert_rejected(capsys, message, "--config", path, *command)
+    assert cli_module.main(["--config", path, "doctor"]) == 1
+    assert message in capsys.readouterr().out
+
+
+UNUSED_VARIABLES = {"TASKFLOW_BACKEND": "backend", "TASKFLOW_SQLITE_PATH": "sqlite_path"}
+
+
+@pytest.mark.parametrize("variable", UNUSED_VARIABLES)
+@pytest.mark.parametrize("command", [("config", "show"), ("doctor",), ("task", "list")])
+def test_unused_backend_variable_warns(variable, command, monkeypatch, capsys) -> None:
+    assert cli_module.main([*command, "--json"]) == 0
+    before = capsys.readouterr()
+    assert "warning:" not in before.err
+
+    monkeypatch.setenv(variable, "secret-value")
+    assert cli_module.main([*command, "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == json.loads(before.out)
+    assert captured.err.count("warning:") == 1
+    assert f"warning: {variable} is set but not used" in captured.err
+    assert f"`{UNUSED_VARIABLES[variable]}`" in captured.err
+    assert "secret-value" not in captured.err
+
+
+def test_empty_backend_variable_does_not_warn(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("TASKFLOW_BACKEND", "")
+    assert cli_module.main(["config", "validate"]) == 0
+    assert capsys.readouterr().err == ""
+
+
 def _assert_rejected(capsys, message: str, *argv: str) -> None:
     assert cli_module.main(list(argv)) == 1
     captured = capsys.readouterr()
