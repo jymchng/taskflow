@@ -271,6 +271,9 @@ Jitter is bounded by `every` (fires never cross grid slots); alignment snaps
 the fixed-rate grid to wall-clock multiples. `@schedule(every=...)` takes both
 arguments too.
 
+A run is late, and subject to the misfire policy, only when it is late for its
+shifted time: jitter longer than `misfire_grace_seconds` drops nothing.
+
 ### Composite triggers (PRD 4.4)
 
 ```python
