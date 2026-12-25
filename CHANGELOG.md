@@ -43,6 +43,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Redis persistence: paused, disabled, completed or leased schedules no longer
+  starve due ones. The due set now holds active schedules only and each claim
+  call examines a bounded number of entries; sets filled by earlier versions
+  drain by themselves.
 - PostgreSQL backend parity found by running the contract suites against a
   live server: rows are now mapped to dictionaries consistently, delayed
   messages become claimable when due, the transactional outbox insert matches

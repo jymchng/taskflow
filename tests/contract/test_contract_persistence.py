@@ -1,5 +1,6 @@
 """Contract suite for PersistenceBackend + CoordinationBackend + ResultStore."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -11,7 +12,7 @@ from tests.contract.services import (
 )
 
 from taskflow.core.invocation import TaskInvocation
-from taskflow.core.states import ExecutionStatus, TaskState
+from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
 from taskflow.persistence.models import (
     DeadLetterRecord,
     ExecutionRecord,
@@ -218,14 +219,139 @@ async def test_expired_schedule_claim_is_stealable(stack):
     await persistence.save_schedule(record)
     await persistence.claim_due_schedules(now=now, scheduler_id="dead-sched", lease_seconds=0.2, limit=5)
     await persistence.save_schedule(await persistence.get_schedule("s2"))  # persist lock state
-    import asyncio
-
     await asyncio.sleep(0.3)
     reclaimed = await persistence.claim_due_schedules(
         now=datetime.now(tz=UTC), scheduler_id="live-sched", lease_seconds=60, limit=5
     )
     assert len(reclaimed) == 1
     assert reclaimed[0].locked_by == "live-sched"
+
+
+def _due_schedule(schedule_id: str, due: datetime) -> ScheduleRecord:
+    return ScheduleRecord(
+        id=schedule_id, task_name="demo.task",
+        trigger={"type": "interval", "every": 10},
+        next_run_at=due,
+    )
+
+
+@pytest.mark.parametrize("blocked_by", ["paused", "disabled", "completed", "locked"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_unclaimable_schedules_do_not_starve_due_ones(stack, blocked_by):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    for index in range(5):
+        await persistence.save_schedule(_due_schedule(f"old-{index}", now - timedelta(hours=1)))
+    if blocked_by in ("completed", "locked"):
+        claimed = await persistence.claim_due_schedules(
+            now=now, scheduler_id="sched-a", lease_seconds=60, limit=5
+        )
+        assert len(claimed) == 5
+    for index in range(5):
+        if blocked_by == "completed":
+            assert await persistence.release_schedule_claim(
+                f"old-{index}", scheduler_id="sched-a", next_run_at=now - timedelta(minutes=30),
+                run_count=1, last_run_at=now, status=ScheduleStatus.COMPLETED,
+            )
+        elif blocked_by != "locked":
+            assert await persistence.update_schedule_status(
+                f"old-{index}", ScheduleStatus(blocked_by)
+            )
+    await persistence.save_schedule(_due_schedule("live", now - timedelta(seconds=1)))
+
+    claimed = await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-b", lease_seconds=60, limit=3
+    )
+    assert [record.id for record in claimed] == ["live"]
+
+
+@pytest.mark.parametrize("resume_with", ["status", "save"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_resumed_schedule_is_claimable_again(stack, resume_with):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    await persistence.save_schedule(_due_schedule("s", now - timedelta(seconds=5)))
+    await persistence.update_schedule_status("s", ScheduleStatus.PAUSED)
+    assert await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-a", lease_seconds=60, limit=5
+    ) == []
+
+    if resume_with == "status":
+        await persistence.update_schedule_status("s", ScheduleStatus.ACTIVE)
+    else:
+        record = await persistence.get_schedule("s")
+        record.status = ScheduleStatus.ACTIVE
+        await persistence.save_schedule(record)
+    claimed = await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-a", lease_seconds=60, limit=5
+    )
+    assert [record.id for record in claimed] == ["s"]
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_stale_release_after_pause_and_resume_is_rejected(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    await persistence.save_schedule(_due_schedule("s", now - timedelta(seconds=5)))
+    [claimed] = await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-a", lease_seconds=1.0, limit=5
+    )
+    await persistence.update_schedule_status("s", ScheduleStatus.PAUSED)
+    await persistence.update_schedule_status("s", ScheduleStatus.ACTIVE)
+    assert not await persistence.release_schedule_claim(
+        "s", scheduler_id="sched-a", next_run_at=now + timedelta(hours=1), run_count=1,
+        last_run_at=now, expected_revision=claimed.revision,
+    )
+    # Still leased, so not claimable; lease expiry then recovers it.
+    assert await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-b", lease_seconds=60, limit=5
+    ) == []
+    await asyncio.sleep(1.1)
+    recovered = await persistence.claim_due_schedules(
+        now=datetime.now(tz=UTC), scheduler_id="sched-b", lease_seconds=60, limit=5
+    )
+    assert [record.id for record in recovered] == ["s"]
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_polluted_due_set_drains_in_bounded_steps(stack, monkeypatch):
+    """Entries left by older releases are dropped without manual repair."""
+    from taskflow.backends import redis as redis_backend
+
+    monkeypatch.setattr(redis_backend, "_CLAIM_SCAN_BUDGET", 10, raising=False)
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    due_key = persistence.key("sch", "due")
+    for index in range(30):
+        record = _due_schedule(f"old-{index}", now - timedelta(hours=1))
+        record.status = ScheduleStatus.COMPLETED
+        await persistence.save_schedule(record)
+        await persistence.client.zadd(due_key, {record.id: record.next_run_at.timestamp()})
+    await persistence.client.zadd(due_key, {"deleted": 1.0})
+    await persistence.save_schedule(_due_schedule("live", now - timedelta(seconds=1)))
+
+    removed_per_call = []
+    original = persistence._eval
+
+    async def counting_eval(script, *args):
+        before = await persistence.client.zcard(due_key)
+        result = await original(script, *args)
+        removed_per_call.append(before - await persistence.client.zcard(due_key))
+        return result
+
+    monkeypatch.setattr(persistence, "_eval", counting_eval)
+    claimed = await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-a", lease_seconds=60, limit=2
+    )
+    assert [record.id for record in claimed] == ["live"]
+    assert await persistence.client.zrange(due_key, 0, -1) == ["live"]
+    assert removed_per_call == [12, 12, 7]  # at most budget + limit per script call
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)

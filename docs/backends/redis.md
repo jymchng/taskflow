@@ -40,6 +40,9 @@ scheduler = Scheduler(
   care in shared instances.
 - Queue recovery scans queues registered in `taskflow:queues`; delayed
   messages are promoted on claim attempts and engine recovery ticks.
+- `taskflow:sch:due` holds active schedules only, scored by the time they become
+  claimable (the due time, or the lease expiry while claimed). One claim script
+  call examines at most the claim limit plus 1000 entries.
 - Delivery counters live in `taskflow:q:{queue}:deliveries` hashes.
 - Persistence data is hash-per-record with index sets; consider Redis AOF
   persistence for durability, and expect O(n) scans for filtered admin lists.
