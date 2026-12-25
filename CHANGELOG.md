@@ -57,6 +57,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Redis: queue counts (`taskflow queue inspect`, `queue_depth` in the console) are
+  read as one snapshot. A message on its way back from an expired lease could be in
+  none of them, so a queue that held work looked empty, for example to an autoscaler.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.
