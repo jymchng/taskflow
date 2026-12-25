@@ -44,7 +44,7 @@ web/src/features/submissions/
 - `GET /api/submissions?status=&task=&limit=&offset=` - recent submissions,
   newest first (a bare array, not a paginated envelope)
 - `GET /api/submissions/{id}` - status, result/error and timestamps
-- `DELETE /api/submissions/{id}` - cancel; `409 not_cancellable` once terminal
+- `DELETE /api/submissions/{id}` - cancel; `409 not_cancellable` once terminal, or while it runs in another process
 - `GET /api/tasks` - the task picker
 - Errors use `{"error": {"code", "message", "hint"?}}`, normalized by
   `lib/api.ts`.
@@ -59,13 +59,16 @@ every 5 s; polling stops once everything is terminal and pauses on a hidden tab.
 
 ## API token
 
-`TASKFLOW_WEBADMIN_API_TOKEN` guards the submission endpoints. Settings → API
+`TASKFLOW_WEBADMIN_API_TOKEN` guards the submission endpoints and every change
+to schedules; other reads stay open. Settings → API
 access has a token field: it is stored in `sessionStorage` for the current tab
 by default, and the "Remember on this device" checkbox opts into
 `localStorage` (with a warning, since any user of that browser could then read
 it). The client sends `Authorization: Bearer <token>` on every request and
 never logs the value. A 401 (or a 403 `invalid_token`) shows a reconnect banner
-with a link back to Settings until the rejected resource accepts a request.
+with a link back to Settings until the API accepts the token: a change or a
+submissions request succeeds. The refused form links there as well and gets its
+input back afterwards (`lib/kept-draft.ts`).
 Settings checks a saved token against the submission API. Use Clear
 token to forget it.
 
@@ -151,6 +154,8 @@ Requires the admin API on `:8000` and `npm run dev` in `web/`.
 - [ ] A submission whose stored arguments the console can't read shows a notice
       with the reason and what to do.
 - [ ] An active submission polls and shows "In progress" for the finish time.
+- [ ] A submission cancelled before it started shows "Never started" for the
+      finish time, and says why there is no result.
 - [ ] `/submissions/missing` (via a stale id) shows "Submission not found"
       without a retry button.
 - [ ] Escape closes the dialog and focus returns to the row action.
@@ -161,9 +166,11 @@ Requires the admin API on `:8000` and `npm run dev` in `web/`.
 - [ ] Cancel on a queued submission opens the confirmation with task, id and
       status; "Keep it" closes without a request.
 - [ ] Confirming flips the row to Cancelled immediately (optimistic), then
-      toasts "Submission cancelled".
+      toasts "Submission cancelled". If the API answers that it is still
+      `running`, the row shows that and the toast says "Asked to stop".
 - [ ] A `409 not_cancellable` rolls the row back to its real status and shows
       "This submission can no longer be cancelled" with the API hint.
+- [ ] After confirming, focus is on the same row's Cancel button.
 - [ ] The cancel action is disabled for terminal submissions
       (succeeded/failed/cancelled/timed_out).
 - [ ] Cancelling from the detail dialog closes the detail and opens the same

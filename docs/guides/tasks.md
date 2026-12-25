@@ -70,9 +70,14 @@ arguments positionally or via `options`.
 await handle.wait(timeout=10)          # → TaskState (terminal)
 result = await handle.result(timeout=10)   # value, or raises if the task failed
 status = await handle.status()
-await handle.cancel()                  # True when cancellation was applied
+await handle.cancel()                  # False: runs in another process, or finished
 info = await handle.info()             # dict snapshot for admin display
 ```
+
+`handle.cancel()` cancels a task that has not started yet, from any process. A
+running task is only asked to stop, and only by the process that runs it: there
+it returns `True`, and `handle.wait()` tells how the task ended. In any other
+process it returns `False`, and the task runs on.
 
 If the task raised, `handle.result()` raises `TaskExecutionError` with the
 original type name (`exc_type_name`), message and `traceback`. It raises

@@ -42,6 +42,22 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- PostgreSQL: looking up the runs of one schedule, which `overlap_policy` does on
+  every fire, no longer scans the whole invocation table. The first start of
+  this version builds an index for it; see `docs/backends/postgres.md`.
+- Redis: recovery of crashed workers no longer reads every stored execution on
+  each pass (every 5 seconds), which held up the scheduler longer with every
+  finished task. It looks up unfinished invocations only. An attempt left open
+  by a worker that died after its task had finished is marked `lost` some passes
+  later; see `docs/backends/redis.md`.
+- Web console: with `TASKFLOW_WEBADMIN_API_TOKEN` set, every request that changes
+  something needs the token, not only submissions. Viewing stays open, and
+  without a configured token nothing changes. **Upgrade note:** scripts that
+  create, edit, delete, pause, resume or run schedules without a token now get
+  `401`; send `Authorization: Bearer <token>`. In the browser, save the token
+  under Settings once. See `docs/web-console.md`.
+- Web console: starting without a token on an address others can reach, such as
+  `0.0.0.0` in the Docker image, logs a warning.
 - Starting a workflow takes one write transaction less: its first save already
   contains the first steps' reservations. If the process dies right after that
   save, recovery enqueues the steps once the 60-second reservation has expired.
@@ -57,12 +73,53 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Redis: queue counts (`taskflow queue inspect`, `queue_depth` in the console) are
+  read as one snapshot. A message on its way back from an expired lease could be in
+  none of them, so a queue that held work looked empty, for example to an autoscaler.
+- Cancelling a running task reports what happened. `cancel()`, `taskflow task
+  cancel` and `DELETE /api/submissions/{id}` reported success for a task that
+  runs in another process or was just finishing, although nothing stopped it.
+  They now report that it was not cancelled, and why. `cancel()` also reaches a
+  running task on its sixth or later attempt.
 - Resuming a schedule no longer skips its next run: each pause and resume of a
   daily 09:00 schedule moved it one more day ahead. The same happened on
   `reschedule()`, where a new trigger also started only after the next run of the
   old one. Resuming no longer overwrites a concurrent change or repeats a run,
   drops a due run of a schedule that is already active, or runs a schedule once
   more after its `end_at`.
+- A `sliding_window` rate limit lets waiting tasks run once the window has room.
+  Their own polls counted as events, so at a short window none ever ran and each
+  failed with `RateLimitExceededError` after `rate_wait_timeout`. On PostgreSQL,
+  concurrent tasks can no longer exceed the limit. Custom coordination backends
+  should honour `limit_hint` in `record_and_count`.
+- `taskflow worker start` and `scheduler start` end after draining although a
+  synchronous task still runs. The process waited for that task, for up to its
+  whole length, while another worker could already run it again. It now ends with
+  exit code `3` once the tasks are requeued and the stores closed. See
+  `docs/cli.md`; systemd units should set `SuccessExitStatus=3`.
+- `Scheduler.stop(grace=...)` returns although an async task suppresses
+  cancellation. It waited for that task without a limit, so the backends were
+  never closed. It now waits up to 5 seconds after cancelling, as the worker does.
+- SQLite: blocking synchronous tasks no longer hold up the store. They shared a
+  small thread pool (8 threads on 4 CPUs) with it, so when they filled it, leases
+  were not renewed and a stopping worker could not hand its tasks back.
+- Docs: `docs/guides/scheduling.md` shows how to find the one-shot runs that 0.3.0
+  dropped when no scheduler was running at their `run_at`. The upgrade note
+  covered only those whose schedule is still `active`.
+- CLI: a command refuses or works, instead of doing half or ignoring an option.
+  `workflow retry` takes `--app` and, like `Scheduler.retry_workflow`, leaves the
+  workflow unchanged when a step it would enqueue has no registered task; it used
+  to stay `running` with nothing queued. `events replay` takes `--app` too, as it
+  could not reach any handler. `--json` before the subcommand works for every
+  command that prints data, `doctor` accepts `--config` after it, and `web serve`
+  honours `TASKFLOW_WEBADMIN_HOST` and `TASKFLOW_WEBADMIN_PORT`, which `--host` and
+  `--port` override.
+- Redis: a timeout or missing permission while connecting is reported as such, not
+  as "Lua scripting is not available".
+- Editing a schedule no longer overwrites a concurrent change, repeats a run or
+  drops one that is due, and an edit that is refused changes nothing. A paused
+  schedule can no longer fire while it is edited in the web console.
+  `taskflow schedule recalc` waits for a `start_at` that is still ahead.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.
@@ -79,6 +136,11 @@ versions follow [Semantic Versioning](https://semver.org).
 - `scheduler.diagnostics()`, `taskflow diagnose` and
   `scheduler.autoscaling_snapshot()` report how many messages each queue holds
   (ready, delayed and in flight). The number was always `None`.
+- Web console: keyboard focus goes to the new page's heading after a
+  navigation instead of the page body, and stays in place after a cancel (see
+  `web/docs/focus.md`). Browser Back and Forward ask before they discard
+  unsaved edits. A submission cancelled before it started reads "Never
+  started", not "Not finished".
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the
@@ -86,11 +148,21 @@ versions follow [Semantic Versioning](https://semver.org).
   seconds"; the command palette scrolls to the selected option; keyboard focus
   survives opening and closing the schedule editor; error details meet contrast
   requirements.
+- `max_concurrency`, `queue_limits` and `global_concurrency` hold for tasks that
+  run longer than 5 minutes. On SQLite, Redis and PostgreSQL such a task lost its
+  slots after that time, so more tasks ran than allowed. Workers now renew them
+  with each heartbeat. Many tasks waiting for such a slot also no longer keep
+  each other from getting a free one. Custom coordination backends should add
+  `lease_set_renew` and `lease_set_try_add`; without them they behave as before.
 - Queue, global and task concurrency slots are given back however an attempt
   ends. An attempt that failed waiting for its rate limit, or was stopped by
   shutdown while waiting, kept the slots it already had. Enough of these stopped
   the queue until a restart (up to 5 minutes per slot on SQLite, Redis and
   PostgreSQL), and its tasks stayed `claimed`.
+- PostgreSQL: starting an instance no longer deadlocks with instances that are at
+  work, which failed the start or one of their operations with `deadlock
+  detected`. On an up-to-date database it takes no table locks at all, so it does
+  not wait for a running backup either.
 - `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
   write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
   between the two writes left a run that stayed `scheduled` forever. Custom
@@ -309,11 +381,19 @@ versions follow [Semantic Versioning](https://semver.org).
   pausing for it, and a schedule first evaluated inside that hour no longer
   fires on every tick. Fixed local times such as `30 1 * * *` still fire once.
   When clocks go forward, no skipped local time is dropped any more.
+- Jittered intervals no longer lose runs. A run's lateness is measured from its
+  shifted time, not from its slot, so `misfire_policy="skip"` no longer drops
+  runs shifted by more than `misfire_grace_seconds`, and `fire_once` no longer
+  reports them as late. Composite triggers with a jittered member drew a new
+  shift when the run was due and dropped it if that one was later.
 - Six-field cron expressions (croniter) are evaluated in the schedule's
   timezone. They were evaluated in UTC, so **their fire times change** for
   schedules in any other timezone.
 - Calendar rules no longer lose a fire when clocks go forward: with daily times
   02:15 and 03:00, the skipped 02:15 ran at 03:15 and 03:00 never ran.
+- A schedule no longer runs once after its `end_at`. This happened when the
+  first run was already past the end, or when `reschedule(end_at=...)` moved the
+  end before the next run. The schedule now completes without that run.
 - `misfire_policy="fire_all"` now runs the whole backlog when the latest missed
   fire is within the grace window; it used to run only that one. Fires beyond
   `misfire_catchup_limit` are counted as skipped, catch-up stops at `end_at`, and

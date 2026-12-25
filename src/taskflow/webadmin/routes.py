@@ -68,7 +68,8 @@ _SERVER: dict[int | str, dict[str, object]] = {
 }
 
 router = APIRouter(prefix="/api")
-# Remote submission routes share one auth dependency; when no API token is
+# Changes need the API token through `auth.TokenForChanges`. Submissions need it
+# for reading too, hence this dependency; when no API token is
 # configured `require_api_token` is a no-op (open localhost default).
 submissions_router = APIRouter(
     prefix="/submissions",
@@ -282,7 +283,10 @@ async def get_submission(submission_id: str, service: ServiceDep) -> SubmissionI
 
 @submissions_router.delete("/{submission_id}", response_model=SubmissionInfo)
 async def cancel_submission(submission_id: str, service: ServiceDep) -> SubmissionInfo:
-    """Cancel a pending submission (``409`` once it is terminal or running)."""
+    """Cancel a submission that has not started, or ask one that runs in this process to stop.
+
+    ``409`` once it has finished, or while it runs in another process.
+    """
     return await service.cancel_submission(submission_id)
 
 

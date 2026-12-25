@@ -66,6 +66,31 @@ while (page := await scheduler.list_schedules(status="active", offset=offset)).i
 `taskflow schedule resume <id>` does the same. In the web console, pause the
 schedule first, then resume it.
 
+Version 0.3.0 and earlier also dropped a one-shot that the scheduler reached more
+than about a second late, for example because none was running at `run_at`. Its
+schedule is `completed` although nothing ran, and its invocation stays
+`scheduled`. Resuming such a schedule does nothing. Find them with:
+
+```python
+offset = 0
+while (page := await scheduler.list_schedules(status="completed", offset=offset)).items:
+    for record in page.items:
+        if (
+            record.trigger.get("type") == "once"
+            and record.run_count == 0
+            and record.last_run_at is not None
+            and "invocation_id" in record.options
+        ):
+            run = await scheduler.persistence.get_invocation(record.options["invocation_id"])
+            if run is not None and run.status.value == "scheduled":
+                print(run.id, run.task_name, record.trigger["run_at"])
+                # Give up the old run, so that nothing waits for it any longer:
+                #   await scheduler.task_handle(run.id).cancel()
+                # And if the work is still needed, enqueue it as a new run:
+                #   await scheduler.enqueue(run.task_name, *run.args, queue=run.queue, **run.kwargs)
+    offset += len(page.items)
+```
+
 Earlier versions could also leave a `scheduled` invocation without any schedule,
 if the process died while `schedule_once` was saving. Nothing can fire it, and it
 looks the same as one whose schedule was deleted on purpose, so it is not
@@ -161,7 +186,7 @@ within the grace window. Limits:
   dropped for good, not deferred to a later tick, and counted in the engine's
   `misfires` and `skipped_by_reason["misfire:fire_all"]`.
 - **`max_runs`**: catch-up only uses the runs that are left, on the latest fires.
-- **`end_at`**: fires after it are not caught up.
+- **`end_at`**: fires after it are not caught up (they never run, under any policy).
 
 Several schedulers do not repeat each other's catch-up: one claims the schedule
 and dispatches its backlog. If a dispatch fails, the retry continues from that
@@ -185,8 +210,9 @@ Pausing and resuming does not move a run that is still ahead. Runs missed while
 the schedule was paused are skipped, whatever its misfire policy; only a one-shot
 that came due in the meantime still runs (see [One-shot](#one-shot)). If `end_at`
 leaves no further run, `resume()` completes the schedule instead. `reschedule()`
-activates a paused schedule. It computes the next run anew, from now, only if the
-trigger, timezone or `start_at` changed.
+activates a paused schedule; an edit in the web console keeps it paused. The next
+run is computed anew, from now, only if the trigger, timezone or `start_at`
+changed.
 
 Persisted schedules survive restarts (durable backends): on startup the engine
 re-claims due schedules and applies misfire policies to the time it was down.
@@ -271,6 +297,9 @@ Jitter is bounded by `every` (fires never cross grid slots); alignment snaps
 the fixed-rate grid to wall-clock multiples. `@schedule(every=...)` takes both
 arguments too.
 
+A run is late, and subject to the misfire policy, only when it is late for its
+shifted time: jitter longer than `misfire_grace_seconds` drops nothing.
+
 ### Composite triggers (PRD 4.4)
 
 ```python
@@ -325,7 +354,10 @@ await scheduler.schedule_cron(build_report, cron="*/5 * * * *", overlap_policy="
 ```
 
 Enforcement reads active executions through the persisted `schedule_id`
-linkage, so it holds across multiple schedulers.
+linkage, so it holds across multiple schedulers. `replace` is the exception: a
+fire that is already running can only be asked to stop by the process that runs
+it. If a separate worker process runs it, it runs on beside the new one. Use
+`queue` or `forbid` if two must never run at once.
 
 ### Schedule lifecycle and preview (PRD 4.7/4.9)
 
@@ -342,6 +374,9 @@ next_run = await scheduler.recalculate_schedule(sid)
 times = await scheduler.preview_schedule(sid, occurrences=10)   # no dispatch
 times = await scheduler.preview_trigger({"type": "cron", "expression": "0 9 * * *"})
 ```
+
+`recalculate_schedule` replaces the stored next run with the first one after now,
+or after a `start_at` that is still ahead.
 
 CLI: `taskflow schedule preview|clone|disable|enable|recalc`.
 

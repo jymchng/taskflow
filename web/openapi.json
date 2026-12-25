@@ -187,8 +187,37 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       }
     },
     "/api/schedules/{schedule_id}": {
@@ -281,8 +310,37 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       },
       "delete": {
         "tags": [
@@ -315,8 +373,37 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       }
     },
     "/api/schedules/{schedule_id}/pause": {
@@ -358,8 +445,37 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       }
     },
     "/api/schedules/{schedule_id}/resume": {
@@ -401,8 +517,37 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       }
     },
     "/api/schedules/{schedule_id}/run-now": {
@@ -444,8 +589,37 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       }
     },
     "/api/runs": {
@@ -867,8 +1041,37 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       },
       "get": {
         "tags": [
@@ -959,8 +1162,37 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       }
     },
     "/api/submissions/{submission_id}": {
@@ -1002,15 +1234,44 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       },
       "delete": {
         "tags": [
           "submissions"
         ],
         "summary": "Cancel Submission",
-        "description": "Cancel a pending submission (``409`` once it is terminal or running).",
+        "description": "Cancel a submission that has not started, or ask one that runs in this process to stop.\n\n``409`` once it has finished, or while it runs in another process.",
         "operationId": "cancel_submission_api_submissions__submission_id__delete",
         "parameters": [
           {
@@ -1043,8 +1304,37 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "The API token is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API token is wrong.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
-        }
+        },
+        "security": [
+          {
+            "bearerToken": []
+          },
+          {
+            "apiKey": []
+          },
+          {}
+        ]
       }
     },
     "/api/stats": {
@@ -3015,6 +3305,17 @@
         ],
         "title": "WorkflowStepState",
         "description": "Persisted state of one workflow step."
+      }
+    },
+    "securitySchemes": {
+      "bearerToken": {
+        "type": "http",
+        "scheme": "bearer"
+      },
+      "apiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key"
       }
     }
   }

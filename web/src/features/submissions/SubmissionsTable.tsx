@@ -11,6 +11,7 @@ import {
   TableRow,
 } from "@/components/ui";
 import {
+  finishedFallback,
   isSubmissionCancellable,
   submissionDurationLabel,
 } from "@/features/submissions/lib/status";
@@ -92,7 +93,9 @@ export function SubmissionsTable({
                     {formatRelative(submission.finished_at, now)}
                   </span>
                 ) : (
-                  <span className="text-xs text-subtle">Not finished</span>
+                  <span className="text-xs text-subtle">
+                    {finishedFallback(submission)}
+                  </span>
                 )}
               </TableCell>
               <TableCell
@@ -114,8 +117,11 @@ export function SubmissionsTable({
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => onRequestCancel(submission)}
-                    disabled={!cancellable}
+                    onClick={() => {
+                      if (cancellable) onRequestCancel(submission);
+                    }}
+                    // Not `disabled`: focus returns here after cancelling.
+                    aria-disabled={!cancellable}
                     aria-label={`Cancel submission ${shortId(submission.id, 12)}`}
                     title={
                       cancellable

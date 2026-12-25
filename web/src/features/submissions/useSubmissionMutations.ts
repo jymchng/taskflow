@@ -142,7 +142,10 @@ export function useCancelSubmission(options: {
         submission,
       );
       toast({
-        title: "Submission cancelled",
+        title:
+          submission.status === "cancelled"
+            ? "Submission cancelled"
+            : "Asked to stop",
         description: `${submission.task_name} · ${shortId(submission.id, 12)}`,
       });
       options.onCancelled?.(submission);

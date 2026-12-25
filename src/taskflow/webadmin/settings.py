@@ -19,7 +19,8 @@ title                  TASKFLOW_WEBADMIN_TITLE                  ``taskflow web c
 api_token              TASKFLOW_WEBADMIN_API_TOKEN              ``None`` (open access)
 =======================  =========================================  ==========================
 
-``api_token`` guards the remote submission endpoints. When it is unset the
+``api_token`` guards every request that changes something and the remote
+submission endpoints; other reads stay open. When it is unset the whole
 API stays open, matching the console's documented localhost default; set it
 before exposing the service beyond localhost.
 """

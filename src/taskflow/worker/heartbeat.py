@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 logger = logging.getLogger("taskflow.worker")
@@ -36,7 +37,9 @@ class HeartbeatManager:
         worker_id: str,
         interval: float = 30.0,
         events: Any | None = None,
+        renew_slots: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        self._renew_slots = renew_slots
         self._persistence = persistence
         self._queue = queue
         self._worker_id = worker_id
@@ -71,14 +74,29 @@ class HeartbeatManager:
     async def _loop(self) -> None:
         while True:
             await asyncio.sleep(self._interval)
+            await self.beat()
+
+    async def beat(self) -> None:
+        """Report the worker alive and renew all it holds, once."""
+        try:
+            await self._persistence.heartbeat_worker(
+                self._worker_id, at=await self._now(), status="running"
+            )
+        except Exception:
+            logger.exception("heartbeat failed for worker %s", self._worker_id)
+            self._failures += 1
+        if self._renew_slots is not None:
             try:
-                await self._persistence.heartbeat_worker(
-                    self._worker_id, at=await self._now(), status="running"
-                )
+                await self._renew_slots()
             except Exception:
-                logger.exception("heartbeat failed for worker %s", self._worker_id)
+                # The tasks go on: this risks exceeding a limit, not ownership.
+                logger.warning(
+                    "could not renew the concurrency slots of worker %s",
+                    self._worker_id,
+                    exc_info=True,
+                )
                 self._failures += 1
-            await self._renew_leases()
+        await self._renew_leases()
 
     async def _renew_leases(self) -> None:
         for claimed, context, lease_seconds, execution_id in list(self._active.values()):

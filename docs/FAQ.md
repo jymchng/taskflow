@@ -169,8 +169,8 @@ The current release is **0.3.0** (ergonomics and performance), strictly
 additive over **0.2.0** (advanced features) and **0.1.0** (the base
 framework). [CHANGELOG.md](../CHANGELOG.md) is the source of truth for what
 each release added and [acceptance.md](acceptance.md) for criterion-level
-status: of the 67 numbered criteria, 66 are PASS and 1 is PARTIAL (WF-009,
-runtime-added workflow steps). A separate table lists documented non-goals and
+status: of the 67 numbered criteria, 65 are PASS and 2 are PARTIAL (WF-009,
+runtime-added workflow steps, and OBS-005, queue age). A separate table lists documented non-goals and
 not-implemented items (external brokers, distributed circuit-breaker state,
 dynamic workflow steps). The project is pre-1.0 and marked Beta, so evaluate
 the documented limitations against your production requirements. Test counts

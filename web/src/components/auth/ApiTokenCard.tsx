@@ -92,7 +92,8 @@ export function ApiTokenCard() {
         <div className="flex flex-col gap-0.5">
           <CardTitle>API access</CardTitle>
           <CardDescription>
-            Token for TASKFLOW_WEBADMIN_API_TOKEN.
+            Needed for every change, and to see submissions, when the server
+            sets TASKFLOW_WEBADMIN_API_TOKEN.
           </CardDescription>
         </div>
         <KeyRound aria-hidden="true" className="mt-0.5 size-4 text-subtle" />
@@ -111,8 +112,7 @@ export function ApiTokenCard() {
 
         {configured && check.error && (
           <p className="rounded-md border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
-            {normalizeError(check.error).message} Update the token below if the
-            API rejected it.
+            {normalizeError(check.error).message}
           </p>
         )}
 

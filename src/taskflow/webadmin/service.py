@@ -329,56 +329,40 @@ class WebAdminService:
     async def patch_schedule(self, schedule_id: str, payload: SchedulePatch) -> ScheduleInfo:
         original = await self._require_schedule(schedule_id)
         provided = payload.model_fields_set
-        original_status = original.status
-
+        changes: dict[str, Any] = {}
         if payload.trigger is not None:
-            spec, timezone = self._trigger_spec(payload.trigger)
+            changes["trigger"], changes["timezone"] = self._trigger_spec(payload.trigger)
+        if payload.queue is not None:
+            changes["queue"] = payload.queue
+        if payload.misfire_policy is not None:
+            changes["misfire_policy"] = payload.misfire_policy
+        for name in ("description", "max_runs"):
+            if name in provided:
+                changes[name] = getattr(payload, name)
+
+        status = original.status
+        if changes:
+            if payload.enabled is False:
+                changes["status"] = ScheduleStatus.PAUSED
+            # One save: a paused schedule is never active in between.
             try:
-                await self.scheduler.reschedule_schedule(
-                    schedule_id,
-                    trigger=spec,
-                    timezone=timezone,
-                    queue=payload.queue if "queue" in provided else None,
-                    max_runs=payload.max_runs if "max_runs" in provided else None,
-                    misfire_policy=(
-                        payload.misfire_policy if "misfire_policy" in provided else None
-                    ),
-                )
+                edited = await self.scheduler._edit_schedule(schedule_id, changes)
             except (ValueError, TypeError, KeyError, OverflowError) as exc:
+                if payload.trigger is None:
+                    raise
                 raise ApiError(
                     422,
                     "invalid_trigger",
                     f"could not update the trigger: {exc}",
                     hint="Check the cron expression and timezone",
                 ) from exc
-            if original_status is not ScheduleStatus.ACTIVE:
-                # reschedule_schedule reactivates; keep the operator's pause.
-                await self.scheduler.persistence.update_schedule_status(
-                    schedule_id, original_status
-                )
+            if payload.enabled:
+                status = edited.status
 
-        record = await self._require_schedule(schedule_id)
-        changed = False
-        if "queue" in provided and payload.trigger is None and payload.queue is not None:
-            record.queue = payload.queue
-            changed = True
-        if "description" in provided:
-            record.description = payload.description
-            changed = True
-        if "max_runs" in provided and payload.trigger is None:
-            record.max_runs = payload.max_runs
-            changed = True
-        if "misfire_policy" in provided and payload.trigger is None:
-            record.misfire_policy = payload.misfire_policy or record.misfire_policy
-            changed = True
-        if changed:
-            await self.scheduler.persistence.save_schedule(record)
-
-        if payload.enabled is not None:
-            if payload.enabled and record.status is not ScheduleStatus.ACTIVE:
-                await self.scheduler.resume_schedule(schedule_id, actor="webadmin")
-            elif not payload.enabled and record.status is not ScheduleStatus.PAUSED:
-                await self.scheduler.pause_schedule(schedule_id, actor="webadmin")
+        if payload.enabled and status is not ScheduleStatus.ACTIVE:
+            await self.scheduler.resume_schedule(schedule_id, actor="webadmin")
+        elif payload.enabled is False and status is not ScheduleStatus.PAUSED:
+            await self.scheduler.pause_schedule(schedule_id, actor="webadmin")
         return await self.get_schedule(schedule_id)
 
     async def delete_schedule(self, schedule_id: str) -> None:
@@ -689,7 +673,10 @@ class WebAdminService:
         return [await self._submission_info(invocation) for invocation in page.items]
 
     async def cancel_submission(self, submission_id: str) -> SubmissionInfo:
-        """Cancel a still-pending submission; terminal ones are a conflict."""
+        """Cancel a submission that has not started, or stop one running here.
+
+        One that runs in another process, or has finished, is a conflict.
+        """
         invocation = await self._require_submission(submission_id)
         if invocation.is_terminal() or invocation.status in (
             TaskState.FAILED,
@@ -704,11 +691,17 @@ class WebAdminService:
         cancelled = await self.scheduler.handle_cancel(submission_id, actor="webadmin")
         if not cancelled:
             current = await self._require_submission(submission_id)
+            active = current.status in (TaskState.CLAIMED, TaskState.RUNNING)
             raise ApiError(
                 409,
                 "not_cancellable",
                 f"submission {submission_id!r} is already {current.status.value}",
-                hint="the invocation started and could not be cancelled",
+                hint=(
+                    "only the process that runs a task can stop it; this one runs in "
+                    "another process or is just finishing"
+                    if active
+                    else "it changed before it could be cancelled"
+                ),
             )
         return await self.get_submission(submission_id)
 

@@ -203,6 +203,40 @@ async def test_stats_and_depths(queue):
     assert depths["q"] == 2
 
 
+@pytest.mark.parametrize(
+    "queue", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_stats_count_a_message_that_moves_meanwhile(queue):
+    """It returns from an expired lease before the first, second, ... command."""
+    client = queue.client
+
+    class Client:
+        def __init__(self, moves_before: int) -> None:
+            self.commands_left = moves_before
+
+        def __getattr__(self, name):
+            async def command(*args, **kwargs):
+                if self.commands_left == 0:
+                    queue._client = client
+                    assert await queue.recover_queue("q") == 1
+                self.commands_left -= 1
+                return await getattr(client, name)(*args, **kwargs)
+
+            return command
+
+    await queue.enqueue(make_message("moves", priority=3))
+    counts, moved = [], True
+    while moved:
+        assert await queue.dequeue(queues=["q"], timeout=PATIENCE, lease_seconds=-1)
+        queue._client = Client(len(counts))
+        stats = await queue.stats("q")
+        moved, queue._client = queue.client is client, client
+        counts.append((stats.ready + stats.delayed + stats.in_flight, stats.ready))
+        await queue.recover_queue("q")
+    assert {total for total, _ in counts} == {1}
+    assert {ready for _, ready in counts} == {0, 1}
+
+
 @pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
 async def test_concurrent_claim_no_duplicates(queue):
     """Two concurrent consumers must claim different messages."""
