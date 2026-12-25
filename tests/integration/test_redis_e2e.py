@@ -126,11 +126,15 @@ async def test_redis_task_gets_its_argument_types_on_every_attempt(scheduler, fa
 
 
 async def test_redis_dead_letter_retry_keeps_argument_types(scheduler, fail_times):
+    async def dead_lettered() -> bool:
+        return bool((await scheduler.list_dead_letters()).items)
+
     fail_times(2)
     async with Sandbox(scheduler=scheduler) as sandbox:
         handle = await sandbox.scheduler.enqueue(typed, *TYPED_VALUES.values(), **TYPED_VALUES)
         with pytest.raises(TaskExecutionError):
             await handle.result(timeout=10)
+        await sandbox.wait_for(dead_lettered)  # written after the failure is visible
         dead = (await sandbox.scheduler.list_dead_letters()).items[0]
         changed = {"date": TYPED_VALUES["datetime"], "tuple": (b"new", 3), "decimal": "text now"}
         retried = await sandbox.scheduler.retry_dead_letter(dead.id, kwargs_override=changed)
