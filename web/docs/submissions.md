@@ -44,7 +44,7 @@ web/src/features/submissions/
 - `GET /api/submissions?status=&task=&limit=&offset=` - recent submissions,
   newest first (a bare array, not a paginated envelope)
 - `GET /api/submissions/{id}` - status, result/error and timestamps
-- `DELETE /api/submissions/{id}` - cancel; `409 not_cancellable` once terminal
+- `DELETE /api/submissions/{id}` - cancel; `409 not_cancellable` once terminal, or while it runs in another process
 - `GET /api/tasks` - the task picker
 - Errors use `{"error": {"code", "message", "hint"?}}`, normalized by
   `lib/api.ts`.
@@ -161,7 +161,8 @@ Requires the admin API on `:8000` and `npm run dev` in `web/`.
 - [ ] Cancel on a queued submission opens the confirmation with task, id and
       status; "Keep it" closes without a request.
 - [ ] Confirming flips the row to Cancelled immediately (optimistic), then
-      toasts "Submission cancelled".
+      toasts "Submission cancelled". If the API answers that it is still
+      `running`, the row shows that and the toast says "Asked to stop".
 - [ ] A `409 not_cancellable` rolls the row back to its real status and shows
       "This submission can no longer be cancelled" with the API hint.
 - [ ] The cancel action is disabled for terminal submissions

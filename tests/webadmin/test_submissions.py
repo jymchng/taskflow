@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -45,6 +46,11 @@ async def binary(kind: str) -> object:
     return results[kind]
 
 
+@task(name="waits", description="Runs until it is cancelled.")
+async def waits() -> None:
+    await asyncio.Event().wait()
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(data_dir=tmp_path / "data", tick_interval=0.05, api_token=TOKEN)
@@ -52,7 +58,7 @@ def settings(tmp_path: Path) -> Settings:
 
 @pytest.fixture
 def app(settings: Settings) -> FastAPI:
-    return create_app(settings, tasks=[echo, boom, queuey, binary])
+    return create_app(settings, tasks=[echo, boom, queuey, binary, waits])
 
 
 @pytest.fixture
@@ -255,6 +261,44 @@ def test_cancel_pending_submission(client: TestClient) -> None:
     again = client.delete(f"/api/submissions/{submission_id}", headers=AUTH)
     assert again.status_code == 409
     assert again.json()["error"]["code"] == "not_cancellable"
+
+
+def _submit_running(client: TestClient) -> str:
+    response = client.post("/api/submissions", json={"task_name": "waits"}, headers=AUTH)
+    assert response.status_code == 201, response.text
+    submission_id = response.json()["id"]
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        body = client.get(f"/api/submissions/{submission_id}", headers=AUTH).json()
+        if body["status"] == "running":
+            return submission_id
+        time.sleep(0.02)
+    raise AssertionError("the submission did not start")
+
+
+def test_cancel_stops_a_submission_running_in_this_process(client: TestClient) -> None:
+    submission_id = _submit_running(client)
+    response = client.delete(f"/api/submissions/{submission_id}", headers=AUTH)
+    assert response.status_code == 200, response.text
+    assert _wait_settled(client, submission_id)["status"] == "cancelled"
+
+
+def test_cancel_is_refused_while_another_process_runs_the_submission(
+    app: FastAPI, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submission_id = _submit_running(client)
+
+    async def not_here(execution_id: str) -> bool:
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.state.service.scheduler.executor, "cancel_execution", not_here)
+        response = client.delete(f"/api/submissions/{submission_id}", headers=AUTH)
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "not_cancellable"
+    assert "already running" in error["message"]
+    assert "another process" in error["hint"]
 
 
 def test_delay_queue_and_priority_are_recorded(client: TestClient) -> None:

@@ -78,6 +78,31 @@ describe("cancelling a submission", () => {
     );
   });
 
+  it("does not call a running task cancelled when it was only asked to stop", async () => {
+    const user = userEvent.setup();
+    const running = makeSubmission({ status: "running" });
+    stubApi({
+      tasks,
+      submissions: [running],
+      onCancel: () => jsonResponse(running),
+    });
+    renderWithProviders(<SubmissionsPage />);
+
+    await screen.findByRole("row", { name: /reports\.nightly/ });
+    await user.click(
+      within(row()).getByRole("button", { name: /cancel submission/i }),
+    );
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: "Cancel submission",
+      }),
+    );
+
+    expect(await screen.findByText("Asked to stop")).toBeInTheDocument();
+    expect(screen.queryByText("Submission cancelled")).not.toBeInTheDocument();
+    expect(within(row()).getByText("Running")).toBeInTheDocument();
+  });
+
   it("rolls back and explains a 409", async () => {
     const user = userEvent.setup();
     stubApi({

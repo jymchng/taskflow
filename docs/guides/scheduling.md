@@ -318,7 +318,10 @@ await scheduler.schedule_cron(build_report, cron="*/5 * * * *", overlap_policy="
 ```
 
 Enforcement reads active executions through the persisted `schedule_id`
-linkage, so it holds across multiple schedulers.
+linkage, so it holds across multiple schedulers. `replace` is the exception: a
+fire that is already running can only be asked to stop by the process that runs
+it. If a separate worker process runs it, it runs on beside the new one. Use
+`queue` or `forbid` if two must never run at once.
 
 ### Schedule lifecycle and preview (PRD 4.7/4.9)
 

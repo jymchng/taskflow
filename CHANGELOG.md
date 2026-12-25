@@ -57,6 +57,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Cancelling a running task reports what happened. `cancel()`, `taskflow task
+  cancel` and `DELETE /api/submissions/{id}` reported success for a task that
+  runs in another process or was just finishing, although nothing stopped it.
+  They now report that it was not cancelled, and why. `cancel()` also reaches a
+  running task on its sixth or later attempt.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.

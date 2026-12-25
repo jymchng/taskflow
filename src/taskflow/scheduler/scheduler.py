@@ -1645,6 +1645,13 @@ class Scheduler:
         raise TaskExecutionError(str(value))
 
     async def handle_cancel(self, invocation_id: str, *, actor: str = "api") -> bool:
+        """Cancel an invocation that has not started, or stop one running here.
+
+        Returns ``True`` if it is now ``CANCELLED``, or if its running attempt
+        was asked to stop. Only the process that runs an attempt can ask it:
+        ``False`` means that it runs in another process, is just finishing, or
+        has already finished, and that nothing was changed.
+        """
         await self._ensure_started()
         invocation = await self.persistence.get_invocation(invocation_id)
         if invocation is None:
@@ -1673,12 +1680,17 @@ class Scheduler:
             if invocation.workflow_id:
                 await self._advance_workflow(invocation.workflow_id)
             return True
-        # Running: cooperative cancellation of the active execution.
+        # Running: cooperative cancellation of the active execution. The history
+        # starts with the oldest attempt, and only the newest ones can be active.
         history = await self.persistence.get_execution_history(invocation_id, limit=5)
+        if history.total > 5:
+            history = await self.persistence.get_execution_history(
+                invocation_id, limit=5, offset=history.total - 5
+            )
         for execution in history.items:
             if getattr(execution, "status", None) is not None and execution.status.value == "running":
-                await self.executor.cancel_execution(execution.id)
-                return True
+                if await self.executor.cancel_execution(execution.id):
+                    return True
         return False
 
     # ------------------------------------------------------------------ #

@@ -148,7 +148,7 @@ OpenAPI document: `/api/openapi.json`.
 | POST | `/api/submissions` | Submit a task remotely (`201`; see [remote-submission.md](remote-submission.md)) |
 | GET | `/api/submissions?status=&task=&limit=` | Recent submissions, newest first |
 | GET | `/api/submissions/{id}` | One submission with result/error and timestamps |
-| DELETE | `/api/submissions/{id}` | Cancel a pending submission |
+| DELETE | `/api/submissions/{id}` | Cancel a submission that has not started, or ask one running in this process to stop |
 | GET | `/api/scheduler` | Engine counters, tick timing and effective tuning knobs |
 | GET | `/api/scheduler/next-runs?occurrences=&limit=` | Next N fire times per schedule (debug preview) |
 

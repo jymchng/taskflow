@@ -32,5 +32,6 @@ supported coordination guarantees).
 
 - `queue` re-claims each tick while blocked — bounded by the claim lease
   and harmless for typical cadences; documented in the scheduling guide.
-- `replace` cancellation is cooperative: the invocation moves to CANCELLED
-  and the active worker observes it through the normal cancel path.
+- `replace` cancellation is cooperative: an invocation that has not started
+  moves to CANCELLED. A running one is only asked to stop if this process runs
+  it; otherwise it runs on beside the new one.

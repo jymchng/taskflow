@@ -97,10 +97,12 @@ class TaskHandle:
     async def cancel(self) -> bool:
         """Request cancellation.
 
-        Returns ``True`` when the invocation was successfully moved to
-        ``CANCELLED`` (pending, queued, retrying, or cooperatively cancelled
-        while running); ``False`` when it already finished or cannot be
-        cancelled.
+        Returns ``True`` when the invocation was moved to ``CANCELLED`` before
+        it started, or when it runs in this process and was asked to stop. It
+        then ends as ``CANCELLED`` unless the task ignores the request; use
+        :meth:`wait` to see how it ended. Returns ``False``, and changes
+        nothing, when it runs in another process, is just finishing or has
+        already finished.
         """
         return await self._ops.handle_cancel(self.id)
 

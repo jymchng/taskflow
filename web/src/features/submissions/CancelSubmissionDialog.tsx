@@ -29,7 +29,7 @@ export function CancelSubmissionDialog({
         if (!open && !cancel.isPending) onOpenChange(null);
       }}
       title="Cancel this submission?"
-      description="The invocation is cancelled if it has not started yet. A running task is asked to stop cooperatively."
+      description="The invocation is cancelled if it has not started yet. A running task is asked to stop, which only works in the process that runs it."
       footer={
         <>
           <Button
