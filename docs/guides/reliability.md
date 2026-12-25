@@ -68,6 +68,43 @@ return the original handle. See guarantees for the exact scope of the promise.
 All of these are covered by tests in `tests/reliability/` — treat that suite
 as executable documentation.
 
+## Deleting finished tasks
+
+By default every task is kept forever. To delete old ones permanently, set the
+number of days to keep them after they finished:
+
+```python
+Scheduler(config=SchedulerConfig(retention_days=30), ...)
+```
+
+or `retention_days = 30` under `[taskflow]` in the file, or
+`TASKFLOW_RETENTION_DAYS=30`. Fractions work. Deleted tasks cannot be brought
+back, so try it on a copy of the store first.
+
+Schedulers with a running engine look through all tasks when they start and then
+once an hour, in small batches next to their normal work, and log how many they
+deleted. Several may do so at once.
+
+A task is deleted with its attempts, result and checkpoint when it succeeded,
+failed, timed out or was cancelled, and has not changed for that long. It stays
+while something needs it:
+
+- an unresolved dead letter, archived or not. **Every task that fails for good has
+  one**, so failed tasks stay until their dead letter is retried or discarded;
+- a workflow that has not ended;
+- a one-off schedule that is active or paused;
+- an idempotency key that has not expired.
+
+Afterwards the task is unknown: `get_task()` raises `TaskNotFoundError`, and
+`retry_workflow()` refuses a failed workflow whose succeeded steps are gone.
+Schedules, workflow records, dead letters, events and the audit log are not deleted.
+
+On PostgreSQL the space becomes free for new rows through autovacuum. On SQLite
+the file keeps its size but reuses the space; `VACUUM` shrinks it.
+
+`retention_days` applies to all tasks. A result alone can expire earlier with
+`@task(result_retention=...)`, in seconds.
+
 ## Rate limiting and concurrency
 
 ```python

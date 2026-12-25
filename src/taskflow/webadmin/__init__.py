@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -33,7 +34,13 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from taskflow import __version__
-from taskflow.exceptions import PayloadTooLargeError, ScheduleNotFoundError, TaskNotFoundError
+from taskflow.exceptions import (
+    DeserializationError,
+    PayloadTooLargeError,
+    ScheduleNotFoundError,
+    SerializationError,
+    TaskNotFoundError,
+)
 from taskflow.scheduler.scheduler import Scheduler
 from taskflow.webadmin.auth import TokenForChanges, document_api_token
 from taskflow.webadmin.errors import ApiError, error_payload
@@ -54,6 +61,7 @@ _HTTP_ERROR_CODES = {
     404: "not_found",
     405: "method_not_allowed",
     409: "conflict",
+    413: "payload_too_large",
     422: "validation_error",
     429: "rate_limited",
 }
@@ -124,6 +132,12 @@ def _install_error_handlers(app: FastAPI) -> None:
             "send less data, or a reference to it, or raise payload_max_bytes on the scheduler",
         )
 
+    @app.exception_handler(SerializationError)
+    async def _handle_unserializable(request: Request, exc: SerializationError) -> JSONResponse:
+        if isinstance(exc, DeserializationError):  # stored data, not the request
+            return await _handle_unexpected(request, exc)
+        return _error_response(422, "validation_error", str(exc))
+
     @app.exception_handler(ScheduleNotFoundError)
     async def _handle_schedule_not_found(
         request: Request, exc: ScheduleNotFoundError
@@ -182,8 +196,15 @@ def _install_spa(app: FastAPI, dist_dir: Path | None) -> None:
         if dist is not None:
             root = dist.resolve()
             if full_path:
-                candidate = (dist / full_path).resolve()
-                if candidate.is_file() and root in candidate.parents:
+                try:
+                    candidate = (dist / full_path).resolve()
+                    # Not is_file(): since Python 3.13 it hides the errors below.
+                    is_file = stat.S_ISREG(candidate.stat().st_mode)
+                except (FileNotFoundError, NotADirectoryError):
+                    is_file = False
+                except (OSError, ValueError):  # too long, or a null byte
+                    return _error_response(404, "not_found", "no such page")
+                if is_file and root in candidate.parents:
                     cache_control = _NO_CACHE if candidate.name == "index.html" else None
                     return _file_response(candidate, request, cache_control)
             index = dist / "index.html"

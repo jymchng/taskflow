@@ -125,6 +125,8 @@ class SchedulerConfig:
     worker_heartbeat_timeout: float = 120.0
     # Results and serialization
     result_retention: float | None = None
+    # Permanently delete tasks this many days after they finished; None keeps them.
+    retention_days: float | None = None
     result_poll_interval: float = 0.05
     payload_max_bytes: int = 1_000_000
     serialization_allowed_imports: list[str] = field(default_factory=list)
@@ -170,6 +172,12 @@ class SchedulerConfig:
         positive(self, "rate_wait_timeout", self.rate_wait_timeout)
         if self.default_timeout is not None:
             positive(self, "default_timeout", self.default_timeout)
+        if self.retention_days is not None and not 0 < self.retention_days <= 36_500:
+            raise ConfigurationError(
+                f"SchedulerConfig.retention_days must be > 0 and <= 36500 (got {self.retention_days!r})",
+                hint="set the number of days to keep finished tasks, or leave it out to keep them all",
+                context={"field": "retention_days", "value": self.retention_days},
+            )
         if self.default_retries < 0:
             raise ConfigurationError("default_retries must be >= 0")
         if self.poison_signature_default is not None and not callable(

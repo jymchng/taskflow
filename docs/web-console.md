@@ -418,12 +418,16 @@ Every failure uses one envelope with an appropriate HTTP status:
 | 404 | `schedule_not_found`, `run_not_found`, `workflow_not_found`, `task_not_found`, `not_found` |
 | 405 | `method_not_allowed` |
 | 409 | `task_not_registered`, `scheduler_not_running` |
+| 413 | `payload_too_large` (the request body, see below) |
 | 422 | `validation_error`, `unknown_task`, `invalid_trigger`, `invalid_status`, `payload_too_large` |
 | 500 | `internal_error` |
 
 Every non-2xx JSON response uses this envelope, including FastAPI request
 validation errors (bad query parameters, malformed or invalid bodies) and
 framework errors such as unknown routes or wrong HTTP methods.
+
+A request body may be up to three times `payload_max_bytes` plus 64 KiB, about
+3 MB by default. The server refuses a larger one without reading it to the end.
 
 ## Where the data comes from (honest adaptations)
 

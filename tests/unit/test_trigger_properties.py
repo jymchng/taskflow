@@ -429,6 +429,30 @@ def check_composite(rng: random.Random) -> int:
     return compare(rng, random_composite(rng, zone, start), start, 3)
 
 
+def check_long_exclusions(rng: random.Random) -> int:
+    """Exclusions that cover every minute are passed over in hours or days."""
+    zone, start = cron_start(rng)
+    member = random_cron(rng, zone)
+    other = rng.choice([zone, zone, rng.choice(ZONES)])
+    hour, hours = rng.choice([("*", set(range(24))), cron_field(rng, 0, 23)])
+    dom, days = rng.choice([("*", set(range(1, 32))), cron_field(rng, 1, 31)])
+    if len(days) == 31 and len(hours) == 24:
+        dom, days = "1-20", set(range(1, 21))
+    excluded = local_model(
+        other,
+        repeats=True,
+        day_matches=lambda day: day.day in days,
+        times=[time(h, m) for h in hours for m in range(60)],
+    )
+    trigger = CompositeTrigger(
+        operator="or",
+        triggers=(member.trigger,),
+        exclude=(CronTrigger(f"* {hour} {dom} * *", timezone=other),),
+    )
+    model = Model(trigger, lambda a, b: member.fires(a, b) - excluded(a, b))
+    return compare(rng, model, start, 2)
+
+
 def check_misfires(rng: random.Random) -> int:
     """Downtime around a clock change: which runs are owed, and what is next."""
     zone, start = cron_start(rng)
@@ -487,6 +511,7 @@ def check_misfires(rng: random.Random) -> int:
         (check_calendar, 40),
         (check_interval, 40),
         (check_composite, 25),
+        (check_long_exclusions, 40),
         (check_misfires, 80),
     ],
     ids=lambda value: getattr(value, "__name__", ""),

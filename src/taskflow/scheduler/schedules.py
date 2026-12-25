@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from taskflow._utils import to_utc
 from taskflow.core.states import ScheduleStatus
+from taskflow.exceptions import ConfigurationError
 
 if TYPE_CHECKING:
     from taskflow.scheduler.scheduler import Scheduler
@@ -38,6 +39,13 @@ class ScheduleSpec:
     args: tuple[Any, ...] = ()
     kwargs: dict[str, Any] = field(default_factory=dict)
     key: str | None = None  # identity of a @schedule() declaration on its task
+
+    def __post_init__(self) -> None:
+        if self.trigger.get("type") == "event" and self.overlap_policy == "queue":
+            raise ConfigurationError(
+                "overlap_policy='queue' needs a due time, which an event does not have; "
+                "use 'allow', 'forbid', 'coalesce' or 'replace' with on_event"
+            )
 
 
 class Schedule:

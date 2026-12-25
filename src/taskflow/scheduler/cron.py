@@ -277,11 +277,16 @@ class CronTrigger:
     def _next_wall(self, naive: datetime) -> datetime | None:
         """First matching naive local time strictly after *naive*."""
         if self._use_croniter:
-            from croniter import croniter
+            from croniter import CroniterBadDateError, croniter
 
-            matched: datetime = croniter(self.expression, naive.replace(microsecond=0)).get_next(
-                datetime
-            )
+            naive = naive.replace(microsecond=0)
+            try:
+                matched: datetime = croniter(self.expression, naive).get_next(datetime)
+            except CroniterBadDateError:
+                # Raises again for a date that never exists; an expression with
+                # a year field has simply had its last match.
+                croniter(self.expression, naive + timedelta(seconds=1)).get_prev(datetime)
+                return None
             return matched
         naive = naive.replace(second=0, microsecond=0) + timedelta(minutes=1)
         for _ in range(500_000):
@@ -299,6 +304,32 @@ class CronTrigger:
                 continue
             return naive
         return None  # no matching time within the search horizon
+
+    def every_minute_until(self, moment: datetime) -> datetime | None:
+        """End of the local hour or day around *moment* that has a fire every minute.
+
+        ``None`` when that is not certain (it may still be so). Lets a composite
+        pass over a long exclusion such as ``* * 20-31 12 *`` in large steps.
+        """
+        if self._use_croniter or not self._repeats or len(self._minutes) < 60:
+            return None
+        offset = self._offset(moment)
+        wall = self._wall(to_utc(moment), offset)
+        if not (
+            wall.month in self._months and self._day_matches(wall) and wall.hour in self._hours
+        ):
+            return None
+        if len(self._hours) == 24:
+            end = wall.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        else:
+            end = wall.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        until = (end - offset).replace(tzinfo=UTC)
+        return until if self._offset(until) == offset else None
+
+    @property
+    def whole_minutes(self) -> bool:
+        """Whether every fire is at second 0."""
+        return not self._use_croniter
 
     def next_fire_time(
         self,

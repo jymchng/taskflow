@@ -130,6 +130,29 @@ def _parse_datetime(value: Any) -> datetime | None:
         return None
 
 
+def _server(url: str) -> tuple[str, str | None, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+
+
+class _SameServerToken(urllib.request.HTTPRedirectHandler):
+    """Drop the token when a redirect leads to another server.
+
+    An upgrade from http to https on the standard ports of one host keeps it.
+    """
+
+    def redirect_request(
+        self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> urllib.request.Request | None:
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            source, target = _server(req.full_url), _server(newurl)
+            upgraded = source[0::2] == ("http", 80) and target == ("https", source[1], 443)
+            if source != target and not upgraded:
+                redirected.remove_header("Authorization")
+        return redirected
+
+
 def _urllib_transport(
     method: str,
     url: str,
@@ -141,7 +164,8 @@ def _urllib_transport(
         url, data=body, headers=dict(headers), method=method
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        opener = urllib.request.build_opener(_SameServerToken)
+        with opener.open(request, timeout=timeout) as response:
             return int(response.status), response.read()
     except urllib.error.HTTPError as exc:
         # Error responses carry the JSON envelope; let the caller decode it.

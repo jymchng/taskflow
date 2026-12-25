@@ -87,7 +87,7 @@ class EmailNotifier:
 
     def _build_message(self, message: Notification) -> EmailMessage:
         msg = EmailMessage()
-        msg["Subject"] = message.title
+        msg["Subject"] = " ".join(message.title.splitlines())  # a header is one line
         msg["From"] = self._sender
         msg["To"] = ", ".join(self._recipients)
         msg.set_content(message.body)
