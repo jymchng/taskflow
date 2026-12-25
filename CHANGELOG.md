@@ -75,6 +75,11 @@ versions follow [Semantic Versioning](https://semver.org).
   seconds"; the command palette scrolls to the selected option; keyboard focus
   survives opening and closing the schedule editor; error details meet contrast
   requirements.
+- Queue, global and task concurrency slots are given back however an attempt
+  ends. An attempt that failed waiting for its rate limit, or was stopped by
+  shutdown while waiting, kept the slots it already had. Enough of these stopped
+  the queue until a restart (up to 5 minutes per slot on SQLite, Redis and
+  PostgreSQL), and its tasks stayed `claimed`.
 - `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
   write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
   between the two writes left a run that stayed `scheduled` forever. Custom
