@@ -353,7 +353,8 @@ await scheduler.schedule_cron(build_report, cron="*/5 * * * *", overlap_policy="
 ```
 
 Enforcement reads active executions through the persisted `schedule_id`
-linkage, so it holds across multiple schedulers.
+linkage, so it holds across multiple schedulers. For event-driven schedules see
+[events.md](events.md#event-triggered-schedules): they do not support `queue`.
 
 ### Schedule lifecycle and preview (PRD 4.7/4.9)
 

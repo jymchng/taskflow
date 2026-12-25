@@ -24,6 +24,9 @@ through the persisted invocations (`schedule_id` linkage). Policies:
   policies.
 - `replace` — best-effort cancel of the active invocation(s), then dispatch.
 
+Event-driven schedules have no due time to claim: a short coordination lock per
+schedule takes its place, and `queue` is refused because nothing can stay due.
+
 The engine's claim/advance remains atomic per schedule, so multiple
 schedulers evaluate the same policy consistently (SCH-008 under the
 supported coordination guarantees).

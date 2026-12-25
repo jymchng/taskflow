@@ -1835,9 +1835,12 @@ class PostgresCoordination(_PGBase):
             await cursor.execute(
                 """INSERT INTO tf_locks (key, owner, fence, expires) VALUES (%s,%s,%s,%s)
                    ON CONFLICT (key) DO UPDATE SET owner=EXCLUDED.owner,
-                   fence=EXCLUDED.fence, expires=EXCLUDED.expires""",
+                   fence=EXCLUDED.fence, expires=EXCLUDED.expires
+                   WHERE tf_locks.fence < EXCLUDED.fence""",
                 (key, owner, new_fence, expires),
             )
+            if cursor.rowcount == 0:
+                return None  # a new key has no row to lock, and another owner made it first
             from taskflow.backends.base import FenceToken
 
             return FenceToken(key=key, owner=owner, fence=new_fence, expires_at=from_epoch(expires))
