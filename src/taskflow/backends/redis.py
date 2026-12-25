@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import time
 import uuid
@@ -33,7 +34,7 @@ from taskflow._utils import from_epoch, new_token, to_utc, utcnow
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import ClaimedMessage, LeaseInfo, QueueStats, TaskMessage
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
-from taskflow.exceptions import BackendUnavailableError, MessageNotFoundError
+from taskflow.exceptions import BackendUnavailableError, MessageNotFoundError, SerializationError
 from taskflow.persistence.models import (
     AuditRecord,
     CheckpointRecord,
@@ -63,6 +64,10 @@ def _default_client(url: str, **kwargs: Any) -> Any:
     import redis.asyncio as aioredis
 
     return aioredis.from_url(url, decode_responses=True, **kwargs)
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
 # ====================================================================== #
@@ -783,6 +788,42 @@ class RedisPersistence(_RedisBase):
             return default
         return json.loads(raw)
 
+    def _encode_record(self, mapping: dict[str, Any]) -> dict[str, str]:
+        """Encode an invocation or schedule hash, adding ``args_typed``/``kwargs_typed``.
+
+        ``args`` and ``kwargs`` stay plain JSON, the only form older versions
+        read and write. The typed copy next to them keeps datetimes, tuples,
+        bytes and the like, as ``["<digest of the plain field>",<tagged JSON>]``.
+        """
+        encoded = {k: json.dumps(v, default=str) for k, v in mapping.items()}
+        for name in ("args", "kwargs"):
+            encoded[f"{name}_typed"] = self._typed_copy(mapping[name], encoded[name])
+        return encoded
+
+    def _typed_copy(self, value: Any, plain: str) -> str:
+        try:
+            typed = self._serializer.serialize(value).decode("utf-8")
+        except (SerializationError, ValueError):
+            return "null"  # no typed form (e.g. for a custom task serializer)
+        # The second check is for plain user data that looks like a type tag.
+        if '"__tf":' not in typed or json.loads(typed) == json.loads(plain):
+            return "null"
+        return f'["{_digest(plain)}",{typed}]'
+
+    def _decode_arguments(self, mapping: dict[str, str], name: str, default: Any) -> Any:
+        """Read ``args`` or ``kwargs``, typed if the copy belongs to the plain field.
+
+        An older version that changes the arguments rewrites the plain field
+        only; the digest then differs and the plain field wins.
+        """
+        plain = mapping.get(name)
+        typed = mapping.get(f"{name}_typed")
+        if plain is not None and typed is not None:
+            prefix = f'["{_digest(plain)}",'
+            if typed.startswith(prefix):
+                return self._serializer.deserialize(typed[len(prefix) : -1].encode("utf-8"))
+        return self._hget_json(mapping, name, default)
+
     # -- invocations --------------------------------------------------------
     @staticmethod
     def _invocation_mapping(invocation: TaskInvocation) -> dict[str, Any]:
@@ -827,7 +868,7 @@ class RedisPersistence(_RedisBase):
         mapping = self._invocation_mapping(invocation)
         created = mapping["created_at"]
         pipe = self.client.pipeline(transaction=True)
-        pipe.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
+        pipe.hset(key, mapping=self._encode_record(mapping))
         pipe.zadd(self.key("idx", "inv", "created"), {invocation.id: created})
         pipe.sadd(self.key("idx", "inv", "status", invocation.status.value), invocation.id)
         if dispatch is not None:
@@ -859,8 +900,8 @@ class RedisPersistence(_RedisBase):
         return TaskInvocation(
             id=str(_loads(mapping.get("id"))),
             task_name=str(_loads(mapping.get("task_name"))),
-            args=tuple(self._hget_json(mapping, "args", [])),
-            kwargs=self._hget_json(mapping, "kwargs", {}),
+            args=tuple(self._decode_arguments(mapping, "args", [])),
+            kwargs=self._decode_arguments(mapping, "kwargs", {}),
             queue=str(_loads(mapping.get("queue"))),
             priority=intval("priority", 0),
             status=TaskState(str(_loads(mapping["status"]))),
@@ -973,9 +1014,7 @@ class RedisPersistence(_RedisBase):
     ) -> TaskInvocation | None:
         ttl_ms = max(1000, int((to_utc(expires_at) - utcnow()).total_seconds() * 1000))
         mapping = self._invocation_mapping(invocation)
-        fields = [
-            part for k, v in mapping.items() for part in (k, json.dumps(v, default=str))
-        ]
+        fields = [part for field in self._encode_record(mapping).items() for part in field]
         existing_id = await self._eval(
             _LUA_RESERVE_IDEMPOTENT,
             4,
@@ -1177,7 +1216,7 @@ class RedisPersistence(_RedisBase):
         # One transaction: a due entry must never disagree with the stored status,
         # or a concurrent resume could be dropped from the due set.
         pipe = self.client.pipeline(transaction=True)
-        pipe.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
+        pipe.hset(key, mapping=self._encode_record(mapping))
         if record.status is ScheduleStatus.ACTIVE and record.next_run_at is not None:
             pipe.zadd(self.key("sch", "due"), {record.id: record.next_run_at.timestamp()})
         else:
@@ -1215,8 +1254,8 @@ class RedisPersistence(_RedisBase):
         return ScheduleRecord(
             id=str(_loads(mapping.get("id"))),
             task_name=str(_loads(mapping.get("task_name"))),
-            args=tuple(self._hget_json(mapping, "args", [])),
-            kwargs=self._hget_json(mapping, "kwargs", {}),
+            args=tuple(self._decode_arguments(mapping, "args", [])),
+            kwargs=self._decode_arguments(mapping, "kwargs", {}),
             trigger=self._hget_json(mapping, "trigger", {}),
             timezone=str(_loads(mapping.get("timezone")) or "UTC"),
             status=ScheduleStatus(str(_loads(mapping.get("status")))),

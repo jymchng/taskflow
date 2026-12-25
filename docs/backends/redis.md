@@ -48,6 +48,15 @@ scheduler = Scheduler(
   client scans every 10 seconds. During a rolling upgrade, a priority seen only
   on an old instance can therefore wait about 11 seconds the first time;
   priority 0 and priorities already indexed are found at once.
+- Invocation and schedule hashes hold their arguments twice when they contain
+  types plain JSON lacks (datetimes, tuples, bytes and so on): `args`/`kwargs`
+  as plain JSON, and `args_typed`/`kwargs_typed` with the types and a digest of
+  the plain field. The typed copy is used only while that digest matches.
+  During a rolling upgrade, tasks run by older instances still get the plain
+  form. If an older instance changes the arguments (a dead-letter retry with new
+  `kwargs`), the plain form it wrote is used. Records written by earlier versions
+  have no typed copy and load as before. Arguments the JSON serializer cannot
+  encode (a task with its own `serializer`) are stored as plain JSON only.
 - Delivery counters live in `taskflow:q:{queue}:deliveries` hashes.
 - Persistence data is hash-per-record with index sets; consider Redis AOF
   persistence for durability, and expect O(n) scans for filtered admin lists.

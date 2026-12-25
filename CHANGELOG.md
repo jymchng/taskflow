@@ -130,6 +130,11 @@ versions follow [Semantic Versioning](https://semver.org).
   JSON quotes around their format and type, so every result failed with
   `ConfigurationError`. Results stored by earlier versions become readable,
   `expires_at` is kept, and overwriting a result also replaces its TTL.
+- Redis persistence: tasks receive their arguments with the types they were sent
+  with. Datetimes, tuples, bytes, sets, `Decimal`, `UUID`, `SecretRef` and the
+  other supported types arrived as strings or lists on direct runs, retries and
+  scheduled runs. Records of earlier versions still load, and instances of both
+  versions can share a database; see `docs/backends/redis.md`.
 
 ### Performance
 
