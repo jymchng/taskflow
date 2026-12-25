@@ -52,6 +52,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Several schedulers on one SQLite or PostgreSQL store no longer relay each
+  enqueued message once per scheduler, and a duplicate message can no longer
+  take a claimed task from a live worker. Together these could run a task twice
+  or leave it waiting for its lease. Custom persistence backends should
+  implement `claim_invocation`; see `docs/development/custom_backend.md`.
 - `handle.result()` no longer loses the error type and traceback of a task that
   failed a moment earlier: it waits up to one second for the stored error. A
   timed-out task without a stored error raises `TaskTimeoutError`.

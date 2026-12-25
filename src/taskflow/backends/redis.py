@@ -287,6 +287,32 @@ redis.call('RPUSH', KEYS[2], ARGV[2])
 return 1
 """
 
+# Takes the arguments of _LUA_START_EXECUTION plus the invocation (KEYS[3]) and
+# the prefix of the status index (KEYS[4]).
+_LUA_CLAIM_INVOCATION = (
+    """
+local status = redis.call('HGET', KEYS[3], 'status')
+if status == '"claimed"' then
+  for _, id in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
+    local lease = redis.call('HMGET', ARGV[1] .. id, 'status', 'lease_expires')
+    if lease[1] == '"running"' and (tonumber(lease[2] or '') or 0) > tonumber(ARGV[3]) then
+      return 0
+    end
+  end
+elseif status ~= '"queued"' then
+  return 0
+end
+local execution = {}
+for i = 4, #ARGV, 2 do execution[ARGV[i]] = ARGV[i + 1] end
+local member = cjson.decode(execution['invocation_id'])
+redis.call('HSET', KEYS[3], 'status', '"claimed"', 'worker_id', execution['worker_id'],
+           'attempts', execution['attempt'], 'updated_at', ARGV[3])
+redis.call('SREM', KEYS[4] .. ':' .. cjson.decode(status), member)
+redis.call('SADD', KEYS[4] .. ':claimed', member)
+"""
+    + _LUA_START_EXECUTION
+)
+
 _LUA_RENEW_EXECUTION = """
 if redis.call('HGET', KEYS[1], 'status') ~= '"running"' then return 0 end
 if redis.call('HGET', KEYS[1], 'fence') ~= ARGV[1] then return 0 end
@@ -1184,7 +1210,19 @@ class RedisPersistence(_RedisBase):
         return await self.get_invocation(existing_id)
 
     # -- executions ----------------------------------------------------------
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        claimed = await self._store_execution(
+            _LUA_CLAIM_INVOCATION,
+            execution,
+            self._inv_key(execution.invocation_id),
+            self.key("idx", "inv", "status"),
+        )
+        return await self.get_invocation(execution.invocation_id) if claimed else None
+
     async def start_execution(self, record: ExecutionRecord) -> None:
+        await self._store_execution(_LUA_START_EXECUTION, record)
+
+    async def _store_execution(self, script: str, record: ExecutionRecord, *keys: str) -> bool:
         mapping = {
             "id": record.id,
             "invocation_id": record.invocation_id,
@@ -1202,16 +1240,18 @@ class RedisPersistence(_RedisBase):
             "lease_expires": record.lease_expires_at.timestamp() if record.lease_expires_at else None,
         }
         fields = [part for k, v in mapping.items() for part in (k, json.dumps(v, default=str))]
-        await self._eval(
-            _LUA_START_EXECUTION,
-            2,
+        stored = await self._eval(
+            script,
+            2 + len(keys),
             self.key("exe", record.id),
             self.key("idx", "exe", record.invocation_id),
+            *keys,
             self.key("exe", ""),
             record.id,
             json.dumps((await self.now()).timestamp()),
             *fields,
         )
+        return bool(int(stored or 0))
 
     async def complete_execution(
         self,
@@ -2017,7 +2057,7 @@ class RedisPersistence(_RedisBase):
     async def record_outbox_failure(self, outbox_ids: Sequence[str], error: str) -> None:
         members = await self.client.lrange(self.key("outbox", "processing"), 0, -1)
         wanted = set(outbox_ids)
-        for raw in members:
+        for raw in reversed(members):  # each goes to the front: keeps their order
             data = json.loads(raw)
             if data.get("id") in wanted:
                 data["attempts"] = int(data.get("attempts", 0)) + 1

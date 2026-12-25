@@ -1055,3 +1055,80 @@ async def test_starting_an_execution_ends_earlier_claims(stack):
     assert len(running) == 1 and running[0].id != "exe-lease"
     assert {item.status for item in history if item is not running[0]} == {ExecutionStatus.LOST}
     assert not await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)
+
+
+def _claim(name: str, *, expires_in: float, attempt: int = 1) -> ExecutionRecord:
+    now = datetime.now(tz=UTC)
+    return ExecutionRecord(
+        id=f"exe-{name}",
+        invocation_id="inv-claim",
+        attempt=attempt,
+        worker_id=f"worker-{name}",
+        started_at=now,
+        fence=1,
+        lease_expires_at=now + timedelta(seconds=expires_in),
+    )
+
+
+async def _invocation_to_claim(persistence, status: TaskState = TaskState.QUEUED) -> None:
+    await persistence.connect()
+    await persistence.save_invocation(
+        TaskInvocation(
+            id="inv-claim",
+            task_name="t",
+            queue="q",
+            status=status,
+            created_at=datetime.now(tz=UTC),
+        )
+    )
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_claim_is_refused_until_the_owners_lease_expired(stack):
+    persistence, _, _ = stack
+    await _invocation_to_claim(persistence)
+    updated = await persistence.claim_invocation(_claim("a", expires_in=3600, attempt=2))
+    assert (updated.status, updated.worker_id, updated.attempts) == (
+        TaskState.CLAIMED,
+        "worker-a",
+        2,
+    )
+    assert await persistence.claim_invocation(_claim("b", expires_in=3600)) is None
+    assert (await persistence.get_invocation("inv-claim")).worker_id == "worker-a"
+    history = await persistence.get_execution_history("inv-claim")
+    [execution] = history.items
+    assert (execution.id, execution.status) == ("exe-a", ExecutionStatus.RUNNING)
+
+    assert await persistence.renew_execution_lease("exe-a", fence=1, lease_seconds=-5)
+    updated = await persistence.claim_invocation(_claim("b", expires_in=3600))
+    assert updated.worker_id == "worker-b"
+    history = await persistence.get_execution_history("inv-claim")
+    assert {item.id: item.status for item in history.items} == {
+        "exe-a": ExecutionStatus.LOST,
+        "exe-b": ExecutionStatus.RUNNING,
+    }
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_only_waiting_invocations_can_be_claimed(stack):
+    persistence, _, _ = stack
+    # Left by a worker of an older version that died between its two steps.
+    await _invocation_to_claim(persistence, TaskState.CLAIMED)
+    assert await persistence.claim_invocation(_claim("a", expires_in=-5)) is not None
+    for status in (TaskState.RUNNING, TaskState.SUCCEEDED, TaskState.RETRYING):
+        await _invocation_to_claim(persistence, status)
+        assert await persistence.claim_invocation(_claim("b", expires_in=60)) is None
+        assert (await persistence.get_invocation("inv-claim")).status is status
+    missing = dataclasses.replace(_claim("c", expires_in=60), invocation_id="missing")
+    assert await persistence.claim_invocation(missing) is None
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_concurrent_claims_have_one_winner(stack):
+    persistence, _, _ = stack
+    await _invocation_to_claim(persistence)
+    claims = [_claim(str(n), expires_in=3600) for n in range(8)]
+    results = await asyncio.gather(*(persistence.claim_invocation(claim) for claim in claims))
+    [winner] = [result for result in results if result is not None]
+    [execution] = (await persistence.get_execution_history("inv-claim")).items
+    assert execution.worker_id == winner.worker_id

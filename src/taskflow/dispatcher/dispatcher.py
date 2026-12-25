@@ -22,15 +22,20 @@ import asyncio
 import base64
 import json
 import logging
+import time
 from datetime import datetime
 from typing import Any
 
+from taskflow._utils import new_id
 from taskflow.core.messages import TaskMessage
 from taskflow.exceptions import BackpressureError, QueueError
 
 logger = logging.getLogger("taskflow.dispatcher")
 
 __all__ = ["Dispatcher"]
+
+# How long a relay may hold outbox records before others take them over.
+_OUTBOX_LEASE_SECONDS = 30.0
 
 
 class Dispatcher:
@@ -48,6 +53,7 @@ class Dispatcher:
         self._persistence = persistence
         self._enqueue_retries = enqueue_retries
         self._enqueue_retry_delay = enqueue_retry_delay
+        self._relay_id = new_id("relay")
 
     @property
     def uses_outbox(self) -> bool:
@@ -74,14 +80,26 @@ class Dispatcher:
 
     # ------------------------------------------------------------------ #
     async def drain_outbox(self, *, limit: int = 200) -> int:
-        """Relay pending outbox records to the queue; returns relayed count."""
+        """Relay pending outbox records to the queue; returns relayed count.
+
+        Records are claimed under a lease, so several schedulers never relay the
+        same one. If this process dies, others relay its records after the lease.
+        """
         if not self.uses_outbox:
             return 0
-        records = await self._persistence.consume_outbox(limit=limit)
+        claimed_at = time.monotonic()
+        records = await self._persistence.consume_outbox(
+            limit=limit, claimed_by=self._relay_id, lease_seconds=_OUTBOX_LEASE_SECONDS
+        )
         if not records:
             return 0
         sent_ids: list[str] = []
+        unsent_reason = ""
         for record in records:
+            if time.monotonic() - claimed_at > _OUTBOX_LEASE_SECONDS / 2:
+                # A slow queue: stop well before others may claim the rest.
+                unsent_reason = "relay ran out of lease time"
+                break
             try:
                 message = _message_from_json(record.message_json)
             except Exception:
@@ -94,15 +112,20 @@ class Dispatcher:
                 continue
             try:
                 await self.enqueue_message(message)
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "could not relay outbox record %s yet; it will be retried on the next tick",
                     record.id,
                 )
+                unsent_reason = f"{type(exc).__name__}: {exc}"
                 break  # keep ordering; retry next tick
             sent_ids.append(record.id)
         if sent_ids:
             await self._persistence.mark_outbox_sent(sent_ids)
+        if len(sent_ids) < len(records):
+            # Release our claims, so that the next tick does not wait for the lease.
+            unsent = [record.id for record in records[len(sent_ids) :]]
+            await self._persistence.record_outbox_failure(unsent, unsent_reason)
         return len(sent_ids)
 
 

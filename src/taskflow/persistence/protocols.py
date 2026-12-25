@@ -204,6 +204,17 @@ class PersistenceBackend(Protocol):
         supplied fence does not match the current claim (stale owner)."""
         ...
 
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        """Claim an invocation for *execution*, in one atomic operation.
+
+        Moves the invocation to ``CLAIMED`` with the execution's worker and
+        attempt, ends earlier running executions as ``LOST`` and stores the new
+        one. Returns ``None``, changing nothing, unless the invocation is
+        ``QUEUED``, or ``CLAIMED`` without a running execution whose lease is
+        still valid (its worker died).
+        """
+        ...
+
     async def renew_execution_lease(
         self, execution_id: str, *, fence: int, lease_seconds: float
     ) -> bool:
