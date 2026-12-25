@@ -112,3 +112,49 @@ def test_real_interval_fixed_rate_long_downtime():
     assert decision.fire_times == []
     nxt = decision.next_after
     assert nxt is not None and nxt > now
+
+
+def _first(trigger, *, first_due, now, policy, limit=10, anchor=None):
+    return resolve_misfires(
+        trigger, last_run=None, first_due=first_due, now=now,
+        grace_seconds=5, policy=policy, catchup_limit=limit, anchor=anchor,
+    )
+
+
+def test_first_due_counts_every_fire_since_it():
+    first_due = T0 + timedelta(seconds=10)
+    now = T0 + timedelta(seconds=37)
+    expected = [T0 + timedelta(seconds=s) for s in (10, 20, 30)]
+    for trigger in (FakeTrigger(), IntervalTrigger(every=10), IntervalTrigger(every=10, fixed_rate=False)):
+        decision = _first(trigger, first_due=first_due, now=now, policy="fire_all", anchor=T0)
+        assert decision.fire_times == expected
+        decision = _first(trigger, first_due=first_due, now=now, policy="fire_all", limit=2, anchor=T0)
+        assert decision.fire_times == expected[-2:]
+
+
+def test_first_due_rounded_by_storage_is_not_fired_twice():
+    """Backends store epochs as floats, so the due time can be 1us off the grid."""
+    now = T0 + timedelta(seconds=17)
+    for drift in (-1, 0, 1):
+        first_due = T0 + timedelta(seconds=10, microseconds=drift)
+        for trigger in (FakeTrigger(), IntervalTrigger(every=10)):
+            decision = _first(trigger, first_due=first_due, now=now, policy="fire_all", anchor=T0)
+            assert decision.fire_times == [first_due]
+
+
+def test_first_due_in_the_future_changes_nothing():
+    now = T0 + timedelta(seconds=15)
+    for trigger in (FakeTrigger(), IntervalTrigger(every=10)):
+        future = _first(
+            trigger, first_due=T0 + timedelta(seconds=20), now=now, policy="fire_all", anchor=T0
+        )
+        assert future == _first(trigger, first_due=None, now=now, policy="fire_all", anchor=T0)
+        assert future.next_after == T0 + timedelta(seconds=20)
+
+
+def test_first_due_is_ignored_once_the_schedule_has_run():
+    decision = resolve_misfires(
+        FakeTrigger(), last_run=T0 + timedelta(seconds=20), first_due=T0, now=T0 + timedelta(seconds=31),
+        grace_seconds=5, policy="fire_once", catchup_limit=10,
+    )
+    assert decision.fire_times == [T0 + timedelta(seconds=30)]

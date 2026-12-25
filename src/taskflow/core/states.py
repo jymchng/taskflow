@@ -11,6 +11,7 @@ Task invocation lifecycle::
                                     |           |--> FAILED
                                     |           |--> TIMED_OUT
                                     |           |--> CANCELLED
+                                    |           |--> QUEUED  (handed back / recovered)
                                     +--> CANCELLED
 
     FAILED / TIMED_OUT --> QUEUED      (manual retry only)
@@ -109,6 +110,7 @@ _TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
             TaskState.RETRYING,
             TaskState.TIMED_OUT,
             TaskState.CANCELLED,
+            TaskState.QUEUED,  # handed back by a draining worker / recovered
         }
     ),
     TaskState.RETRYING: frozenset({TaskState.QUEUED, TaskState.CANCELLED, TaskState.FAILED}),

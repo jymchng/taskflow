@@ -8,6 +8,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- Web console: `/workflows` lists workflow executions with a status filter and
+  paging, and `/workflows/:id` draws the step graph with live statuses, next
+  to the same steps, dependencies and errors as text. Read-only. See
+  `web/docs/workflows.md`.
 - CLI: `taskflow remote cancel <submission-id>` cancels a pending submission
   against a running webadmin service (wrapping `RemoteClient.cancel`), prints
   the updated submission and supports `--json`. Not-cancellable submissions
@@ -40,22 +44,134 @@ versions follow [Semantic Versioning](https://semver.org).
   `tracing` (`opentelemetry`) extras and prints the matching
   `taskflow[web]` / `taskflow[tracing]` install hints. Missing optional
   integrations remain non-fatal.
+- CLI: a config file whose `backend` is not `memory` or `sqlite` is rejected
+  with exit code `1`, including by `config validate` and `doctor`. It silently
+  ran on in-memory backends before, so `backend health` reported healthy.
+- `worker start` without `--queues` consumes the configured worker queues, else
+  `default_queue`, instead of always `default`.
 
 ### Fixed
 
+- `handle.result()` no longer loses the error type and traceback of a task that
+  failed a moment earlier: it waits up to one second for the stored error. A
+  timed-out task without a stored error raises `TaskTimeoutError`.
+- Notifications: the Discord, Telegram and email channels no longer block the
+  event loop while they talk to the service, which froze heartbeats and every
+  running async task, and made `attempt_timeout` ineffective. Blocking calls now
+  run in a few threads owned by each channel. See `docs/notifications.md`.
+- Two `@event_handler(..., dedup=True)` handlers without a `name` on the same
+  event type shared one identity, so the second never ran. Registering the
+  second now raises `ConfigurationError` asking for a `name`. Existing
+  identities are unchanged. **Upgrade note:** an application with such a pair
+  fails at registration until one of them is named.
+- Emitting a lifecycle event outside a running event loop no longer raises a
+  "coroutine was never awaited" warning. An async listener is still skipped in
+  that case, with a log warning, because there is no loop to run it on.
+- Process tasks: one child process dying no longer makes every later process
+  task fail until the worker restarts, nor fails the other tasks running at that
+  moment. Only the attempt in that child fails, by the normal retry rules, and
+  the next one gets a new child. See `docs/guides/tasks.md`.
+- Web console: an open dialog no longer moves keyboard focus when the page
+  behind it re-renders, for example on each poll of a running submission.
+- An unknown key in `[taskflow.worker]` (`WorkerConfig.from_dict`) is a
+  `ConfigurationError`, as in `[taskflow]`; it was ignored. The CLI warns on
+  stderr when `TASKFLOW_BACKEND` or `TASKFLOW_SQLITE_PATH` is set, because it
+  reads both from the config file only.
+- The built-in worker with `worker_adaptive_concurrency` can grow to
+  `worker_max_concurrency`; the default executor capped it at
+  `worker_concurrency`. An executor passed to `Scheduler` keeps its own limit.
+- CLI: `worker start` applies `[taskflow.worker]`, and every command that
+  builds a scheduler applies `TASKFLOW_*` environment variables; both were
+  ignored. Precedence is flag, environment, file, default. Concurrency above
+  `worker_concurrency` (default `10`) is no longer capped by the task executor.
+  See `docs/cli.md`.
+- `SchedulerConfig.from_env()` parses dict fields such as
+  `TASKFLOW_QUEUE_LIMITS` as JSON and rejects unrecognized booleans, which
+  were read as `false`. `WorkerConfig.from_env()` is new.
+- CLI with `backend = "sqlite"`: worker retries, `task retry`,
+  `dead-letter retry` and schedule fires are dispatched to the configured
+  database. They went to a discarded in-memory queue, which left invocations
+  `queued` forever. `queue_limits`, `global_concurrency` and
+  `rate_wait_timeout` from the config file now also apply there.
+- Redis: a client dying at any point while requeueing a message or relaying the
+  outbox no longer loses it. Outbox records are now always leased (30 seconds by
+  default), so records left by a failed relay, also by earlier versions, are
+  relayed again. `reject()` from an owner whose lease was taken over is refused.
+- Redis persistence: paused, disabled, completed or leased schedules no longer
+  starve due ones. The due set now holds active schedules only and each claim
+  call examines a bounded number of entries; sets filled by earlier versions
+  drain by themselves.
+- A worker that lost its lease can no longer overwrite the outcome, ack the
+  message or requeue the task of the worker that took over. Worker transitions
+  are checked against the running execution and its fence through the new
+  `transition_invocation(owner=...)` and `fenced_transitions` capability.
+  Custom persistence backends without it keep the old behaviour and log a
+  warning. An attempt that dies while recording its final failure is now
+  recovered. See `docs/architecture/guarantees.md` for rolling upgrades.
+- Tasks that run longer than `lease_seconds` (default 300 s) are no longer
+  marked lost and re-executed while healthy. Heartbeats now renew the lease on
+  the execution record as well as the message, through the new
+  `PersistenceBackend.renew_execution_lease()`, which custom backends should
+  implement. See `docs/architecture/guarantees.md`.
+- Tasks running when their worker crashed, or that outlived `drain_grace`, are
+  no longer lost. A redelivered message whose invocation is still `RUNNING` is
+  deferred instead of acked (new `deferred` worker counter), and a draining
+  worker cancels the attempt and returns the invocation to `QUEUED` before
+  requeueing its message. See `docs/architecture/guarantees.md`.
 - PostgreSQL backend parity found by running the contract suites against a
   live server: rows are now mapped to dictionaries consistently, delayed
   messages become claimable when due, the transactional outbox insert matches
   its placeholders, and `PostgresCoordination` gained `connect()`/`now()`.
+- Web console: jumping to another page with the command palette (Ctrl/Cmd+K)
+  now asks before discarding unsaved schedule changes, as links do, and a
+  failed background refresh no longer replaces the schedule page and drops an
+  open edit.
+- Web console: the runs search box accepts spaces, and "Last run" on the
+  schedules list updates after "Run now" and follows an active run until it
+  finishes.
+- Deployment assets: `deploy/docker-compose.yml` builds and starts again, and
+  its scheduler and workers share one SQLite database, so scheduled tasks are
+  executed. `deploy/k8s/taskflow.yaml` runs the scheduler and worker in one pod
+  on a persistent volume instead of a separate in-memory store per pod. Redis
+  gets a valid `noeviction` policy.
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
+- Web console: editing the interval of a fixed-delay schedule
+  (`fixed_rate: false`) keeps it fixed-delay instead of silently switching it
+  to fixed rate.
+- Scheduler: the first fire of a schedule is no longer lost when the engine
+  reaches it late (after a restart or a slow tick). It now follows the
+  schedule's misfire policy for one-shot, cron, calendar and interval
+  schedules. A one-shot dropped by `skip` has its invocation cancelled, and a
+  one-shot whose invocation was already started or cancelled is not
+  dispatched again.
+- Web console API: a task result that JSON cannot represent (non-UTF-8 bytes,
+  for example) no longer makes `GET /api/submissions` and
+  `GET /api/submissions/{id}` return 500. The result is returned in its stored
+  tagged form; see `docs/remote-submission.md`.
+- SQLite and PostgreSQL sliding-window rate limits are isolated per key: a short
+  window on one task no longer erases the history of others, and cleanup keeps
+  events that are still inside a window longer than an hour. SQLite databases
+  migrate to schema version 3 on connect (additive).
+- Memory backend parity: `list_workflows` returns workflow documents (dicts),
+  newest first, instead of `WorkflowRecord` objects, which made
+  `GET /api/workflows` return 500. The protocol documents the item type and
+  the contract suite checks it on every backend.
 - Workflows: a `map_over` step over an empty collection succeeds instead of
   never finishing, ordered map results and `wait_for_event` payloads are
   passed to dependent steps as documented, and a `wait_for_event` entry step
   suspends the workflow instead of being run immediately. A step without
   declared `args` that follows a map or wait step now receives that result as
   its first argument.
+- Reusing an idempotency key after it expired, but before cleanup removed it, no
+  longer raises `IntegrityError` on SQLite or silently stops deduplicating on
+  PostgreSQL. On Redis the key and its invocation record are now written
+  together, so concurrent callers cannot both be treated as the first one.
+- Redis result store: `handle.result()` works again. Results were read back with
+  JSON quotes around their format and type, so every result failed with
+  `ConfigurationError`. Results stored by earlier versions become readable,
+  `expires_at` is kept, and overwriting a result also replaces its TTL.
 - Workflows: concurrent step completions no longer enqueue downstream steps,
   map members or compensations more than once. Documents are saved by
   compare-and-set on a new `revision`, and a step's invocation id is saved
@@ -66,6 +182,34 @@ versions follow [Semantic Versioning](https://semver.org).
 - `PersistenceBackend.save_workflow_state` takes `expected_revision` and returns
   whether it saved. Third-party backends must implement both.
 - Redis: a workflow is listed only under its current status.
+- Web console API: creating or updating a schedule with an invalid `queue` name
+  returns 422 instead of storing it.
+  Submissions report it as `validation_error` (was `invalid_submission`) and no
+  longer accept an empty `queue`.
+- Web console API: out-of-range `offset`, `priority`, `delay`, `max_runs`,
+  interval `seconds` and `run_at` values, and timezone names such as
+  `Europe`, return 422 instead of 500. The bounds are in the OpenAPI document
+  and `docs/web-console.md`; `priority` and `max_runs` are limited to 32 bits,
+  which PostgreSQL requires.
+- Cron and daylight saving time: when clocks go back, periodic expressions such
+  as `*/15 * * * *` run through both passes of the repeated hour instead of
+  pausing for it, and a schedule first evaluated inside that hour no longer
+  fires on every tick. Fixed local times such as `30 1 * * *` still fire once.
+  When clocks go forward, no skipped local time is dropped any more.
+- Six-field cron expressions (croniter) are evaluated in the schedule's
+  timezone. They were evaluated in UTC, so **their fire times change** for
+  schedules in any other timezone.
+- Calendar rules no longer lose a fire when clocks go forward: with daily times
+  02:15 and 03:00, the skipped 02:15 ran at 03:15 and 03:00 never ran.
+- `misfire_policy="fire_all"` now runs the whole backlog when the latest missed
+  fire is within the grace window; it used to run only that one. Fires beyond
+  `misfire_catchup_limit` are counted as skipped, catch-up stops at `end_at`, and
+  no policy dispatches more than `max_runs`.
+- Redis persistence: tasks receive their arguments with the types they were sent
+  with. Datetimes, tuples, bytes, sets, `Decimal`, `UUID`, `SecretRef` and the
+  other supported types arrived as strings or lists on direct runs, retries and
+  scheduled runs. Records of earlier versions still load, and instances of both
+  versions can share a database; see `docs/backends/redis.md`.
 - Workflow wait steps: `wait_timeout` is enforced; a step with both a task and
   `wait_for_event` runs its task after the event, with the payload as argument;
   an event for another wait step is no longer lost while the workflow is
@@ -75,6 +219,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Performance
 
+- Redis queue: claims read a per-queue priority index instead of scanning the
+  whole keyspace, so their cost no longer grows with stored records (idle claim
+  with 100,000 other keys: 163 ms -> 0.2 ms). Messages pushed by older versions
+  during a rolling upgrade are still found.
 - The #13 scheduler tick benchmark is reused as a regression test with a
   documented 250 ms CPU-median ceiling (see `docs/benchmarks.md`).
 - Web console: content-hashed `/assets/*` files are cached immutably

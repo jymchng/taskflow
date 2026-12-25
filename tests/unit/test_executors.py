@@ -171,6 +171,45 @@ async def test_cooperative_cancellation():
     assert outcome.status == "cancelled"
 
 
+async def test_abandon_execution_waits_for_the_attempt_to_unwind():
+    executor = AsyncioExecutor()
+    unwound = asyncio.Event()
+
+    async def cleans_up() -> None:
+        try:
+            await asyncio.sleep(5)
+        finally:
+            await asyncio.sleep(0.02)
+            unwound.set()
+
+    context = _context()
+    task = asyncio.create_task(executor.execute(_definition(cleans_up), (), {}, context))
+    await asyncio.sleep(0.02)
+    assert await executor.abandon_execution(context.execution_id, timeout=2)
+    assert unwound.is_set()
+    assert (await task).status == "cancelled"
+    assert await executor.abandon_execution(context.execution_id, timeout=2)  # already gone
+
+
+async def test_abandon_execution_reports_an_attempt_that_ignores_cancellation():
+    executor = AsyncioExecutor()
+    release = asyncio.Event()
+
+    async def stubborn() -> str:
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            await release.wait()
+        return "finished"
+
+    context = _context()
+    task = asyncio.create_task(executor.execute(_definition(stubborn), (), {}, context))
+    await asyncio.sleep(0.02)
+    assert not await executor.abandon_execution(context.execution_id, timeout=0.05)
+    release.set()
+    await task
+
+
 async def test_thread_executor_runs_sync_functions():
     executor = ThreadPoolExecutorAdapter(concurrency=2)
     await executor.start()

@@ -8,11 +8,17 @@ Policies (PRD 6.6):
 * ``skip``        — drop missed executions, jump to the next future fire.
 * ``fire_once``   — coalesce everything missed into a single execution now.
 * ``fire_latest`` — execute only the most recent missed fire.
-* ``fire_all``    — execute every missed fire, bounded by a catch-up limit
-  (the *latest* ``catchup_limit`` fires are kept so systems catch forward).
+* ``fire_all``    — execute every fire owed since the persisted due time,
+  bounded by a catch-up limit: the *latest* ``catchup_limit`` fires are kept so
+  systems catch forward, older ones are dropped for good and counted as
+  skipped.
 
-A fire whose lateness is within the *grace window* is treated as normal
-operation (scheduler merely late between ticks), not as a misfire.
+For the other policies, a fire whose lateness is within the *grace window* is
+treated as normal operation (scheduler merely late between ticks), not as a
+misfire. ``fire_all`` executes the same fires either way.
+
+A schedule that has never run has no last fire to scan from. Its persisted due
+time (``first_due``) is then the oldest fire it owes, however late it is seen.
 """
 
 from __future__ import annotations
@@ -28,6 +34,9 @@ from taskflow.scheduler.interval import IntervalTrigger
 __all__ = ["MisfireDecision", "MisfirePolicy", "resolve_misfires"]
 
 _MAX_SCAN = 200_000
+# Backends store due times as float epochs, so a persisted fire can come back
+# a microsecond off the trigger's grid. Closer fires are the same fire.
+_SAME_FIRE = timedelta(milliseconds=1)
 
 
 class MisfirePolicy(str, Enum):
@@ -59,22 +68,43 @@ def resolve_misfires(
     policy: MisfirePolicy | str,
     catchup_limit: int,
     anchor: datetime | None = None,
+    first_due: datetime | None = None,
+    end_at: datetime | None = None,
 ) -> MisfireDecision:
-    """Resolve the fires to dispatch for a schedule evaluated at *now*."""
+    """Resolve the fires to dispatch for a schedule evaluated at *now*.
+
+    ``first_due`` is the schedule's persisted due time, ignored while it is in
+    the future. It bounds the scan when ``last_run`` is ``None``, and always for
+    ``fire_all``: fires before it are not owed (e.g. the schedule was paused).
+    ``end_at`` keeps ``fire_all`` from catching up on fires past the schedule's end.
+    """
     now = to_utc(now)
     policy = MisfirePolicy(policy)
     anchor = to_utc(anchor) if anchor is not None else None
     effective_last_run = to_utc(last_run) if last_run is not None else None
 
+    catch_up = policy is MisfirePolicy.FIRE_ALL
+    until = min(now, to_utc(end_at)) if catch_up and end_at is not None else now
+    owed = to_utc(first_due) if first_due is not None and (last_run is None or catch_up) else None
+    if owed is not None and owed > now:
+        owed = None
+    scan_from = owed or effective_last_run
+
     if isinstance(trigger, IntervalTrigger) and trigger.fixed_rate and anchor is not None:
-        due = trigger.fires_between(
-            effective_last_run or (now - timedelta(seconds=grace_seconds)),
-            now,
-            anchor=anchor,
-            max_count=catchup_limit,
-        )
+        since = scan_from or (now - timedelta(seconds=grace_seconds))
+        due = trigger.fires_between(since, until, anchor=anchor, max_count=catchup_limit)
+        total = trigger.count_between(since, until, anchor=anchor)
     else:
-        due = _scan_due(trigger, effective_last_run, now, anchor, limit=catchup_limit)
+        due, total = _scan_due(
+            trigger, scan_from, until, anchor, limit=catchup_limit, last_fire=effective_last_run
+        )
+    if owed is not None:
+        later = [fire for fire in due if to_utc(fire) - owed >= _SAME_FIRE]
+        total -= len(due) - len(later)
+        if owed <= until:
+            later.insert(0, owed)
+            total += 1
+        due = later[-catchup_limit:]
 
     next_future = trigger.next_fire_time(
         after=now, anchor=anchor, last_fire=effective_last_run
@@ -82,6 +112,11 @@ def resolve_misfires(
 
     if not due:
         return MisfireDecision(fire_times=[], next_after=next_future)
+
+    if catch_up:
+        return MisfireDecision(
+            fire_times=due, next_after=next_future, skipped_count=total - len(due)
+        )
 
     last_due = due[-1]
     lateness = (now - to_utc(last_due)).total_seconds()
@@ -100,40 +135,36 @@ def resolve_misfires(
         return MisfireDecision(
             fire_times=[now], next_after=next_future, skipped_count=max(0, len(due) - 1)
         )
-    if policy is MisfirePolicy.FIRE_LATEST:
-        return MisfireDecision(
-            fire_times=[last_due], next_after=next_future, skipped_count=max(0, len(due) - 1)
-        )
-    # FIRE_ALL — already bounded to the latest ``catchup_limit`` fires.
-    return MisfireDecision(
-        fire_times=due,
-        next_after=next_future,
-        skipped_count=0,
+    return MisfireDecision(  # FIRE_LATEST
+        fire_times=[last_due], next_after=next_future, skipped_count=max(0, len(due) - 1)
     )
 
 
 def _scan_due(
     trigger: Any,
-    last_run: datetime | None,
+    since: datetime | None,
     now: datetime,
     anchor: datetime | None,
     *,
     limit: int,
-) -> list[datetime]:
-    """Collect due fires in ``(last_run, now]``, keeping the latest *limit*."""
-    start = last_run or (now - timedelta(seconds=1.0))
+    last_fire: datetime | None,
+) -> tuple[list[datetime], int]:
+    """The latest *limit* due fires in ``(since, now]`` and how many there were."""
+    start = since or (now - timedelta(seconds=1.0))
     fires: list[datetime] = []
+    total = 0
     cursor = start
     for _ in range(_MAX_SCAN):
-        nxt = trigger.next_fire_time(after=cursor, anchor=anchor, last_fire=last_run)
+        nxt = trigger.next_fire_time(after=cursor, anchor=anchor, last_fire=last_fire)
         if nxt is None:
             break
         nxt_utc = to_utc(nxt)
         if nxt_utc > now:
             break
         fires.append(nxt)
+        total += 1
         cursor = nxt
         if len(fires) > limit * 4 and len(fires) > 1000:
             # very long downtime: keep only the most recent `limit` candidates
             fires = fires[-limit:]
-    return fires[-limit:] if len(fires) > limit else fires
+    return fires[-limit:], total

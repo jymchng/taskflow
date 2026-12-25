@@ -83,7 +83,8 @@ changelog:
   [benchmarks.md](benchmarks.md) and are machine-dependent.
 - **Web and tooling** (post-0.3.0, changelog "Unreleased") — due-schedule
   min-heap index, pluggable poison signatures, scheduler introspection,
-  `taskflow remote cancel`, and the web console Vitest harness.
+  `taskflow remote cancel`, the web console Vitest harness, and the console's
+  read-only workflow list and step graph.
 
 ## Open items
 
@@ -103,10 +104,10 @@ against the protocols and conformance suites (see
   to a running workflow (`WorkflowHandle.add_step`), DAG-validated and
   persisted. Editing or removing existing steps is not supported; declarative
   graphs are preserved and inspectable.
-- **Workflow visualizer UI.** The web console covers the dashboard, schedules,
-  runs and settings; a graphical workflow DAG view is still open.
-  `workflow_graph()` (JSON) and the CLI's ASCII rendering provide the data
-  layer.
+- **Workflow visualizer UI (read-only).** The web console lists workflow
+  executions and draws each one's step graph with live statuses. Starting,
+  cancelling, retrying, resuming or editing a workflow from the console is
+  still open; use the Python API or CLI.
 - **Distributed circuit-breaker state.** Not implemented; breakers are
   process-local by design, with a pluggable state core
   ([ADR 0007](adr/0007-circuit-breakers-process-local.md)).

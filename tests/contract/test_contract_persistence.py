@@ -1,6 +1,7 @@
 """Contract suite for PersistenceBackend + CoordinationBackend + ResultStore."""
 
 import asyncio
+import dataclasses
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -11,15 +12,18 @@ from tests.contract.services import (
     require_postgres,
     reset_postgres,
 )
+from tests.fixtures.typed_args import TYPED_VALUES, describe
 
 from taskflow.core.invocation import TaskInvocation
-from taskflow.core.states import ExecutionStatus, TaskState
+from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
 from taskflow.persistence.models import (
     DeadLetterRecord,
+    ExecutionClaim,
     ExecutionRecord,
     ScheduleRecord,
     WorkerRecord,
 )
+from taskflow.persistence.protocols import InvocationFilter
 from taskflow.results.protocols import ResultRecord
 
 STACK_BACKENDS = [
@@ -122,6 +126,60 @@ async def test_invocation_roundtrip(stack):
     assert loaded.tags == ("alpha",)
 
 
+@pytest.mark.parametrize("write", ["save", "idempotent"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_invocation_arguments_keep_their_types(stack, write):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    args = tuple(TYPED_VALUES.values())
+    invocation = make_invocation("typed").copy_with(args=args, kwargs=dict(TYPED_VALUES))
+    if write == "save":
+        await persistence.save_invocation(invocation)
+    else:
+        assert await persistence.insert_idempotent_invocation(
+            invocation, key="k", expires_at=datetime.now(tz=UTC) + timedelta(hours=1)
+        ) is None
+
+    loaded = await persistence.get_invocation("typed")
+    assert describe(loaded.args) == describe(args)
+    assert describe(loaded.kwargs) == describe(TYPED_VALUES)
+
+    # A state change and a second save of the loaded record keep them too.
+    changed = await persistence.transition_invocation(
+        "typed", to_status=TaskState.RUNNING, expected_from=frozenset({TaskState.QUEUED})
+    )
+    await persistence.save_invocation(changed)
+    loaded = await persistence.get_invocation("typed")
+    assert describe(loaded.args) == describe(args)
+    assert describe(loaded.kwargs) == describe(TYPED_VALUES)
+
+    await persistence.save_invocation(loaded.copy_with(args=(), kwargs={"x": "plain"}))
+    loaded = await persistence.get_invocation("typed")
+    assert (loaded.args, loaded.kwargs) == ((), {"x": "plain"})
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_schedule_arguments_keep_their_types(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    record = _due_schedule("typed", now - timedelta(seconds=1))
+    record.args = tuple(TYPED_VALUES.values())
+    record.kwargs = dict(TYPED_VALUES)
+    await persistence.save_schedule(record)
+
+    loaded = await persistence.get_schedule("typed")
+    listed = (await persistence.list_schedules()).items[0]
+    claimed = (
+        await persistence.claim_due_schedules(
+            now=now, scheduler_id="sched-a", lease_seconds=60, limit=5
+        )
+    )[0]
+    for found in (loaded, listed, claimed):
+        assert describe(found.args) == describe(tuple(TYPED_VALUES.values()))
+        assert describe(found.kwargs) == describe(TYPED_VALUES)
+
+
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_cas_transitions(stack):
     persistence, _results, _coord = stack
@@ -220,14 +278,139 @@ async def test_expired_schedule_claim_is_stealable(stack):
     await persistence.save_schedule(record)
     await persistence.claim_due_schedules(now=now, scheduler_id="dead-sched", lease_seconds=0.2, limit=5)
     await persistence.save_schedule(await persistence.get_schedule("s2"))  # persist lock state
-    import asyncio
-
     await asyncio.sleep(0.3)
     reclaimed = await persistence.claim_due_schedules(
         now=datetime.now(tz=UTC), scheduler_id="live-sched", lease_seconds=60, limit=5
     )
     assert len(reclaimed) == 1
     assert reclaimed[0].locked_by == "live-sched"
+
+
+def _due_schedule(schedule_id: str, due: datetime) -> ScheduleRecord:
+    return ScheduleRecord(
+        id=schedule_id, task_name="demo.task",
+        trigger={"type": "interval", "every": 10},
+        next_run_at=due,
+    )
+
+
+@pytest.mark.parametrize("blocked_by", ["paused", "disabled", "completed", "locked"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_unclaimable_schedules_do_not_starve_due_ones(stack, blocked_by):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    for index in range(5):
+        await persistence.save_schedule(_due_schedule(f"old-{index}", now - timedelta(hours=1)))
+    if blocked_by in ("completed", "locked"):
+        claimed = await persistence.claim_due_schedules(
+            now=now, scheduler_id="sched-a", lease_seconds=60, limit=5
+        )
+        assert len(claimed) == 5
+    for index in range(5):
+        if blocked_by == "completed":
+            assert await persistence.release_schedule_claim(
+                f"old-{index}", scheduler_id="sched-a", next_run_at=now - timedelta(minutes=30),
+                run_count=1, last_run_at=now, status=ScheduleStatus.COMPLETED,
+            )
+        elif blocked_by != "locked":
+            assert await persistence.update_schedule_status(
+                f"old-{index}", ScheduleStatus(blocked_by)
+            )
+    await persistence.save_schedule(_due_schedule("live", now - timedelta(seconds=1)))
+
+    claimed = await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-b", lease_seconds=60, limit=3
+    )
+    assert [record.id for record in claimed] == ["live"]
+
+
+@pytest.mark.parametrize("resume_with", ["status", "save"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_resumed_schedule_is_claimable_again(stack, resume_with):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    await persistence.save_schedule(_due_schedule("s", now - timedelta(seconds=5)))
+    await persistence.update_schedule_status("s", ScheduleStatus.PAUSED)
+    assert await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-a", lease_seconds=60, limit=5
+    ) == []
+
+    if resume_with == "status":
+        await persistence.update_schedule_status("s", ScheduleStatus.ACTIVE)
+    else:
+        record = await persistence.get_schedule("s")
+        record.status = ScheduleStatus.ACTIVE
+        await persistence.save_schedule(record)
+    claimed = await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-a", lease_seconds=60, limit=5
+    )
+    assert [record.id for record in claimed] == ["s"]
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_stale_release_after_pause_and_resume_is_rejected(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    await persistence.save_schedule(_due_schedule("s", now - timedelta(seconds=5)))
+    [claimed] = await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-a", lease_seconds=1.0, limit=5
+    )
+    await persistence.update_schedule_status("s", ScheduleStatus.PAUSED)
+    await persistence.update_schedule_status("s", ScheduleStatus.ACTIVE)
+    assert not await persistence.release_schedule_claim(
+        "s", scheduler_id="sched-a", next_run_at=now + timedelta(hours=1), run_count=1,
+        last_run_at=now, expected_revision=claimed.revision,
+    )
+    # Still leased, so not claimable; lease expiry then recovers it.
+    assert await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-b", lease_seconds=60, limit=5
+    ) == []
+    await asyncio.sleep(1.1)
+    recovered = await persistence.claim_due_schedules(
+        now=datetime.now(tz=UTC), scheduler_id="sched-b", lease_seconds=60, limit=5
+    )
+    assert [record.id for record in recovered] == ["s"]
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_polluted_due_set_drains_in_bounded_steps(stack, monkeypatch):
+    """Entries left by older releases are dropped without manual repair."""
+    from taskflow.backends import redis as redis_backend
+
+    monkeypatch.setattr(redis_backend, "_CLAIM_SCAN_BUDGET", 10, raising=False)
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    due_key = persistence.key("sch", "due")
+    for index in range(30):
+        record = _due_schedule(f"old-{index}", now - timedelta(hours=1))
+        record.status = ScheduleStatus.COMPLETED
+        await persistence.save_schedule(record)
+        await persistence.client.zadd(due_key, {record.id: record.next_run_at.timestamp()})
+    await persistence.client.zadd(due_key, {"deleted": 1.0})
+    await persistence.save_schedule(_due_schedule("live", now - timedelta(seconds=1)))
+
+    removed_per_call = []
+    original = persistence._eval
+
+    async def counting_eval(script, *args):
+        before = await persistence.client.zcard(due_key)
+        result = await original(script, *args)
+        removed_per_call.append(before - await persistence.client.zcard(due_key))
+        return result
+
+    monkeypatch.setattr(persistence, "_eval", counting_eval)
+    claimed = await persistence.claim_due_schedules(
+        now=now, scheduler_id="sched-a", lease_seconds=60, limit=2
+    )
+    assert [record.id for record in claimed] == ["live"]
+    assert await persistence.client.zrange(due_key, 0, -1) == ["live"]
+    assert removed_per_call == [12, 12, 7]  # at most budget + limit per script call
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
@@ -244,6 +427,90 @@ async def test_idempotency_dedup(stack):
     )
     assert duplicate is not None and duplicate.id == "idem-1"  # deduplicated
     assert await persistence.get_invocation("idem-2") is None
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_expired_idempotency_key_is_reserved_again(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    assert await persistence.insert_idempotent_invocation(
+        make_invocation("idem-old"), key="k", expires_at=now + timedelta(seconds=1)
+    ) is None
+    await asyncio.sleep(1.2)
+    assert await persistence.get_idempotent_invocation("k") is None
+
+    # No cleanup ran in between: the expired entry itself must be replaced.
+    later = datetime.now(tz=UTC) + timedelta(minutes=5)
+    assert await persistence.insert_idempotent_invocation(
+        make_invocation("idem-new"), key="k", expires_at=later
+    ) is None
+    assert (await persistence.get_invocation("idem-new")) is not None
+    assert (await persistence.get_idempotent_invocation("k")).id == "idem-new"
+    duplicate = await persistence.insert_idempotent_invocation(
+        make_invocation("idem-dup"), key="k", expires_at=later
+    )
+    assert duplicate is not None and duplicate.id == "idem-new"
+    assert await persistence.get_invocation("idem-dup") is None
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["new-key", "expired-key"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_concurrent_idempotent_inserts_have_one_winner(stack, expired):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    keys = [f"k{index}" for index in range(5)]
+    if expired:
+        for key in keys:
+            await persistence.insert_idempotent_invocation(
+                make_invocation(f"old-{key}"), key=key,
+                expires_at=datetime.now(tz=UTC) + timedelta(seconds=1),
+            )
+        await asyncio.sleep(1.2)
+    expires_at = datetime.now(tz=UTC) + timedelta(minutes=5)
+
+    async def reserve(key: str, caller: int):
+        invocation = make_invocation(f"{key}-caller-{caller}")
+        existing = await persistence.insert_idempotent_invocation(
+            invocation, key=key, expires_at=expires_at
+        )
+        return key, invocation.id, existing.id if existing is not None else None
+
+    outcomes = await asyncio.gather(*(reserve(key, n) for key in keys for n in range(4)))
+    for key in keys:
+        mine = [(own, existing) for k, own, existing in outcomes if k == key]
+        winners = [own for own, existing in mine if existing is None]
+        assert len(winners) == 1
+        assert {existing for _own, existing in mine if existing is not None} == {winners[0]}
+        assert (await persistence.get_idempotent_invocation(key)).id == winners[0]
+        for own, existing in mine:
+            assert (await persistence.get_invocation(own) is None) == (existing is not None)
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_reservation_and_record_are_written_together(stack, monkeypatch):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    save = persistence.save_invocation
+
+    async def slow_save(invocation, **kwargs):
+        await asyncio.sleep(0.2)
+        await save(invocation, **kwargs)
+
+    # A slow separate save would leave a reserved key without its record.
+    monkeypatch.setattr(persistence, "save_invocation", slow_save)
+    expires_at = datetime.now(tz=UTC) + timedelta(minutes=5)
+    results = await asyncio.gather(*(
+        persistence.insert_idempotent_invocation(
+            make_invocation(f"caller-{n}"), key="k", expires_at=expires_at
+        )
+        for n in range(2)
+    ))
+    assert sum(existing is None for existing in results) == 1
+    listed = await persistence.list_invocations(InvocationFilter(status=TaskState.QUEUED))
+    assert listed.total == 1
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
@@ -386,6 +653,35 @@ async def test_workflow_is_listed_under_its_current_status_only(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_list_returns_documents(stack):
+    """Listed items are the plain documents ``get_workflow_state`` returns."""
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    documents = {
+        workflow_id: {
+            "id": workflow_id,
+            "definition": {"name": "flow", "version": 1, "steps": []},
+            "state": {"steps": {"a": {"status": "succeeded"}}},
+            "status": status,
+        }
+        for workflow_id, status in (("wf1", "running"), ("wf2", "completed"))
+    }
+    for workflow_id, document in documents.items():
+        await persistence.save_workflow_state(workflow_id, document)
+        document["revision"] = 1  # added by the first save
+
+    page = await persistence.list_workflows()
+    assert page.total == 2
+    assert [type(item) for item in page.items] == [dict, dict]
+    assert {item["id"]: item for item in page.items} == documents
+    for item in page.items:
+        assert item == await persistence.get_workflow_state(item["id"])
+
+    filtered = await persistence.list_workflows(status="completed")
+    assert (filtered.total, list(filtered.items)) == (1, [documents["wf2"]])
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_result_store(stack):
     _persistence, results, _coord = stack
     await results.connect()
@@ -399,6 +695,67 @@ async def test_result_store(stack):
     assert loaded is not None and loaded.payload == b'{"value": 42}'
     await results.delete_result("r1")
     assert await results.get_result("r1") is None
+
+
+@pytest.mark.parametrize("expires", [True, False], ids=["expiring", "permanent"])
+@pytest.mark.parametrize("result_type", ["return", "exception", "cancelled", "timeout"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_result_record_round_trips_every_field(stack, result_type, expires):
+    _persistence, results, _coord = stack
+    await results.connect()
+    now = datetime.now(tz=UTC)
+    expected = ResultRecord(
+        invocation_id="r1",
+        payload=b'\x00\xff"binary"',
+        format="custom-format",
+        result_type=result_type,
+        created_at=now - timedelta(seconds=5),
+        expires_at=now + timedelta(seconds=60) if expires else None,
+    )
+    await results.save_result(dataclasses.replace(expected))
+    loaded = await results.get_result("r1")
+    assert loaded is not None
+    for field in dataclasses.fields(ResultRecord):
+        want, got = getattr(expected, field.name), getattr(loaded, field.name)
+        if isinstance(want, datetime):
+            # Backends store epoch floats; allow for their rounding.
+            assert abs(got - want) < timedelta(milliseconds=1), field.name
+        else:
+            assert got == want, field.name
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_reads_results_of_older_versions(stack):
+    _persistence, results, _coord = stack
+    await results.connect()
+    # Exactly what earlier versions wrote: JSON-encoded values, no expires_at.
+    await results.client.hset(results.key("res", "old"), mapping={
+        "payload": '"NDI="', "format": '"json"', "result_type": '"return"',
+        "created_at": "1766634300.25",
+    })
+    loaded = await results.get_result("old")
+    assert loaded == ResultRecord(
+        invocation_id="old", payload=b"42", format="json", result_type="return",
+        created_at=datetime.fromtimestamp(1766634300.25, tz=UTC), expires_at=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_result_ttl_follows_the_latest_record(stack):
+    _persistence, results, _coord = stack
+    await results.connect()
+    record = ResultRecord(
+        invocation_id="r", payload=b"1", format="json", result_type="return",
+        expires_at=datetime.now(tz=UTC) + timedelta(seconds=60),
+    )
+    await results.save_result(record)
+    assert 0 < await results.client.ttl(results.key("res", "r")) <= 61
+    await results.save_result(dataclasses.replace(record, expires_at=None))
+    assert await results.client.ttl(results.key("res", "r")) == -1
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
@@ -427,8 +784,6 @@ async def test_coordination_lock_expiry_steal(stack):
     await coordination.connect()
     now = await coordination.now()
     await coordination.acquire_lock("exp", owner="a", ttl=0.2, now=now)
-    import asyncio
-
     await asyncio.sleep(0.3)
     stolen = await coordination.acquire_lock("exp", owner="b", ttl=5.0, now=await coordination.now())
     assert stolen is not None
@@ -466,3 +821,237 @@ async def test_coordination_lease_sets(stack):
     assert await coordination.lease_set_has("conc", "e1", now=now)
     await coordination.lease_set_remove("conc", "e1")
     assert await coordination.lease_set_count("conc", now=now) == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_sliding_window_counts_are_isolated_per_key(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    for expected in (1, 2, 3):
+        assert await coordination.record_and_count(
+            "slow", window=60, now=await coordination.now()
+        ) == expected
+    await asyncio.sleep(0.1)
+    # A short window on another key must only prune that key's events.
+    assert await coordination.record_and_count(
+        "fast", window=0.05, now=await coordination.now()
+    ) == 1
+    assert await coordination.record_and_count(
+        "slow", window=60, now=await coordination.now()
+    ) == 4
+    await asyncio.sleep(0.1)
+    assert await coordination.record_and_count(
+        "fast", window=0.05, now=await coordination.now()
+    ) == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_cleanup_keeps_events_inside_windows_over_an_hour(stack):
+    persistence, _results, coordination = stack
+    await persistence.connect()
+    await coordination.connect()
+    now = await coordination.now()
+    await coordination.record_and_count("daily", window=86_400, now=now)
+    for backend in (persistence, coordination):
+        await backend.cleanup(now=now + timedelta(hours=2))
+    assert await coordination.record_and_count(
+        "daily", window=86_400, now=await coordination.now()
+    ) == 2
+
+
+async def _rate_event_names(coordination) -> list[str]:
+    if hasattr(coordination, "_db"):
+        rows = coordination._db.query("SELECT name FROM rate_events ORDER BY name")
+    else:
+        rows = await coordination._fetchall("SELECT name FROM tf_rate_events ORDER BY name")
+    return [row["name"] for row in rows]
+
+
+SQL_BACKENDS = ["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)]
+
+
+@pytest.mark.parametrize("stack", SQL_BACKENDS, indirect=True)
+async def test_cleanup_removes_rate_events_once_their_window_passed(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    now = await coordination.now()
+    await coordination.record_and_count("minute", window=60, now=now)
+    await coordination.record_and_count("daily", window=86_400, now=now)
+    await coordination.cleanup(now=now + timedelta(minutes=2))
+    assert await _rate_event_names(coordination) == ["daily"]
+    await coordination.cleanup(now=now + timedelta(days=2))
+    assert await _rate_event_names(coordination) == []
+
+
+@pytest.mark.parametrize("stack", SQL_BACKENDS, indirect=True)
+async def test_rate_events_table_from_older_schema_is_upgraded(stack, tmp_path):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    now = (await coordination.now()).timestamp()
+    if hasattr(coordination, "_db"):
+        from taskflow.backends.sqlite import SQLiteCoordination
+
+        db = coordination._db
+        db.execute("DROP TABLE rate_events")
+        db.execute("CREATE TABLE rate_events (name TEXT NOT NULL, ts REAL NOT NULL)")
+        db.execute("INSERT INTO rate_events (name, ts) VALUES ('old', ?), ('stale', ?)", (now, now - 7200))
+        db.execute("PRAGMA user_version = 2")
+        await coordination.close()
+        coordination = SQLiteCoordination(tmp_path / "contract.sqlite3")
+    else:
+        await coordination._execute("ALTER TABLE tf_rate_events DROP COLUMN IF EXISTS expires")
+        await coordination._execute(
+            "INSERT INTO tf_rate_events (name, ts) VALUES ('old', %s), ('stale', %s)", (now, now - 7200)
+        )
+        await coordination.connect()
+    await coordination.cleanup(now=await coordination.now())
+    assert await _rate_event_names(coordination) == ["old"]
+    assert await coordination.record_and_count("old", window=60, now=await coordination.now()) == 2
+    await coordination.close()
+
+
+async def _running_execution(persistence, *, expires_in: float, fence: int = 7) -> None:
+    now = datetime.now(tz=UTC)
+    await persistence.save_invocation(
+        TaskInvocation(
+            id="inv-lease", task_name="t", queue="q", status=TaskState.RUNNING, created_at=now
+        )
+    )
+    await persistence.start_execution(
+        ExecutionRecord(
+            id="exe-lease",
+            invocation_id="inv-lease",
+            attempt=1,
+            worker_id="w",
+            started_at=now,
+            fence=fence,
+            lease_expires_at=now + timedelta(seconds=expires_in),
+        )
+    )
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_renewed_execution_lease_survives_recovery(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=-5)
+
+    assert await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)
+
+    assert await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0) == []
+    record = await persistence.get_invocation("inv-lease")
+    assert record.status is TaskState.RUNNING
+    execution = (await persistence.get_execution_history("inv-lease")).items[0]
+    remaining = (execution.lease_expires_at - datetime.now(tz=UTC)).total_seconds()
+    assert 30 < remaining < 90
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_execution_lease_renewal_is_refused_without_ownership(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=-5)
+
+    assert not await persistence.renew_execution_lease("missing", fence=7, lease_seconds=60)
+    assert not await persistence.renew_execution_lease("exe-lease", fence=6, lease_seconds=60)
+    # Neither refusal extended the lease: recovery still takes the claim.
+    lost = await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0)
+    assert [item.id for item in lost] == ["exe-lease"]
+    # Once lost, the right fence no longer helps.
+    assert not await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)
+    execution = (await persistence.get_execution_history("inv-lease")).items[0]
+    assert execution.status is ExecutionStatus.LOST
+
+
+async def test_redis_recovery_does_not_expire_a_lease_renewed_meanwhile(monkeypatch):
+    """Recovery reads, then marks: a renewal in between must win."""
+    from taskflow.backends.redis import RedisPersistence
+
+    client = fake_redis_client()
+    persistence = RedisPersistence(client=client)
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=-5)
+    read = client.hgetall
+
+    async def renewed_after_read(key):
+        mapping = await read(key)
+        assert await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)
+        return mapping
+
+    monkeypatch.setattr(client, "hgetall", renewed_after_read)
+    assert await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0) == []
+    monkeypatch.undo()
+    assert (await persistence.get_invocation("inv-lease")).status is TaskState.RUNNING
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_owned_transition_requires_the_running_execution(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    assert persistence.capabilities().fenced_transitions
+    await _running_execution(persistence, expires_in=-5)
+
+    async def succeed(execution_id: str, fence: int):
+        return await persistence.transition_invocation(
+            "inv-lease",
+            to_status=TaskState.SUCCEEDED,
+            expected_from=frozenset({TaskState.RUNNING, TaskState.QUEUED}),
+            owner=ExecutionClaim(execution_id, fence),
+        )
+
+    assert await succeed("missing", 7) is None
+    assert await succeed("exe-lease", 6) is None
+    assert (await persistence.get_invocation("inv-lease")).status is TaskState.RUNNING
+    # Recovery ends the claim even though the status is still an expected one.
+    await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0)
+    assert await succeed("exe-lease", 7) is None
+    assert (await persistence.get_invocation("inv-lease")).status is TaskState.QUEUED
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_owned_transition_succeeds_for_the_owner(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=60)
+    owner = ExecutionClaim("exe-lease", 7)
+    wrong_state = await persistence.transition_invocation(
+        "inv-lease",
+        to_status=TaskState.SUCCEEDED,
+        expected_from=frozenset({TaskState.CLAIMED}),
+        owner=owner,
+    )
+    assert wrong_state is None
+    updated = await persistence.transition_invocation(
+        "inv-lease",
+        to_status=TaskState.SUCCEEDED,
+        expected_from=frozenset({TaskState.RUNNING}),
+        owner=owner,
+    )
+    assert updated is not None and updated.status is TaskState.SUCCEEDED
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_starting_an_execution_ends_earlier_claims(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=60)
+
+    def successor(number: int) -> ExecutionRecord:
+        now = datetime.now(tz=UTC)
+        return ExecutionRecord(
+            id=f"exe-{number}",
+            invocation_id="inv-lease",
+            attempt=1,
+            started_at=now,
+            fence=number,
+            lease_expires_at=now + timedelta(seconds=60),
+        )
+
+    await asyncio.gather(*(persistence.start_execution(successor(n)) for n in range(10, 18)))
+
+    history = (await persistence.get_execution_history("inv-lease")).items
+    assert len(history) == 9
+    running = [item for item in history if item.status is ExecutionStatus.RUNNING]
+    assert len(running) == 1 and running[0].id != "exe-lease"
+    assert {item.status for item in history if item is not running[0]} == {ExecutionStatus.LOST}
+    assert not await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)

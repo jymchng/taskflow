@@ -13,11 +13,16 @@ __all__ = ["HeartbeatManager"]
 
 
 class HeartbeatManager:
-    """Periodically heartbeats the worker and renews message leases.
+    """Periodically heartbeats the worker and renews the leases it holds.
 
-    If a heartbeat or lease renewal fails, all running execution contexts are
-    marked cancelled: the worker assumes it lost ownership (crash of another
-    component, network partition) and stops committing results.
+    Each in-flight attempt holds two leases: one on its execution record and
+    one on its queue message. Both are renewed together, because recovery
+    requeues an invocation as soon as the record's lease expires.
+
+    If a renewal fails, that attempt's context is marked cancelled: the worker
+    assumes it lost ownership (crash of another component, network partition).
+    When the backend refuses the record's fence, ownership is certainly gone
+    and neither lease is renewed again.
     """
 
     def __init__(
@@ -35,11 +40,12 @@ class HeartbeatManager:
         self._interval = max(1.0, interval)
         self._events = events
         self._task: asyncio.Task[None] | None = None
-        self._active: dict[str, tuple[Any, Any, float]] = {}  # message_id -> (claimed, context, lease_seconds)
+        # message_id -> (claimed, context, lease_seconds, execution_id)
+        self._active: dict[str, tuple[Any, Any, float, str]] = {}
         self._failures = 0
 
-    def track(self, claimed: Any, context: Any, *, lease_seconds: float) -> None:
-        self._active[claimed.message.id] = (claimed, context, lease_seconds)
+    def track(self, claimed: Any, context: Any, *, lease_seconds: float, execution_id: str) -> None:
+        self._active[claimed.message.id] = (claimed, context, lease_seconds, execution_id)
 
     def untrack(self, message_id: str) -> None:
         self._active.pop(message_id, None)
@@ -72,17 +78,34 @@ class HeartbeatManager:
             await self._renew_leases()
 
     async def _renew_leases(self) -> None:
-        for message_id, (claimed, context, lease_seconds) in list(self._active.items()):
+        for message_id, entry in list(self._active.items()):
+            claimed, context, lease_seconds, execution_id = entry
             try:
-                await self._queue.renew_lease(claimed, lease_seconds=lease_seconds)
+                owned = await self._renew_execution(claimed, execution_id, lease_seconds)
+                if message_id not in self._active:
+                    continue  # finished while renewing: nothing left to hold
+                if owned:
+                    await self._queue.renew_lease(claimed, lease_seconds=lease_seconds)
+                    continue
+                logger.warning(
+                    "execution %s is no longer owned by this worker; cancelling local execution",
+                    execution_id,
+                )
+                self.untrack(message_id)
             except Exception as exc:
                 logger.warning(
                     "lease renewal failed for message %s: %r; cancelling local execution",
                     message_id,
                     exc,
                 )
-                self._failures += 1
-                context.request_cancellation()
+            self._failures += 1
+            context.request_cancellation()
+
+    async def _renew_execution(self, claimed: Any, execution_id: str, lease_seconds: float) -> bool:
+        renew = getattr(self._persistence, "renew_execution_lease", None)
+        if renew is None:  # third-party backend predating record renewal
+            return True
+        return bool(await renew(execution_id, fence=claimed.lease.fence, lease_seconds=lease_seconds))
 
     async def _now(self) -> Any:
         from taskflow._utils import utcnow

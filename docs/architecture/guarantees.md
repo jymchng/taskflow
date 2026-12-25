@@ -12,13 +12,15 @@ acks a message only after:
 1. the invocation record reached a terminal (or `RETRYING`) state via an
    atomic compare-and-set, **and**
 2. the result record is durably persisted, **and**
-3. the execution record is finalized (fence-checked).
+3. the execution record is finalized (fence-checked). It stays running until
+   then, so an attempt that dies earlier is still found by recovery.
 
 Crash windows and their consequences:
 
 | Crash between | Consequence | Recovery |
 |---|---|---|
 | claim and record-CAS | message stays in-flight | queue lease expiry → redelivery |
+| start and finish of the task body | record stays RUNNING, message in-flight | message is redelivered but deferred until recovery returns the record to QUEUED, then claimed and executed again |
 | record-CAS and result persist | result missing, record terminal | redelivery claim finds terminal record → acked without executing |
 | result persist and ack | result persisted, message redelivered | same as above; no re-execution |
 
@@ -41,20 +43,48 @@ per-queue INCR (Redis). Claim sequence:
 3. worker B claims (fence=6);
 4. A finishes and attempts to finalize.
 
-A's finalization path does `transition_invocation(..., expected_from=
-{CLAIMED, RUNNING})` — but the record is now CLAIMED by B (or QUEUED) — the
-CAS fails, A raises `LeaseLostError` and **never acks or writes results**.
-Additionally `complete_execution` is rejected when the supplied fence does not
-match the attempt record's fence. Result: stale owners cannot corrupt state;
-B's result is authoritative.
+Status alone cannot tell A from B, because B's claim is also `CLAIMED` or
+`RUNNING`. Every transition a worker makes after its claim therefore carries an
+`ExecutionClaim` (its execution id and fence), and the backend checks in the
+same atomic operation that this execution is still running. A's execution
+stopped running when recovery marked it `LOST`, or when B's execution started:
+starting one ends every earlier running execution of the invocation. A's
+compare-and-set fails, A raises `LeaseLostError` and **never acks, requeues or
+writes results**. B's result is authoritative. This covers success, failure,
+retry, timeout, cancellation, starting the task body, and handing a task back
+while draining; it is verified by
+`test_stale_owner_cannot_settle_the_new_owners_claim`.
+
+What fencing does not cover:
+
+- **Side effects of A's task body.** It may have run to completion.
+- **Events and failure hooks.** A stale attempt that timed out still emits
+  `TaskTimedOut` and runs `on_timeout` before its outcome is refused.
+- **Backends without the `fenced_transitions` capability.** The worker logs a
+  warning when it is created and compares only the status, so a stale owner can
+  still overwrite the new owner's outcome. All built-in backends declare it.
+- **Rolling upgrades from a version without fencing.** Stored records keep
+  their format and need no migration, and claims made by the previous version
+  finish or are recovered normally. Workers of the previous version are not
+  fenced, though: until the last one has stopped, a stale one can still
+  overwrite a newer claim.
 
 ## Leases and heartbeats
 
 - Queue claims carry a visibility lease (`lease_seconds`, default 300s).
-- Workers renew leases of in-flight messages every `heartbeat_interval`
-  (default 30s) alongside worker heartbeats.
-- Lease renewal failure (lost connectivity, expired lease) marks the execution
-  context cancelled so the task stops committing work it no longer owns.
+- The execution record carries a lease of the same length. Recovery requeues
+  an invocation when this one expires.
+- Workers renew both leases of every in-flight task each `heartbeat_interval`
+  (default 30s), so a task may run for longer than `lease_seconds`. Keep
+  `heartbeat_interval` well below `lease_seconds`: a lease that expires between
+  two heartbeats is treated as a crash.
+- The record lease is renewed by one atomic operation that requires the attempt
+  to be running under the worker's own fence. If it is refused, the worker has
+  lost ownership: it cancels the context and stops renewing the message too.
+- Any other renewal failure (lost connectivity, expired message lease) also
+  marks the execution context cancelled so the task can stop early.
+- A third-party persistence backend without `renew_execution_lease` keeps the
+  old behaviour: tasks longer than `lease_seconds` are requeued while running.
 - Recovery (`queue.recover_expired` + `persistence.requeue_expired_claims`)
   runs on every engine tick (default every 5s).
 
@@ -64,6 +94,25 @@ Redelivery of a message whose invocation is already terminal is detected by
 the claim CAS (status no longer in `{QUEUED, CLAIMED}`) and acked without
 executing. Verified by `test_duplicate_delivery_is_executed_once`.
 
+A message whose invocation is still `RUNNING` is **never acked and never used
+to take the invocation over**. The worker cannot tell a crashed owner from a
+live one, so it returns the message to the queue with a delay (half its
+`lease_seconds`, at most 5 seconds) and counts it as `deferred`. Two things
+move a record from `RUNNING` back to `QUEUED`, each atomically: recovery, once
+the attempt's recorded lease has expired, and a draining worker handing back
+its own task. After a crash the task therefore restarts within about the
+remaining lease plus one recovery interval plus one deferral delay. Verified on
+memory and SQLite by `tests/reliability/test_running_redelivery.py`.
+
+## Draining
+
+An attempt that outlives `drain_grace` is cancelled, and the worker waits up to
+5 seconds for it to unwind. It then returns the record to `QUEUED`, marks the
+attempt `ABANDONED` and requeues the message, in that order, so another worker
+can start the task immediately. Async code that suppresses cancellation for
+longer, and thread or process code (which cannot be terminated), may still be
+running when the task starts elsewhere.
+
 ## Concurrent scheduling
 
 Schedule claims are atomic per schedule: SQLite/PostgreSQL use
@@ -71,6 +120,10 @@ transactions with row locking; Redis uses Lua read-check-write. Two engines
 evaluating the same due schedule produce exactly one dispatch per fire —
 verified by `test_two_schedulers_do_not_double_fire` (two schedulers, one
 SQLite file).
+
+A `fire_all` backlog is dispatched under one such claim, verified by
+`test_backlog_is_dispatched_once_by_two_schedulers`. If the scheduler crashes
+part-way, or the claim lease expires first, fires can be dispatched again.
 
 ## Clock drift
 
@@ -96,6 +149,9 @@ happens before the original message is acked.
   *abandoned*, not killed. Python cannot safely terminate arbitrary sync code,
   and taskflow does not pretend otherwise. Long tasks should poll
   `context.is_cancelled()` for cooperative shutdown.
+- **Process task whose child dies**: that attempt fails and follows the retry
+  policy; process tasks in other children are not affected. The task may have
+  done part of its work before the child died, so it should be idempotent.
 
 ## Cancellation
 

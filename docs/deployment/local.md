@@ -37,9 +37,11 @@ taskflow --config taskflow.toml backend health
 
 ## Environment variables
 
-Any scalar `SchedulerConfig` field can be overridden:
+Any scalar `SchedulerConfig` field, and any worker setting as
+`TASKFLOW_WORKER_<SETTING>`, can be overridden:
 `TASKFLOW_DEFAULT_QUEUE=reports TASKFLOW_WORKER_CONCURRENCY=8 taskflow worker start ...`
-(config file < env < explicit code, see docs/architecture — configuration precedence).
+(built-in default < config file < environment < command flag; see
+[cli.md](../cli.md)).
 
 ## Reload loop tips
 

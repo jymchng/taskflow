@@ -12,7 +12,8 @@ PENDING ──→ SCHEDULED ──→ QUEUED ──→ CLAIMED ──→ RUNNING
    │             │            │          │            ├─→ RETRYING ──→ QUEUED
    │             │            │          │            ├─→ FAILED      (next attempt)
    │             │            │          │            ├─→ TIMED_OUT
-   │             │            │          │            └─→ CANCELLED
+   │             │            │          │            ├─→ CANCELLED
+   │             │            │          │            └─→ QUEUED (handed back / recovered)
    │             │            │          ├─→ QUEUED (released / recovered)
    │             │            │          └─→ FAILED (claim-time failure)
    └─────────────┴────────────┴──────────────→ CANCELLED
@@ -28,12 +29,16 @@ Mapping to code:
 | PENDING→SCHEDULED | `schedule_once` / `enqueue_at` | direct persist |
 | SCHEDULED→QUEUED | engine fires a pre-created invocation | persist copy |
 | QUEUED→CLAIMED | worker claim | **CAS** expected `{QUEUED, CLAIMED}` |
-| CLAIMED→RUNNING | worker before execution | CAS expected `{CLAIMED}` |
-| RUNNING→SUCCEEDED | worker finalize | CAS expected `{CLAIMED, RUNNING}` |
-| RUNNING→RETRYING | worker on retryable failure/timeout | CAS expected `{CLAIMED, RUNNING}` |
+| CLAIMED→RUNNING | worker before execution | owned CAS expected `{CLAIMED}` |
+| RUNNING→SUCCEEDED | worker finalize | owned CAS expected `{CLAIMED, RUNNING}` |
+| RUNNING→RETRYING | worker on retryable failure/timeout | owned CAS expected `{CLAIMED, RUNNING}` |
+| RUNNING→QUEUED | draining worker / lease recovery | CAS expected `{CLAIMED, RUNNING}` |
 | RETRYING→QUEUED | `Scheduler._submit_retry` after enqueue | CAS expected `{RETRYING}` |
-| RUNNING→FAILED / TIMED_OUT | worker on exhausted retries | CAS + dead letter |
+| RUNNING→FAILED / TIMED_OUT | worker on exhausted retries | owned CAS + dead letter |
 | FAILED→QUEUED | `scheduler.retry_task` | CAS + result deleted |
+
+An *owned* CAS also requires the worker's own execution to be running (see
+[guarantees](guarantees.md#stale-worker-ownership-and-fencing)).
 
 The CAS `expected_from` sets intentionally overlap the transition table:
 `CLAIMED→CLAIMED` is a valid CAS (redelivery after crash) but not a logical
@@ -55,12 +60,14 @@ INITIALIZING → STARTING → RUNNING → DRAINING → STOPPED
 
 - `start()` registers the worker record + heartbeat.
 - `DRAINING` stops claiming, waits `drain_grace` for active tasks, cancels
-  the rest, releases leases, deregisters.
+  the rest, returns their records to `QUEUED` and their messages to the queue,
+  deregisters.
 - `request_stop()` is signal-safe (SIGINT/SIGTERM handlers, main thread only).
 
 ## Execution attempt
 
 `RUNNING → SUCCEEDED | FAILED | TIMED_OUT | LOST | ABANDONED`. `LOST` marks
 attempts whose lease expired (worker vanished) — the invocation returns to
-`QUEUED` for redelivery. Attempt records are fence-checked: only the current
+`QUEUED` for redelivery. `ABANDONED` marks attempts a draining worker cancelled
+and handed back. Attempt records are fence-checked: only the current
 claim fence may finalize them.

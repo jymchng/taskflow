@@ -1,74 +1,89 @@
-# Kubernetes manifests (reference): ConfigMap, scheduler Deployment (2
-# replicas — atomic claims make multiple schedulers safe), worker Deployment
-# with HPA-friendly shape, and a metrics Service stub.
+# Kubernetes manifest (reference): ConfigMap, PersistentVolumeClaim and one
+# Deployment whose single pod runs a scheduler and a worker container.
+#
+# Both containers share one SQLite database, the only persistent store the
+# `taskflow` CLI supports. SQLite cannot be shared between nodes, so keep
+# `replicas: 1` and add throughput with --concurrency. For more pods, run the
+# Scheduler and Worker from your application code on Redis/PostgreSQL; see
+# docs/deployment/kubernetes.md.
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: taskflow-config
 data:
-  taskflow.toml: |
+  # Fires schedules; executes nothing itself.
+  scheduler.toml: |
     [taskflow]
+    backend = "sqlite"
+    sqlite_path = "/data/taskflow.sqlite3"
     default_queue = "default"
-    tick_interval = 1.0
-    builtin_worker = false
-
-    [taskflow.worker]
-    concurrency = 10
+  # Executes queued work; the engine is off so only the scheduler fires.
+  worker.toml: |
+    [taskflow]
+    backend = "sqlite"
+    sqlite_path = "/data/taskflow.sqlite3"
+    default_queue = "default"
+    engine_enabled = false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: taskflow-data
+spec:
+  # Use a block-storage class: SQLite is not safe on NFS.
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests: { storage: 1Gi }
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: taskflow-scheduler
+  name: taskflow
 spec:
-  replicas: 2
+  replicas: 1   # one SQLite database: do not raise
+  strategy: { type: Recreate }   # stop the old pod before starting the new one
   selector:
-    matchLabels: { app: taskflow-scheduler }
+    matchLabels: { app: taskflow }
   template:
     metadata:
-      labels: { app: taskflow-scheduler }
+      labels: { app: taskflow }
     spec:
-      terminationGracePeriodSeconds: 25
+      terminationGracePeriodSeconds: 45   # >= WorkerConfig.drain_grace
+      securityContext:
+        fsGroup: 10001   # lets the image's non-root user write to /data
+      initContainers:
+        # Creates schedules that do not exist yet; see
+        # examples/distributed/schedules.py. Do not use @schedule() here: it
+        # adds another copy to the database on every scheduler start.
+        - name: schedules
+          image: registry.example.com/myapp:latest
+          command: ["python", "-m", "myapp.schedules", "/data/taskflow.sqlite3"]
+          volumeMounts:
+            - { name: data, mountPath: /data }
       containers:
         - name: scheduler
           image: registry.example.com/myapp:latest
           command:
             - taskflow
             - --config
-            - /etc/taskflow/taskflow.toml
+            - /etc/taskflow/scheduler.toml
             - scheduler
             - start
             - --app
             - myapp.tasks
           volumeMounts:
             - { name: config, mountPath: /etc/taskflow, readOnly: true }
+            - { name: data, mountPath: /data }
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: 500m, memory: 512Mi }
-      volumes:
-        - name: config
-          configMap: { name: taskflow-config }
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: taskflow-worker
-spec:
-  replicas: 3
-  selector:
-    matchLabels: { app: taskflow-worker }
-  template:
-    metadata:
-      labels: { app: taskflow-worker }
-    spec:
-      terminationGracePeriodSeconds: 45   # >= WorkerConfig.drain_grace
-      containers:
         - name: worker
           image: registry.example.com/myapp:latest
           command:
             - taskflow
             - --config
-            - /etc/taskflow/taskflow.toml
+            - /etc/taskflow/worker.toml
             - worker
             - start
             - --app
@@ -79,15 +94,17 @@ spec:
             - "10"
           volumeMounts:
             - { name: config, mountPath: /etc/taskflow, readOnly: true }
+            - { name: data, mountPath: /data }
+          # Checks that the shared database opens, not that tasks progress.
           readinessProbe:
             exec:
-              command: ["taskflow", "--config", "/etc/taskflow/taskflow.toml", "backend", "health"]
+              command: ["taskflow", "--config", "/etc/taskflow/worker.toml", "backend", "health"]
             initialDelaySeconds: 5
             periodSeconds: 15
             timeoutSeconds: 10
           livenessProbe:
             exec:
-              command: ["taskflow", "--config", "/etc/taskflow/taskflow.toml", "backend", "health"]
+              command: ["taskflow", "--config", "/etc/taskflow/worker.toml", "backend", "health"]
             initialDelaySeconds: 30
             periodSeconds: 60
             timeoutSeconds: 10
@@ -97,3 +114,5 @@ spec:
       volumes:
         - name: config
           configMap: { name: taskflow-config }
+        - name: data
+          persistentVolumeClaim: { claimName: taskflow-data }

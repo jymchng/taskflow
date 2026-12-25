@@ -57,7 +57,8 @@ def ensure_timezone(name: str) -> tzinfo:
     """Resolve an IANA timezone name, raising ``ValueError`` when unknown."""
     try:
         return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        # OSError: the name is a zoneinfo directory ("Europe") or too long.
         raise ValueError(f"unknown timezone: {name!r}") from exc
 
 
@@ -68,7 +69,7 @@ def validate_task_name(name: str) -> str:
 
 
 def validate_queue_name(name: str) -> str:
-    if not QUEUE_NAME_PATTERN.match(name):
+    if not QUEUE_NAME_PATTERN.fullmatch(name):  # `$` alone allows a final newline
         raise ValueError(f"invalid queue name {name!r}: must match {QUEUE_NAME_PATTERN.pattern}")
     return name
 

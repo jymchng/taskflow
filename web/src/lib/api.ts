@@ -15,6 +15,9 @@ import type {
   Submission,
   SubmissionCreate,
   SubmissionFilters,
+  WorkflowFilters,
+  WorkflowGraph,
+  WorkflowPage,
 } from "@/types/api";
 
 /**
@@ -252,6 +255,14 @@ export const api = {
 
     get: (id: string, signal?: AbortSignal) =>
       request<Run>(`/runs/${resourceId(id)}`, { signal }),
+  },
+
+  workflows: {
+    list: (filters: WorkflowFilters = {}, signal?: AbortSignal) =>
+      request<WorkflowPage>("/workflows", { query: filters, signal }),
+
+    graph: (id: string, signal?: AbortSignal) =>
+      request<WorkflowGraph>(`/workflows/${resourceId(id)}/graph`, { signal }),
   },
 
   submissions: {

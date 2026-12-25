@@ -37,6 +37,7 @@ from taskflow.persistence.models import (
     CheckpointRecord,
     DeadLetterRecord,
     EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -54,7 +55,7 @@ __all__ = [
     "SQLiteResultStore",
 ]
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 # Migration DDL: additive, idempotent, applied to databases created with
 # schema version 1. New deployments get the same shape from _DDL.
@@ -75,6 +76,14 @@ ALTER TABLE dead_letters ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE dead_letters ADD COLUMN archived_at REAL;
 ALTER TABLE dead_letters ADD COLUMN tenant TEXT;
 """
+
+# Version 3: each rate event carries the end of its own window, so cleanup does
+# not have to guess how long the event still counts.
+_MIGRATION_V3 = "ALTER TABLE rate_events ADD COLUMN expires REAL"
+
+# Rows without an expiry were written before version 3; keep the former rule.
+_PURGE_RATE_EVENTS = """DELETE FROM rate_events
+    WHERE expires <= :now OR (expires IS NULL AND ts <= :now - 3600)"""
 
 _EXTRA_TABLES_V2 = """
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -299,7 +308,8 @@ CREATE TABLE IF NOT EXISTS counters (
 
 CREATE TABLE IF NOT EXISTS rate_events (
     name TEXT NOT NULL,
-    ts REAL NOT NULL
+    ts REAL NOT NULL,
+    expires REAL
 );
 CREATE INDEX IF NOT EXISTS idx_rate_events ON rate_events (name, ts);
 
@@ -343,6 +353,13 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             except sqlite3.OperationalError:
                 # Column already present (concurrent opener); safe to skip.
                 pass
+    if version < 3:
+        try:
+            conn.execute(_MIGRATION_V3)
+        except sqlite3.OperationalError as exc:
+            # Present already in new databases, or added by a concurrent opener.
+            if "duplicate column" not in str(exc):
+                raise
     conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 
@@ -738,6 +755,7 @@ class SQLitePersistence:
             json_queries=False,
             dead_letter=True,
             idempotency=True,
+            fenced_transitions=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -798,6 +816,7 @@ class SQLitePersistence:
         next_retry_at: datetime | None = None,
         last_error: str | None = None,
         result_id: str | None = None,
+        owner: ExecutionClaim | None = None,
     ) -> TaskInvocation | None:
         expected = sorted(state.value for state in expected_from)
 
@@ -806,6 +825,13 @@ class SQLitePersistence:
                 row = conn.execute("SELECT * FROM invocations WHERE id=?", (invocation_id,)).fetchone()
                 if row is None or row["status"] not in expected:
                     return None
+                if owner is not None:
+                    owned = conn.execute(
+                        "SELECT 1 FROM executions WHERE id=? AND fence=? AND status='running'",
+                        (owner.execution_id, owner.fence),
+                    ).fetchone()
+                    if owned is None:
+                        return None
                 sets = ["status=?", "updated_at=?"]
                 params: list[Any] = [to_status.value, utcnow().timestamp()]
                 if worker_id is not None:
@@ -957,8 +983,9 @@ class SQLitePersistence:
                     f"INSERT OR REPLACE INTO invocations ({columns}) VALUES ({marks})",
                     dict(row),
                 )
+                # Any entry still present has expired (checked above): replace it.
                 conn.execute(
-                    "INSERT INTO idempotency (key, invocation_id, expires_at) VALUES (?, ?, ?)",
+                    "INSERT OR REPLACE INTO idempotency (key, invocation_id, expires_at) VALUES (?, ?, ?)",
                     (key, invocation.id, to_utc(expires_at).timestamp()),
                 )
                 return None
@@ -983,28 +1010,36 @@ class SQLitePersistence:
     # -- executions ----------------------------------------------------------
     async def start_execution(self, record: ExecutionRecord) -> None:
         def _write() -> None:
-            self._db.execute(
-                """INSERT OR REPLACE INTO executions
-                   (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
-                    result_ref, error, exc_type, traceback, fence, lease_expires)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    record.id,
-                    record.invocation_id,
-                    record.attempt,
-                    record.status.value,
-                    record.worker_id,
-                    record.started_at.timestamp() if record.started_at else None,
-                    record.finished_at.timestamp() if record.finished_at else None,
-                    record.duration,
-                    record.result_ref,
-                    record.error,
-                    record.exc_type,
-                    record.traceback,
-                    record.fence,
-                    record.lease_expires_at.timestamp() if record.lease_expires_at else None,
-                ),
-            )
+            def txn(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    """UPDATE executions SET status='lost', finished_at=?
+                       WHERE invocation_id=? AND status='running' AND id<>?""",
+                    (_db_now(conn), record.invocation_id, record.id),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO executions
+                       (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
+                        result_ref, error, exc_type, traceback, fence, lease_expires)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        record.id,
+                        record.invocation_id,
+                        record.attempt,
+                        record.status.value,
+                        record.worker_id,
+                        record.started_at.timestamp() if record.started_at else None,
+                        record.finished_at.timestamp() if record.finished_at else None,
+                        record.duration,
+                        record.result_ref,
+                        record.error,
+                        record.exc_type,
+                        record.traceback,
+                        record.fence,
+                        record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+                    ),
+                )
+
+            self._db.transaction(txn)
 
         await self._db.run(_write)
 
@@ -1037,6 +1072,22 @@ class SQLitePersistence:
                         execution_id,
                         fence,
                     ),
+                )
+                return cursor.rowcount > 0
+
+            return self._db.transaction(txn)
+
+        return await self._db.run(_write)
+
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        def _write() -> bool:
+            def txn(conn: sqlite3.Connection) -> bool:
+                cursor = conn.execute(
+                    """UPDATE executions SET lease_expires=?
+                       WHERE id=? AND fence=? AND status='running'""",
+                    (_db_now(conn) + lease_seconds, execution_id, fence),
                 )
                 return cursor.rowcount > 0
 
@@ -1785,7 +1836,7 @@ class SQLitePersistence:
             self._db.execute(
                 "DELETE FROM results WHERE expires_at IS NOT NULL AND expires_at <= ?", (now_ts,)
             )
-            self._db.execute("DELETE FROM rate_events WHERE ts < ?", (now_ts - 3600,))
+            self._db.execute(_PURGE_RATE_EVENTS, {"now": now_ts})
             return {"idempotency_keys": len(keys), "outbox_rows": len(sent)}
 
         return await self._db.run(_write)
@@ -1977,8 +2028,13 @@ class SQLiteCoordination:
         def _write() -> int:
             def txn(conn: sqlite3.Connection) -> int:
                 now_ts = _db_now(conn)
-                conn.execute("INSERT INTO rate_events (name, ts) VALUES (?,?)", (key, now_ts))
-                conn.execute("DELETE FROM rate_events WHERE ts <= ?", (now_ts - window,))
+                conn.execute(
+                    "INSERT INTO rate_events (name, ts, expires) VALUES (?,?,?)",
+                    (key, now_ts, now_ts + window),
+                )
+                conn.execute(
+                    "DELETE FROM rate_events WHERE name=? AND ts <= ?", (key, now_ts - window)
+                )
                 row = conn.execute(
                     "SELECT COUNT(*) AS n FROM rate_events WHERE name=? AND ts > ?",
                     (key, now_ts - window),
@@ -2076,7 +2132,7 @@ class SQLiteCoordination:
             now_ts = to_utc(now).timestamp()
             self._db.execute("DELETE FROM lease_sets WHERE expires <= ?", (now_ts,))
             self._db.execute("DELETE FROM counters WHERE expires <= ?", (now_ts,))
-            self._db.execute("DELETE FROM rate_events WHERE ts <= ?", (now_ts - 3600,))
+            self._db.execute(_PURGE_RATE_EVENTS, {"now": now_ts})
             return {"cleaned": 3}
 
         return await self._db.run(_write)

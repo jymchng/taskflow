@@ -6,8 +6,9 @@ talks to the FastAPI admin service under `/api`.
 The console covers the whole operator loop: dashboard, schedules (list, create,
 detail, edit, pause/resume, run now, delete), runs (history and detail),
 submissions (submit, page, inspect, cancel) and settings (including the
-webadmin API token). Feature notes live in [`docs/`](docs/) (`schedules.md`,
-`runs.md`, `submissions.md`) and the manual QA record in
+webadmin API token), plus a read-only view of workflow executions and their
+step graphs. Feature notes live in [`docs/`](docs/) (`schedules.md`, `runs.md`,
+`submissions.md`, `workflows.md`) and the manual QA record in
 [`docs/qa.md`](docs/qa.md).
 
 ## Quick start
@@ -56,6 +57,7 @@ web/
       schedules/             list, create, detail, trigger editor, mutations
       runs/                  history table, filters, run detail, polling
       submissions/           submit form, offset pager, detail, cancel
+      workflows/             execution list, step graph (layout + SVG edges)
     pages/                   one component per route
     api/
       schema.d.ts            generated from ../openapi.json (do not edit)
@@ -114,6 +116,8 @@ api.schedules.resume(id)           POST /schedules/{id}/resume
 api.schedules.runNow(id)           POST /schedules/{id}/run-now
 api.runs.list(filters)             GET  /runs?schedule_id=&status=&limit=&offset=
 api.runs.get(id)                  GET  /runs/{id}
+api.workflows.list(filters)        GET  /workflows?status=&limit=&offset=
+api.workflows.graph(id)            GET  /workflows/{id}/graph
 ```
 
 The list methods return the paginated envelope
@@ -225,7 +229,7 @@ CSS. Lazy route chunks are reported but not counted.
 | --- | --- | --- |
 | Initial JS | 100 KB gzip | The dashboard currently loads ~88 KB; ~15% headroom catches accidental eager imports without blocking normal feature work. |
 | Initial CSS | 10 KB gzip | Currently ~7.3 KB. |
-| Total JS (all routes) | 120 KB gzip | Currently ~114 KB after adding the runs slice (history, detail and live status chunks); keeps the whole app from creeping up unnoticed. |
+| Total JS (all routes) | 135 KB gzip | Currently ~130 KB. Raised from 125 KB for the workflows slice (~7 KB, mostly lazy; the app was at ~124 KB before it); keeps the whole app from creeping up unnoticed. |
 
 ```bash
 npm run build        # typecheck + production build

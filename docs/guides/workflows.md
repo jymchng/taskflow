@@ -142,7 +142,8 @@ workflow = Workflow(steps=[Step(task=resize, map_over=[640, 1280, 1920])])
   resets failed/skipped nodes without re-running successes.
 - **Versioning** records the workflow definition version on every execution;
   `scheduler.workflow_graph(id)` returns a serializable DAG view (the CLI
-  renders it as ASCII with `taskflow workflow graph <id>`).
+  renders it as ASCII with `taskflow workflow graph <id>`, and the web console
+  draws it at `/workflows/<id>`).
 
 ### Wait steps
 
