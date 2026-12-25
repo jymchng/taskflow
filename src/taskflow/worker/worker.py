@@ -79,9 +79,13 @@ _task_logger = logging.getLogger("taskflow.task")
 _FROM_QUEUED = frozenset({TaskState.QUEUED})
 _FROM_CLAIMABLE = frozenset({TaskState.QUEUED, TaskState.CLAIMED})
 _FROM_CLAIMED = frozenset({TaskState.CLAIMED})
+# States only a running attempt leads out of.
+_STRANDABLE = frozenset({TaskState.RUNNING, TaskState.RETRYING})
 _FROM_EXECUTING = frozenset({TaskState.CLAIMED, TaskState.RUNNING})
 # Records in these states still need a message to make progress.
-_NEEDS_MESSAGE = frozenset({TaskState.QUEUED, TaskState.CLAIMED, TaskState.RUNNING})
+_NEEDS_MESSAGE = frozenset(
+    {TaskState.QUEUED, TaskState.CLAIMED, TaskState.RUNNING, TaskState.RETRYING}
+)
 
 # Longest wait before a message deferred behind a RUNNING record is retried.
 _MAX_DEFER_SECONDS = 5.0
@@ -575,12 +579,30 @@ class Worker:
         the message is neither acked (the invocation could never run again) nor
         used to take the record over. Once the record is QUEUED again a later
         delivery claims it; once it is terminal a later delivery is acked.
+
+        Recovery only requeues an invocation together with its running attempt. A
+        RETRYING record whose owner is gone, or a RUNNING one whose attempt was
+        already declared lost (an interrupted recovery of an earlier version on
+        Redis), would wait forever, so this message requeues it.
         """
         message = claimed.message
         invocation = await self._scheduler.persistence.get_invocation(message.invocation_id)
         if invocation is None or invocation.status not in _NEEDS_MESSAGE:
             return False
         self.counts["deferred"] += 1
+        if invocation.status in _STRANDABLE and await self._attempts_ended(message.invocation_id):
+            logger.info(
+                "invocation %s was left %s without a running attempt; requeueing it",
+                message.invocation_id,
+                invocation.status.value,
+            )
+            await self._scheduler.persistence.transition_invocation(
+                message.invocation_id,
+                to_status=TaskState.QUEUED,
+                expected_from=frozenset({invocation.status}),
+            )
+            await self._return_message(claimed)
+            return True
         delay = min(_MAX_DEFER_SECONDS, self._lease_seconds / 2)
         logger.info(
             "invocation %s is %s on worker %s; retrying message %s in %.1fs",
@@ -592,6 +614,32 @@ class Worker:
         )
         await self._return_message(claimed, delay=delay)
         return True
+
+    async def _attempts_ended(self, invocation_id: str) -> bool:
+        """Whether every attempt has finished or been declared lost."""
+        persistence = self._scheduler.persistence
+        page = await persistence.get_execution_history(invocation_id, limit=1)
+        if page.total and page.total > 1:  # oldest first: look at the latest ones
+            page = await persistence.get_execution_history(
+                invocation_id, limit=50, offset=max(0, page.total - 50)
+            )
+        return bool(page.items) and all(
+            attempt.status is not ExecutionStatus.RUNNING for attempt in page.items
+        )
+
+    async def _renew_claim(self, claimed: ClaimedMessage, execution_id: str) -> None:
+        """Prove that this attempt still owns the invocation, for another lease.
+
+        Raises :class:`LeaseLostError` otherwise.
+        """
+        renew = getattr(self._scheduler.persistence, "renew_execution_lease", None)
+        if renew is None:  # third-party backend predating record renewal
+            return
+        fence = claimed.lease.fence
+        if not await renew(execution_id, fence=fence, lease_seconds=self._lease_seconds):
+            raise _ClaimLostError(
+                f"invocation {claimed.message.invocation_id} is no longer owned by {execution_id}"
+            )
 
     async def _return_message(self, claimed: ClaimedMessage, *, delay: float | None = None) -> None:
         message = claimed.message
@@ -882,7 +930,6 @@ class Worker:
             )
 
         if will_retry:
-            await finish_execution()
             delay = policy.delay_for(attempt)
             self._emit(
                 TaskRetried(
@@ -896,7 +943,11 @@ class Worker:
             if len(scheduler.middlewares):
                 await scheduler.middlewares.run_on_retry(context, definition, exc, delay)
             retry_message = self._build_retry_message(claimed, delay)
-            await scheduler._submit_retry(updated, retry_message)
+            # Submitting overwrites the record, and the hooks above may have
+            # outlasted the lease. The attempt finishes only once its retry is
+            # submitted: until then, its lease tells whether this worker died.
+            await self._renew_claim(claimed, execution_id)
+            await scheduler._submit_retry(updated, retry_message, on_submitted=finish_execution)
             await self._safe_ack(claimed)
             self.counts["retried"] += 1
             return
