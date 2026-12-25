@@ -167,7 +167,8 @@ async def dead_letters(scheduler, invocation_id: str) -> list:
 
 
 async def nothing_left_to_deliver(backends) -> None:
-    unfinished = [state for state in TaskState if state not in terminal_states()]
+    finished = terminal_states() | {TaskState.FAILED, TaskState.TIMED_OUT}
+    unfinished = [state for state in TaskState if state not in finished]
     left = None
     try:
         async with asyncio.timeout(20):
