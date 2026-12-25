@@ -89,6 +89,7 @@ exit codes:
   0    success
   1    operational error (bad config, unreachable backend, unknown id)
   2    usage error (bad arguments, destructive command without --yes)
+  3    worker or scheduler stopped, but cut off task code that was still running
   130  interrupted (Ctrl+C)
 
 Set TASKFLOW_DEBUG=1 to see a full traceback for unexpected errors.
