@@ -1,49 +1,42 @@
 # Deployment: Kubernetes
 
-Reference manifests: `deploy/k8s/` (scheduler Deployment, worker Deployment +
-HPA, Service for metrics, ConfigMap).
+Reference manifest: `deploy/k8s/taskflow.yaml` (ConfigMap,
+PersistentVolumeClaim and one Deployment).
 
 ## Topology
 
-- **scheduler** — 2 replicas recommended (atomic schedule claims make
-  instances safe; a second instance provides failover).
-- **worker** — horizontally scaled Deployment (or HPA on queue depth via
-  your autoscaler of choice).
-- **redis / postgres** — external managed services (or in-cluster StatefulSets
-  — out of scope here).
+One pod, with two containers sharing one SQLite database on the claim:
 
-## Worker deployment essentials
+- **scheduler** — fires due schedules; executes nothing itself.
+- **worker** — executes queued runs. Its scheduler engine is off.
 
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: taskflow-worker
-spec:
-  replicas: 3
-  template:
-    spec:
-      terminationGracePeriodSeconds: 45   # ≥ drain_grace
-      containers:
-        - name: worker
-          image: registry.example.com/myapp:latest
-          command: ["taskflow", "--config", "/etc/taskflow/taskflow.toml",
-                    "worker", "start", "--app", "myapp.tasks"]
-          readinessProbe:
-            exec: { command: ["taskflow", "--config", "/etc/taskflow/taskflow.toml", "backend", "health"] }
-            initialDelaySeconds: 5
-            periodSeconds: 15
-          livenessProbe:
-            exec: { command: ["taskflow", "--config", "/etc/taskflow/taskflow.toml", "backend", "health"] }
-            initialDelaySeconds: 30
-            periodSeconds: 60
-          resources:
-            requests: { cpu: "500m", memory: "256Mi" }
-            limits: { cpu: "2", memory: "1Gi" }
-          lifecycle:
-            preStop:
-              exec: { command: ["sleep", "5"] }   # let LB/loop quiesce
-```
+An init container creates the schedules that do not exist yet, by running a
+module you provide; `examples/distributed/schedules.py` is a working example.
+Do not use `@schedule()` for this: with a persistent store, it adds another
+copy of the schedule on every scheduler start, and each copy fires.
+
+### Replica limits
+
+Keep `replicas: 1` and the `Recreate` strategy. The `taskflow` CLI supports
+only the memory and SQLite backends: with memory, every process has its own
+store and scheduled work never reaches a worker, and a SQLite file cannot be
+shared between nodes. This means:
+
+- there is no failover; while the pod restarts, nothing fires or runs;
+- scale with the worker's `--concurrency` and resource limits, not with pods or
+  an HPA;
+- the volume needs block storage, not NFS.
+
+For more than one pod, run the `Scheduler` and `Worker` from your own
+application code on a shared Redis/PostgreSQL store, in separate scheduler and
+worker Deployments. The repository has no manifest for that setup.
+
+## Probes
+
+The worker's probes run `taskflow backend health`, which checks that the
+database opens. They do not check that tasks progress. Use the worker's
+configuration: with the scheduler's, each probe would briefly run a second
+engine.
 
 ## Graceful termination
 
@@ -58,10 +51,11 @@ lost, but redelivery adds latency.
 
 ## Scaling guidance
 
-- Scale workers on queue depth: `taskflow queue inspect <name>` via
-  Prometheus exporter or a custom metric.
-- One scheduler pair (2 replicas) is usually sufficient; the engine tick is
-  lightweight (`tick_interval`).
+- Raise worker `--concurrency` (or worker pods, on a shared store) by queue
+  depth: `taskflow queue inspect <name>` via Prometheus exporter or a custom
+  metric.
+- With a shared Redis/PostgreSQL store, one scheduler pair (2 replicas) is
+  usually sufficient; the engine tick is lightweight (`tick_interval`).
 - Per-task concurrency (`max_concurrency`) and queue limits bind across pods
   when using Redis/PostgreSQL coordination.
 
@@ -73,6 +67,7 @@ duplicate per pod.
 
 ## Config & secrets
 
-Mount `taskflow.toml` via ConfigMap; backend URLs/credentials via Secrets
-referenced as env vars (`env:`-style `SecretRef` values resolve inside task
-code explicitly — taskflow never resolves secrets on your behalf).
+Mount the configuration files via ConfigMap; backend URLs/credentials for
+application code via Secrets referenced as env vars (`env:`-style `SecretRef`
+values resolve inside task code explicitly — taskflow never resolves secrets on
+your behalf).
