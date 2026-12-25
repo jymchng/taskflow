@@ -173,7 +173,7 @@ takes longer than `scheduler_lease_seconds`, can cause fires to be dispatched ag
 ```python
 hourly = await scheduler.schedule_interval(build_report, every=3600.0)
 await hourly.pause()          # scheduler.pause_schedule(id)
-await hourly.resume()         # next run recomputed from now
+await hourly.resume()         # continues with the next run that is still ahead
 await hourly.reschedule(trigger={"type": "cron", "expression": "0 5 * * *"}, timezone="UTC")
 record = await scheduler.get_schedule_record(hourly.id)   # raw record
 page = await scheduler.list_schedules(status="active")
@@ -181,8 +181,15 @@ await hourly.cancel()         # status completed; no further fires
 await hourly.delete()
 ```
 
+Pausing and resuming does not move a run that is still ahead. Runs missed while
+the schedule was paused are skipped, whatever its misfire policy; only a one-shot
+that came due in the meantime still runs (see [One-shot](#one-shot)). If `end_at`
+leaves no further run, `resume()` completes the schedule instead. `reschedule()`
+activates a paused schedule. It computes the next run anew, from now, only if the
+trigger, timezone or `start_at` changed.
+
 Persisted schedules survive restarts (durable backends): on startup the engine
-re-claims due schedules and applies misfire policies to the paused window.
+re-claims due schedules and applies misfire policies to the time it was down.
 
 ## Declaring schedules in code
 
