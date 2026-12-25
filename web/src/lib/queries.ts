@@ -1,7 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { api } from "@/lib/api";
-import type { RunFilters, SubmissionFilters } from "@/types/api";
+import type {
+  RunFilters,
+  SubmissionFilters,
+  WorkflowFilters,
+} from "@/types/api";
 
 /**
  * Query keys and read hooks for the console. Feature pages should extend this
@@ -20,6 +24,8 @@ export const queryKeys = {
   submissions: (filters: SubmissionFilters = {}) =>
     ["submissions", filters] as const,
   submission: (id: string) => ["submissions", id] as const,
+  workflows: (filters: WorkflowFilters = {}) => ["workflows", filters] as const,
+  workflowGraph: (id: string) => ["workflows", id, "graph"] as const,
 };
 
 export function useHealth() {

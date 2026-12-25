@@ -25,6 +25,8 @@ function buildCrumbs(pathname: string): Crumb[] {
       label = "Schedules";
     } else if (segment === "runs") {
       label = "Runs";
+    } else if (segment === "workflows") {
+      label = "Workflows";
     } else if (segment === "submissions") {
       label = "Submissions";
     } else if (segment === "settings") {
@@ -36,6 +38,8 @@ function buildCrumbs(pathname: string): Crumb[] {
       label = "Schedule detail";
     } else if (parent === "runs") {
       label = "Run detail";
+    } else if (parent === "workflows") {
+      label = "Workflow detail";
     }
 
     trail.push({ label, to });
