@@ -171,6 +171,10 @@ workflows). Out-of-range or non-numeric values return the standard error
 envelope with code `validation_error`. The remaining endpoints (`/api/tasks`,
 `/api/stats`, single-resource routes) keep their existing shapes.
 
+Schedules, runs and submissions have an `arguments_error` field. It is `null`
+unless this process cannot read the stored task arguments, for example because
+the application code is not installed next to the console.
+
 ### Typed TypeScript client
 
 The OpenAPI document is the single source of truth for the web console's API

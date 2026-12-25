@@ -821,7 +821,7 @@ class RedisPersistence(_RedisBase):
         if plain is not None and typed is not None:
             prefix = f'["{_digest(plain)}",'
             if typed.startswith(prefix):
-                return self._serializer.deserialize(typed[len(prefix) : -1].encode("utf-8"))
+                return self._serializer.deserialize_arguments(typed[len(prefix) : -1], type(default))
         return self._hget_json(mapping, name, default)
 
     # -- invocations --------------------------------------------------------

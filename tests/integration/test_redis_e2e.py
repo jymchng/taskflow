@@ -150,7 +150,7 @@ async def test_redis_fired_schedule_keeps_argument_types(scheduler, fail_times, 
                 typed, every=0.1, max_runs=1, args=args, kwargs=TYPED_VALUES
             )
         else:
-            run_at = datetime.now(tz=UTC) + timedelta(seconds=0.1)
+            run_at = datetime.now(tz=UTC) + timedelta(seconds=1)
             await sandbox.scheduler.schedule_once(typed, *args, run_at=run_at, **TYPED_VALUES)
         await sandbox.wait_for(ran)
     assert_received(1)

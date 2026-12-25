@@ -1211,6 +1211,7 @@ class Scheduler:
             "tenant": invocation.tenant,
             "workflow_id": invocation.workflow_id,
             "last_error": invocation.last_error,
+            "arguments_error": invocation.arguments_error,
         }
 
     async def handle_wait(self, invocation_id: str, timeout: float | None) -> TaskState:

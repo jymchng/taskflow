@@ -210,6 +210,8 @@ class ScheduleInfo(BaseModel):
     queue: str
     description: str | None = None
     stats: ScheduleStats
+    # Set when this process cannot read the stored task arguments.
+    arguments_error: str | None = None
 
 
 class RunInfo(BaseModel):
@@ -224,6 +226,8 @@ class RunInfo(BaseModel):
     # Extra context that exists on the invocation record (never inferred).
     queue: str
     attempts: int
+    # Set when this process cannot read the stored task arguments.
+    arguments_error: str | None = None
 
 
 class SchedulePage(BaseModel):
@@ -343,6 +347,8 @@ class SubmissionInfo(BaseModel):
     attempts: int = 0
     result: Any | None = None
     error: str | None = None
+    # Set when this process cannot read the stored task arguments.
+    arguments_error: str | None = None
 
 
 class ScheduleCounters(BaseModel):

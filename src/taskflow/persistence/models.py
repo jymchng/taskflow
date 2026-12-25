@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from taskflow.core.states import ExecutionStatus, ScheduleStatus
+from taskflow.core.unreadable import find_unreadable
 
 __all__ = [
     "AuditRecord",
@@ -78,6 +79,14 @@ class ScheduleRecord:
     # How overlapping fires behave: allow | forbid | replace | queue | coalesce.
     overlap_policy: str = "allow"
     tenant: str | None = None
+
+    @property
+    def arguments_error(self) -> str | None:
+        """Why this process cannot read the arguments, or ``None``.
+
+        See :attr:`taskflow.core.invocation.TaskInvocation.arguments_error`.
+        """
+        return find_unreadable(self.args, self.kwargs)
 
 
 @dataclass(slots=True)

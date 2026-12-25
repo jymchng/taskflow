@@ -762,6 +762,7 @@ class WebAdminService:
             attempts=invocation.attempts,
             result=result,
             error=error or invocation.last_error,
+            arguments_error=invocation.arguments_error,
         )
 
     async def _outcome(self, invocation: TaskInvocation) -> tuple[Any, str | None]:
@@ -1015,6 +1016,7 @@ class WebAdminService:
             queue=record.queue,
             description=record.description,
             stats=ScheduleStats(run_count=record.run_count, last_fire_at=record.last_run_at),
+            arguments_error=record.arguments_error,
         )
 
     def _run_info(
@@ -1046,4 +1048,5 @@ class WebAdminService:
             error=error,
             queue=invocation.queue,
             attempts=invocation.attempts,
+            arguments_error=invocation.arguments_error,
         )

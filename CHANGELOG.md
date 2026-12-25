@@ -135,6 +135,11 @@ versions follow [Semantic Versioning](https://semver.org).
   other supported types arrived as strings or lists on direct runs, retries and
   scheduled runs. Records of earlier versions still load, and instances of both
   versions can share a database; see `docs/backends/redis.md`.
+- One record whose arguments cannot be read, for example because a class was
+  renamed, no longer breaks task and schedule lists, the web console API and the
+  CLI. Such records are returned with `arguments_error` set. A worker that cannot
+  read the arguments fails the task instead of never finishing it, and a retry
+  works once the class can be imported again. See `docs/guides/tasks.md`.
 
 ### Performance
 
