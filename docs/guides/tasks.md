@@ -117,3 +117,22 @@ await scheduler.enqueue(send_report, api_key=SecretRef("env:REPORT_API_KEY"))
 `SecretRef` persists only the reference string, renders `***` in logs/reprs,
 and offers `resolve()` for `env:` style references. Sensitive-looking keys are
 redacted by `taskflow.secrets.redact_mapping` for application logging.
+
+## Payload size limit
+
+`SchedulerConfig.payload_max_bytes` (default `1000000`) bounds the serialized
+arguments of one task. Everything that creates new work checks it:
+
+| Path | When the arguments are too large |
+|---|---|
+| `enqueue`, `enqueue_at`, `schedule_*`, `clone_schedule` | raises `PayloadTooLargeError`; nothing is stored |
+| `run_workflow`, `add_workflow_step` | the same, for every argument known in advance |
+| Workflow step fed by a previous result | the step fails with that error, and `on_failure` applies |
+| Fire of a stored schedule | a `FAILED` run with that error; the schedule moves on to its next fire |
+| Dead-letter retry whose `kwargs_override` grows the payload | raises; the dead letter stays |
+| Web console API | `422` with code `payload_too_large` |
+
+Lowering the limit does not affect work accepted before: automatic and manual
+retries, dead-letter retries, `schedule_once` runs, workflow node retries and
+compensations still run. A refused schedule fire can be retried after raising
+the limit. For large inputs, pass a reference such as a file path or object key.

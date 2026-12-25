@@ -389,7 +389,7 @@ Every failure uses one envelope with an appropriate HTTP status:
 | 404 | `schedule_not_found`, `run_not_found`, `task_not_found`, `not_found` |
 | 405 | `method_not_allowed` |
 | 409 | `task_not_registered`, `scheduler_not_running` |
-| 422 | `validation_error`, `unknown_task`, `invalid_trigger`, `invalid_status` |
+| 422 | `validation_error`, `unknown_task`, `invalid_trigger`, `invalid_status`, `payload_too_large` |
 | 500 | `internal_error` |
 
 Every non-2xx JSON response uses this envelope, including FastAPI request

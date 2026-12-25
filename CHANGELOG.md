@@ -59,6 +59,12 @@ versions follow [Semantic Versioning](https://semver.org).
   ignored. Precedence is flag, environment, file, default. Concurrency above
   `worker_concurrency` (default `10`) is no longer capped by the task executor.
   See `docs/cli.md`.
+- `payload_max_bytes` applies to every path that creates work. It was only
+  checked on schedule fires, where a refused fire was retried forever with
+  nothing but a log line; it is now recorded as a `FAILED` run. Refusals raise
+  the new `PayloadTooLargeError` (a `SerializationError`; 422
+  `payload_too_large` in the web console API). Lowering the limit no longer
+  blocks a pending `schedule_once` run. See `docs/guides/tasks.md`.
 - `SchedulerConfig.from_env()` parses dict fields such as
   `TASKFLOW_QUEUE_LIMITS` as JSON and rejects unrecognized booleans, which
   were read as `false`. `WorkerConfig.from_env()` is new.

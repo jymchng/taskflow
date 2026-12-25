@@ -44,6 +44,7 @@ from taskflow.dispatcher.routing import Router, RoutingStrategy
 from taskflow.events.bus import EventBus, Subscription
 from taskflow.exceptions import (
     ConfigurationError,
+    PayloadTooLargeError,
     ScheduleNotFoundError,
     SerializationError,
     TaskNotFoundError,
@@ -63,7 +64,7 @@ from taskflow.scheduler.schedules import Schedule, ScheduleSpec
 from taskflow.scheduler.triggers import build_trigger, trigger_to_spec
 from taskflow.serialization.registry import SerializerRegistry
 from taskflow.worker.worker import Worker
-from taskflow.workflow.runtime import WorkflowRuntime
+from taskflow.workflow.runtime import ACCEPTED_WORK, WorkflowRuntime
 from taskflow.workflow.workflow import Step, Workflow, WorkflowHandle
 
 logger = logging.getLogger("taskflow.scheduler")
@@ -174,7 +175,7 @@ class Scheduler:
                     queue=self.queue,
                     dispatcher=self.dispatcher,
                     coordinator=self._coordinator,
-                    submit=self._submit,
+                    submit=self._submit_fire,
                     events=self.events,
                     clock=self.clock,
                     cancel=self.handle_cancel,
@@ -511,6 +512,19 @@ class Scheduler:
         )
         message = self._build_message(invocation, delay)
         await self.middlewares.run_before_enqueue(invocation, definition)
+        if not merged_options.get(ACCEPTED_WORK):
+            try:
+                self._check_payload(definition.name, invocation.args, invocation.kwargs)
+            except PayloadTooLargeError:
+                # A replay of an accepted request creates no work: answer it.
+                if not idempotency_key:
+                    raise
+                replayed = await self.persistence.get_idempotent_invocation(
+                    self._idempotency_key(definition, idempotency_key)
+                )
+                if replayed is None:
+                    raise
+                return TaskHandle(id=replayed.id, _ops=self)
 
         if idempotency_key:
             existing = await self.persistence.insert_idempotent_invocation(
@@ -611,6 +625,7 @@ class Scheduler:
             tags=tuple(tags) or definition.tags,
         )
         await self.middlewares.run_before_enqueue(invocation, definition)
+        self._check_payload(definition.name, invocation.args, invocation.kwargs)
         await self.persistence.save_invocation(invocation)
         spec = ScheduleSpec(
             trigger={"type": "once", "run_at": run_at_utc.isoformat()},
@@ -1040,6 +1055,7 @@ class Scheduler:
     async def _create_schedule(
         self, task_name: str, spec: ScheduleSpec, *, invocation_id: str | None = None
     ) -> Schedule:
+        self._check_payload(task_name, spec.args, spec.kwargs)
         now = await self.persistence.now()
         timezone = spec.timezone or self.config.timezone
         trigger = build_trigger(spec.trigger, default_timezone=timezone)  # validates
@@ -1090,16 +1106,53 @@ class Scheduler:
     # Internal dispatch plumbing (engine + retries)
     # ------------------------------------------------------------------ #
     async def _submit(self, invocation: TaskInvocation, message: TaskMessage) -> None:
-        """Serialize, persist and dispatch an invocation (engine entry)."""
-        definition = self.registry.get_or_none(invocation.task_name)
-        serializer = self.serializers.get(definition.serializer if definition else None)
-        message.payload = serializer.serialize(
-            {"args": list(invocation.args), "kwargs": invocation.kwargs}
-        )
-        message.format = serializer.name
-        self._check_payload_size(message)
+        """Serialize, persist and dispatch a new invocation."""
+        self._encode_payload(invocation, message)
+        self._check_payload_size(invocation.task_name, len(message.payload))
         await self._dispatch_or_outbox(invocation, message)
         self.metrics.incr("taskflow_tasks_enqueued")
+
+    async def _submit_fire(self, invocation: TaskInvocation, message: TaskMessage) -> None:
+        """Dispatch one schedule fire (engine entry).
+
+        A fire over the payload limit becomes a FAILED run. Raising would
+        leave the schedule due, to fail again on every claim with nothing but
+        a log line to show for it.
+        """
+        self._encode_payload(invocation, message)
+        # No schedule_id: ``schedule_once`` created (and accepted) this
+        # invocation earlier, so a limit lowered since does not apply.
+        if invocation.schedule_id is not None:
+            try:
+                self._check_payload_size(invocation.task_name, len(message.payload))
+            except PayloadTooLargeError as exc:
+                await self._record_refused_fire(invocation, exc)
+                return
+        await self._dispatch_or_outbox(invocation, message)
+        self.metrics.incr("taskflow_tasks_enqueued")
+
+    async def _record_refused_fire(
+        self, invocation: TaskInvocation, exc: PayloadTooLargeError
+    ) -> None:
+        error = f"{type(exc).__name__}: {exc}"
+        logger.error("schedule %s: run refused: %s", invocation.schedule_id, exc)
+        await self.persistence.save_invocation(
+            invocation.copy_with(
+                status=TaskState.FAILED,
+                finished_at=utcnow(),
+                last_error=error,
+                headers={**invocation.headers, Headers.PAYLOAD_REFUSED: "1"},
+            )
+        )
+        self.events.emit(
+            _event(
+                "TaskFailed",
+                invocation_id=invocation.id,
+                task_name=invocation.task_name,
+                error=error,
+                exc_type=type(exc).__name__,
+            )
+        )
 
     async def _submit_retry(self, invocation: TaskInvocation, message: TaskMessage) -> None:
         """Requeue a retrying invocation (worker path)."""
@@ -1168,10 +1221,44 @@ class Scheduler:
             created_at=utcnow(),
         )
 
-    def _check_payload_size(self, message: TaskMessage) -> None:
-        if len(message.payload) > self.config.payload_max_bytes:
-            raise SerializationError(
-                f"serialized task payload for {message.task_name} is {len(message.payload)} bytes, "
+    def _encode_payload(self, invocation: TaskInvocation, message: TaskMessage) -> None:
+        message.payload, message.format = self._serialize_arguments(
+            invocation.task_name, invocation.args, invocation.kwargs
+        )
+
+    def _serialize_arguments(
+        self, task_name: str, args: Sequence[Any], kwargs: Mapping[str, Any]
+    ) -> tuple[bytes, str]:
+        definition = self.registry.get_or_none(task_name)
+        serializer = self.serializers.get(definition.serializer if definition else None)
+        payload = serializer.serialize({"args": list(args), "kwargs": dict(kwargs)})
+        return payload, serializer.name
+
+    def _payload_size(
+        self, task_name: str, args: Sequence[Any], kwargs: Mapping[str, Any]
+    ) -> int | None:
+        """Serialized size of the arguments; ``None`` when they cannot be encoded.
+
+        In-memory backends accept such arguments and durable ones reject them
+        when saving, so the limit has nothing to say about them.
+        """
+        try:
+            return len(self._serialize_arguments(task_name, args, kwargs)[0])
+        except SerializationError:
+            return None
+
+    def _check_payload(
+        self, task_name: str, args: Sequence[Any], kwargs: Mapping[str, Any]
+    ) -> None:
+        """Raise ``PayloadTooLargeError`` when new work exceeds ``payload_max_bytes``."""
+        size = self._payload_size(task_name, args, kwargs)
+        if size is not None:
+            self._check_payload_size(task_name, size)
+
+    def _check_payload_size(self, task_name: str, size: int) -> None:
+        if size > self.config.payload_max_bytes:
+            raise PayloadTooLargeError(
+                f"serialized task payload for {task_name} is {size} bytes, "
                 f"exceeding payload_max_bytes={self.config.payload_max_bytes}"
             )
 
@@ -1362,6 +1449,13 @@ class Scheduler:
             raise ConfigurationError(
                 f"task {task_id} is in state {invocation.status.value}; only failed/timed-out tasks can be retried"
             )
+        if Headers.PAYLOAD_REFUSED in invocation.headers:
+            # Never accepted, so the limit still applies; once it passes, the
+            # run is accepted work like any other.
+            self._check_payload(invocation.task_name, invocation.args, invocation.kwargs)
+            headers = dict(invocation.headers)
+            del headers[Headers.PAYLOAD_REFUSED]
+            await self.persistence.save_invocation(invocation.copy_with(headers=headers))
         updated = await self.persistence.transition_invocation(
             task_id,
             to_status=TaskState.QUEUED,
@@ -1375,10 +1469,7 @@ class Scheduler:
         # Discard the stale failure record so handle.result() waits for the retry.
         await self.results.delete_result(task_id)
         message = self._build_message(updated, None)
-        definition = self.registry.get_or_none(updated.task_name)
-        serializer = self.serializers.get(definition.serializer if definition else None)
-        message.payload = serializer.serialize({"args": list(updated.args), "kwargs": updated.kwargs})
-        message.format = serializer.name
+        self._encode_payload(updated, message)  # accepted earlier: no size check
         await self.dispatcher.enqueue_message(message)
         await self._audit(
             "task.retry",
@@ -1434,6 +1525,8 @@ class Scheduler:
 
         ``kwargs_override`` replaces named arguments before the retry — used
         to fix the failure cause (e.g. corrected payload, refreshed token).
+        An override that grows the payload past ``payload_max_bytes`` raises
+        ``PayloadTooLargeError`` and leaves the dead letter as it was.
         """
         target = await self.get_dead_letter(dead_letter_id)
         if target is None:
@@ -1442,6 +1535,12 @@ class Scheduler:
             invocation = await self.persistence.get_invocation(target.invocation_id)
             if invocation is not None:
                 merged = {**invocation.kwargs, **dict(kwargs_override)}
+                size = self._payload_size(invocation.task_name, invocation.args, merged)
+                accepted = self._payload_size(
+                    invocation.task_name, invocation.args, invocation.kwargs
+                )
+                if size is not None and size > (accepted or 0):
+                    self._check_payload_size(invocation.task_name, size)
                 await self.persistence.save_invocation(invocation.copy_with(kwargs=merged))
         handle = await self.retry_task(target.invocation_id, actor=actor)
         await self.persistence.resolve_dead_letter(dead_letter_id, now=utcnow())
