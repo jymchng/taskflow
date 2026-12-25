@@ -187,6 +187,7 @@ export function ScheduleCreatePage() {
       <form onSubmit={onSubmit} noValidate className="flex flex-col gap-5">
         {formError && (
           <ErrorState
+            takeFocus
             title="Couldn't create the schedule"
             error={formError}
           />

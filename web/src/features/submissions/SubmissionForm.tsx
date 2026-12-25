@@ -164,7 +164,9 @@ export function SubmissionForm({ onView }: SubmissionFormProps) {
         <CardContent className="flex flex-col gap-4">
           {submit.error && (
             <ErrorState
+              key={submit.submittedAt}
               compact
+              takeFocus
               title="Couldn't submit the task"
               error={normalizeError(submit.error)}
             />
