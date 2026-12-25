@@ -64,6 +64,8 @@ versions follow [Semantic Versioning](https://semver.org).
 - Six-field cron expressions (croniter) are evaluated in the schedule's
   timezone. They were evaluated in UTC, so **their fire times change** for
   schedules in any other timezone.
+- Calendar rules no longer lose a fire when clocks go forward: with daily times
+  02:15 and 03:00, the skipped 02:15 ran at 03:15 and 03:00 never ran.
 
 ### Performance
 

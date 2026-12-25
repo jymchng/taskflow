@@ -67,6 +67,12 @@ await scheduler.schedule_calendar(report, rule=CalendarRule.nth_weekday_of_month
 await scheduler.schedule_calendar(export, rule=CalendarRule.on_dates([date(2026, 12, 31)], [time(23, 0)]))
 ```
 
+Clock changes follow the rules for fixed cron times above: a skipped time runs
+one shift later (02:30 at 03:30), possibly after a later configured time, and a
+repeated time fires in the first pass only. Composite triggers inherit the rules
+of their members. Intervals, including `align_to`, count elapsed time and are
+not affected.
+
 Custom providers: subclass or compose `CalendarRule` (or register a new
 trigger type in `scheduler/triggers.py`).
 
