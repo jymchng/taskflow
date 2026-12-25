@@ -76,10 +76,24 @@ class QueueBackend(Protocol):
         ...
 
     async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
     ) -> None:
         """Negative acknowledgement: discard, requeue immediately, or requeue
-        after *delay* seconds (when ``delayed_delivery`` is supported)."""
+        after *delay* seconds (when ``delayed_delivery`` is supported).
+
+        *claim* is what :meth:`dequeue` returned. With it, a caller whose lease
+        was lost and whose message was claimed again gets
+        ``MessageNotFoundError`` and nothing changes; without it, whichever
+        claim is in flight is settled. Workers pass it only to backends that
+        declare the ``fenced_reject`` capability, so others may omit the
+        parameter.
+        """
         ...
 
     async def recover_expired(self) -> int:

@@ -146,6 +146,7 @@ class MemoryQueue:
             queue_pause=True,
             purge=True,
             capacity_limits=True,
+            fenced_reject=True,
         )
 
     # -- produce -----------------------------------------------------------
@@ -284,13 +285,22 @@ class MemoryQueue:
                 raise MessageNotFoundError(f"message {message_id} is not in flight on queue {queue!r}")
 
     async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
     ) -> None:
         state = self._state(queue)
         async with self._lock:
-            pair = state.in_flight.pop(message_id, None)
-            if pair is None:
-                raise MessageNotFoundError(f"message {message_id} is not in flight on queue {queue!r}")
+            pair = state.in_flight.get(message_id)
+            if pair is None or (claim is not None and pair[1].token != claim.lease.token):
+                raise MessageNotFoundError(
+                    f"message {message_id} is not in flight on queue {queue!r} for this claim"
+                )
+            del state.in_flight[message_id]
             if requeue:
                 message = pair[0]
                 if delay:

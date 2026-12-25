@@ -345,14 +345,7 @@ class Worker:
                 if self._stop_requested.is_set() or self._state is not WorkerState.RUNNING:
                     # Draining: hand the claim back instead of starting work
                     # that shutdown is not waiting for.
-                    try:
-                        await self._scheduler.queue.reject(
-                            claimed.message.id, queue=claimed.message.queue, requeue=True
-                        )
-                    except Exception:
-                        logger.warning(
-                            "could not requeue claimed message while draining", exc_info=True
-                        )
+                    await self._return_message(claimed)
                     self._capacity.release()
                     break
                 task = asyncio.create_task(self._process(claimed), name=self._process_task_name)
@@ -425,7 +418,7 @@ class Worker:
         # resolved against this worker's advertised capabilities. A mismatch
         # requeues the message (no claim, no execution, no fault counting).
         if not self._can_serve(definition):
-            await self._scheduler.queue.reject(message.id, queue=message.queue, requeue=True)
+            await self._return_message(claimed)
             await asyncio.sleep(self._mismatch_backoff)  # avoid a hot mismatch loop
             return
 
@@ -589,9 +582,16 @@ class Worker:
 
     async def _return_message(self, claimed: ClaimedMessage, *, delay: float | None = None) -> None:
         message = claimed.message
+        queue = self._scheduler.queue
         try:
-            await self._scheduler.queue.reject(
-                message.id, queue=message.queue, requeue=True, delay=delay
+            # Backends that cannot check the claim may not take the argument.
+            fenced = getattr(queue.capabilities(), "fenced_reject", False)
+            await queue.reject(
+                message.id,
+                queue=message.queue,
+                requeue=True,
+                delay=delay,
+                **({"claim": claimed} if fenced else {}),
             )
         except Exception as exc:
             logger.warning(
