@@ -145,6 +145,15 @@ versions follow [Semantic Versioning](https://semver.org).
 - `PersistenceBackend.save_workflow_state` takes `expected_revision` and returns
   whether it saved. Third-party backends must implement both.
 - Redis: a workflow is listed only under its current status.
+- Web console API: creating or updating a schedule with an invalid `queue` name
+  returns 422 instead of storing it.
+  Submissions report it as `validation_error` (was `invalid_submission`) and no
+  longer accept an empty `queue`.
+- Web console API: out-of-range `offset`, `priority`, `delay`, `max_runs`,
+  interval `seconds` and `run_at` values, and timezone names such as
+  `Europe`, return 422 instead of 500. The bounds are in the OpenAPI document
+  and `docs/web-console.md`; `priority` and `max_runs` are limited to 32 bits,
+  which PostgreSQL requires.
 
 ### Performance
 

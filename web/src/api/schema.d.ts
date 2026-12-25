@@ -535,7 +535,7 @@ export interface components {
             /**
              * Run At
              * Format: date-time
-             * @description ISO-8601 instant; naive values are treated as UTC.
+             * @description ISO-8601 instant; naive values are treated as UTC. Must fall in the years 1 to 9999 once converted to UTC.
              */
             run_at: string;
         };
