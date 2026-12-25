@@ -50,6 +50,10 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
+- SQLite and PostgreSQL sliding-window rate limits are isolated per key: a short
+  window on one task no longer erases the history of others, and cleanup keeps
+  events that are still inside a window longer than an hour. SQLite databases
+  migrate to schema version 3 on connect (additive).
 
 ### Performance
 

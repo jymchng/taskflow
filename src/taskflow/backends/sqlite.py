@@ -54,7 +54,7 @@ __all__ = [
     "SQLiteResultStore",
 ]
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 # Migration DDL: additive, idempotent, applied to databases created with
 # schema version 1. New deployments get the same shape from _DDL.
@@ -75,6 +75,14 @@ ALTER TABLE dead_letters ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE dead_letters ADD COLUMN archived_at REAL;
 ALTER TABLE dead_letters ADD COLUMN tenant TEXT;
 """
+
+# Version 3: each rate event carries the end of its own window, so cleanup does
+# not have to guess how long the event still counts.
+_MIGRATION_V3 = "ALTER TABLE rate_events ADD COLUMN expires REAL"
+
+# Rows without an expiry were written before version 3; keep the former rule.
+_PURGE_RATE_EVENTS = """DELETE FROM rate_events
+    WHERE expires <= :now OR (expires IS NULL AND ts <= :now - 3600)"""
 
 _EXTRA_TABLES_V2 = """
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -299,7 +307,8 @@ CREATE TABLE IF NOT EXISTS counters (
 
 CREATE TABLE IF NOT EXISTS rate_events (
     name TEXT NOT NULL,
-    ts REAL NOT NULL
+    ts REAL NOT NULL,
+    expires REAL
 );
 CREATE INDEX IF NOT EXISTS idx_rate_events ON rate_events (name, ts);
 
@@ -343,6 +352,13 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             except sqlite3.OperationalError:
                 # Column already present (concurrent opener); safe to skip.
                 pass
+    if version < 3:
+        try:
+            conn.execute(_MIGRATION_V3)
+        except sqlite3.OperationalError as exc:
+            # Present already in new databases, or added by a concurrent opener.
+            if "duplicate column" not in str(exc):
+                raise
     conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 
@@ -1772,7 +1788,7 @@ class SQLitePersistence:
             self._db.execute(
                 "DELETE FROM results WHERE expires_at IS NOT NULL AND expires_at <= ?", (now_ts,)
             )
-            self._db.execute("DELETE FROM rate_events WHERE ts < ?", (now_ts - 3600,))
+            self._db.execute(_PURGE_RATE_EVENTS, {"now": now_ts})
             return {"idempotency_keys": len(keys), "outbox_rows": len(sent)}
 
         return await self._db.run(_write)
@@ -1964,8 +1980,13 @@ class SQLiteCoordination:
         def _write() -> int:
             def txn(conn: sqlite3.Connection) -> int:
                 now_ts = _db_now(conn)
-                conn.execute("INSERT INTO rate_events (name, ts) VALUES (?,?)", (key, now_ts))
-                conn.execute("DELETE FROM rate_events WHERE ts <= ?", (now_ts - window,))
+                conn.execute(
+                    "INSERT INTO rate_events (name, ts, expires) VALUES (?,?,?)",
+                    (key, now_ts, now_ts + window),
+                )
+                conn.execute(
+                    "DELETE FROM rate_events WHERE name=? AND ts <= ?", (key, now_ts - window)
+                )
                 row = conn.execute(
                     "SELECT COUNT(*) AS n FROM rate_events WHERE name=? AND ts > ?",
                     (key, now_ts - window),
@@ -2063,7 +2084,7 @@ class SQLiteCoordination:
             now_ts = to_utc(now).timestamp()
             self._db.execute("DELETE FROM lease_sets WHERE expires <= ?", (now_ts,))
             self._db.execute("DELETE FROM counters WHERE expires <= ?", (now_ts,))
-            self._db.execute("DELETE FROM rate_events WHERE ts <= ?", (now_ts - 3600,))
+            self._db.execute(_PURGE_RATE_EVENTS, {"now": now_ts})
             return {"cleaned": 3}
 
         return await self._db.run(_write)
