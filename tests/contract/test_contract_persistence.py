@@ -1652,3 +1652,56 @@ async def test_transition_writes_its_effects_atomically(stack, owned):
     # Repeating it, as after a crash, is refused and adds nothing.
     assert await move(TaskState.CLAIMED, name="again") is None
     assert (await persistence.list_dead_letters(archived=None)).total == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_a_lock_used_for_the_first_time_has_one_owner(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    for round_ in range(5):
+        now = await coordination.now()
+        tokens = await asyncio.gather(
+            *(
+                coordination.acquire_lock(f"new-{round_}", owner=f"o{i}", ttl=60, now=now)
+                for i in range(4)
+            )
+        )
+        assert sum(token is not None for token in tokens) == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_schedulers_starting_together_elect_one_leader(stack):
+    from taskflow.scheduler.coordinator import ScheduleCoordinator
+
+    persistence, _results, coordination = stack
+    await coordination.connect()
+    for round_ in range(5):
+        now = await coordination.now()
+        schedulers = [
+            ScheduleCoordinator(
+                persistence,
+                scheduler_id=f"s{i}",
+                coordination=coordination,
+                leader_lock_key=f"leader-{round_}",
+            )
+            for i in range(4)
+        ]
+        leading = await asyncio.gather(*(s.renew_leadership(now) for s in schedulers))
+        assert sum(leading) == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_a_token_bucket_used_for_the_first_time_keeps_its_capacity(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    for round_ in range(5):
+        now = await coordination.now()
+        taken = await asyncio.gather(
+            *(
+                coordination.token_bucket_take(
+                    f"new-{round_}", capacity=1, refill_rate=0.001, now=now
+                )
+                for _ in range(4)
+            )
+        )
+        assert sum(allowed for allowed, _wait in taken) == 1

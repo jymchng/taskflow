@@ -1823,23 +1823,21 @@ class PostgresCoordination(_PGBase):
         self, key: str, *, owner: str, ttl: float, now: datetime
     ) -> Any | None:
         async def txn(cursor: Any) -> Any | None:
-            await cursor.execute("SELECT fence, owner, expires FROM tf_locks WHERE key=%s FOR UPDATE", (key,))
-            row = await cursor.fetchone()
-            if row is not None:
-                data = _describe(cursor, row)
-                now_ts = to_utc(now).timestamp()
-                if data["owner"] is not None and data["expires"] is not None and float(data["expires"]) > now_ts:
-                    return None
-                new_fence = int(data["fence"]) + 1
-            else:
-                new_fence = 1
-            expires = to_utc(now).timestamp() + ttl
+            now_ts = to_utc(now).timestamp()
+            expires = now_ts + ttl
+            # One statement, so that a key without a row yet has one winner too.
             await cursor.execute(
-                """INSERT INTO tf_locks (key, owner, fence, expires) VALUES (%s,%s,%s,%s)
+                """INSERT INTO tf_locks AS held (key, owner, fence, expires) VALUES (%s,%s,1,%s)
                    ON CONFLICT (key) DO UPDATE SET owner=EXCLUDED.owner,
-                   fence=EXCLUDED.fence, expires=EXCLUDED.expires""",
-                (key, owner, new_fence, expires),
+                   fence=held.fence + 1, expires=EXCLUDED.expires
+                   WHERE held.owner IS NULL OR held.expires IS NULL OR held.expires <= %s
+                   RETURNING fence""",
+                (key, owner, expires, now_ts),
             )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            new_fence = int(_describe(cursor, row)["fence"])
             from taskflow.backends.base import FenceToken
 
             return FenceToken(key=key, owner=owner, fence=new_fence, expires_at=from_epoch(expires))
@@ -1923,6 +1921,10 @@ class PostgresCoordination(_PGBase):
     ) -> tuple[bool, float]:
         now_ts = to_utc(now).timestamp()
         async def txn(cursor: Any) -> tuple[bool, float]:
+            # Locks a bucket that has no row yet, too.
+            await cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"tf_token_buckets:{key}",)
+            )
             await cursor.execute("SELECT tokens, last_ts FROM tf_token_buckets WHERE key=%s FOR UPDATE", (key,))
             row = await cursor.fetchone()
             if row is not None:

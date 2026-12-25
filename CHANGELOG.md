@@ -73,6 +73,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- PostgreSQL: a coordination lock or `token_bucket` rate limit that several processes
+  use for the first time at the same moment works. All of them got the lock, so with
+  `scheduler_leader_lock` several schedulers led until the next tick, and each could
+  take the full capacity of the bucket.
 - Redis: queue counts (`taskflow queue inspect`, `queue_depth` in the console) are
   read as one snapshot. A message on its way back from an expired lease could be in
   none of them, so a queue that held work looked empty, for example to an autoscaler.
