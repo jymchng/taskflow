@@ -48,7 +48,13 @@ scheduler = Scheduler(
   client scans every 10 seconds. During a rolling upgrade, a priority seen only
   on an old instance can therefore wait about 11 seconds the first time;
   priority 0 and priorities already indexed are found at once.
-- Delivery counters live in `taskflow:q:{queue}:deliveries` hashes.
+- Delivery counters live in `taskflow:q:{queue}:deliveries` hashes. `reject()`
+  uses them to refuse an owner whose message has been delivered again since. If
+  one `RedisQueue` object claims a message again after losing its lease, its
+  first `reject()` is refused too; the message returns when the lease expires.
+- Outbox records being relayed sit in `taskflow:outbox:processing` with a claim
+  in `taskflow:outbox:claims`. If the relay fails or its process dies, they are
+  relayed again once the claim expires (after 30 seconds by default).
 - Persistence data is hash-per-record with index sets; consider Redis AOF
   persistence for durability, and expect O(n) scans for filtered admin lists.
 - Evictions (`maxmemory-policy allkeys-lru`) can silently lose tasks — use
