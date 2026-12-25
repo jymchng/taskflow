@@ -33,8 +33,9 @@ Mapping to code:
 | RUNNING→SUCCEEDED | worker finalize | owned CAS expected `{CLAIMED, RUNNING}` |
 | RUNNING→RETRYING | worker on retryable failure/timeout | owned CAS expected `{CLAIMED, RUNNING}` |
 | RUNNING→QUEUED | draining worker / lease recovery | CAS expected `{CLAIMED, RUNNING}` |
-| RETRYING→QUEUED | `Scheduler._submit_retry` after enqueue | CAS expected `{RETRYING}` |
+| RETRYING→QUEUED | `Scheduler._submit_retry` | owned CAS expected `{RETRYING}` + outbox message; without outbox a CAS after the enqueue |
 | RUNNING→FAILED / TIMED_OUT | worker on exhausted retries | owned CAS + dead letter |
+| QUEUED→FAILED / TIMED_OUT | worker: unknown task / queue-wait deadline | CAS + dead letter |
 | FAILED→QUEUED | `scheduler.retry_task` | CAS + result deleted |
 
 An *owned* CAS also requires the worker's own execution to be running (see

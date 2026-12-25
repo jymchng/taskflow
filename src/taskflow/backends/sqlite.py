@@ -772,6 +772,7 @@ class SQLitePersistence:
             dead_letter=True,
             idempotency=True,
             fenced_transitions=True,
+            transition_effects=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -796,17 +797,7 @@ class SQLitePersistence:
                     dict(row),
                 )
                 if dispatch is not None:
-                    from taskflow.dispatcher.dispatcher import message_to_json
-
-                    conn.execute(
-                        "INSERT OR REPLACE INTO outbox (id, invocation_id, message_json, created_at, sent_at) VALUES (?, ?, ?, ?, NULL)",
-                        (
-                            new_id("out"),
-                            invocation.id,
-                            message_to_json(dispatch),
-                            utcnow().timestamp(),
-                        ),
-                    )
+                    _add_to_outbox(conn, dispatch)
 
             self._db.transaction(txn)
 
@@ -833,6 +824,9 @@ class SQLitePersistence:
         last_error: str | None = None,
         result_id: str | None = None,
         owner: ExecutionClaim | None = None,
+        headers: dict[str, str] | None = None,
+        dispatch: TaskMessage | None = None,
+        dead_letter: DeadLetterRecord | None = None,
     ) -> TaskInvocation | None:
         expected = sorted(state.value for state in expected_from)
 
@@ -871,8 +865,15 @@ class SQLitePersistence:
                 if result_id is not None:
                     sets.append("result_id=?")
                     params.append(result_id)
+                if headers is not None:
+                    sets.append("headers_json=?")
+                    params.append(json.dumps(headers))
                 params.append(invocation_id)
                 conn.execute(f"UPDATE invocations SET {', '.join(sets)} WHERE id=?", params)
+                if dispatch is not None:
+                    _add_to_outbox(conn, dispatch)
+                if dead_letter is not None:
+                    conn.execute(_INSERT_DEAD_LETTER, _dead_letter_values(dead_letter))
                 fresh = conn.execute("SELECT * FROM invocations WHERE id=?", (invocation_id,)).fetchone()
                 return _row_to_invocation(fresh, self._serializer)
 
@@ -1426,34 +1427,7 @@ class SQLitePersistence:
 
     # -- dead letters -------------------------------------------------------------
     async def save_dead_letter(self, record: DeadLetterRecord) -> None:
-        def _write() -> None:
-            self._db.execute(
-                """INSERT OR REPLACE INTO dead_letters
-                   (id, invocation_id, task_name, queue, error, exc_type, attempts, created_at,
-                    resolved, resolved_at, classification, args_json, kwargs_json,
-                    archived, archived_at, tenant)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    record.id,
-                    record.invocation_id,
-                    record.task_name,
-                    record.queue,
-                    record.error,
-                    record.exc_type,
-                    record.attempts,
-                    record.created_at.timestamp() if record.created_at else None,
-                    int(record.resolved),
-                    record.resolved_at.timestamp() if record.resolved_at else None,
-                    record.classification,
-                    record.args_json,
-                    record.kwargs_json,
-                    int(record.archived),
-                    record.archived_at.timestamp() if record.archived_at else None,
-                    record.tenant,
-                ),
-            )
-
-        await self._db.run(_write)
+        await self._db.run(lambda: self._db.execute(_INSERT_DEAD_LETTER, _dead_letter_values(record)))
 
     async def list_dead_letters(
         self, *, limit: int = 50, offset: int = 0, archived: bool | None = False
@@ -2378,6 +2352,44 @@ def _row_to_worker(row: sqlite3.Row) -> WorkerRecord:
         started_at=from_epoch(row["started_at"]) if row["started_at"] else None,
         last_heartbeat=from_epoch(row["last_heartbeat"]) if row["last_heartbeat"] else None,
         capabilities=json.loads(row["capabilities_json"] or "{}"),
+    )
+
+
+_INSERT_DEAD_LETTER = """INSERT OR REPLACE INTO dead_letters
+    (id, invocation_id, task_name, queue, error, exc_type, attempts, created_at,
+    resolved, resolved_at, classification, args_json, kwargs_json,
+    archived, archived_at, tenant)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+
+
+def _dead_letter_values(record: DeadLetterRecord) -> tuple[Any, ...]:
+    return (
+        record.id,
+        record.invocation_id,
+        record.task_name,
+        record.queue,
+        record.error,
+        record.exc_type,
+        record.attempts,
+        record.created_at.timestamp() if record.created_at else None,
+        int(record.resolved),
+        record.resolved_at.timestamp() if record.resolved_at else None,
+        record.classification,
+        record.args_json,
+        record.kwargs_json,
+        int(record.archived),
+        record.archived_at.timestamp() if record.archived_at else None,
+        record.tenant,
+    )
+
+
+def _add_to_outbox(conn: sqlite3.Connection, message: TaskMessage) -> None:
+    from taskflow.dispatcher.dispatcher import message_to_json
+
+    conn.execute(
+        """INSERT INTO outbox (id, invocation_id, message_json, created_at, sent_at)
+           VALUES (?, ?, ?, ?, NULL)""",
+        (new_id("out"), message.invocation_id, message_to_json(message), utcnow().timestamp()),
     )
 
 

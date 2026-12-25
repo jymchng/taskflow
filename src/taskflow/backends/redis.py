@@ -307,6 +307,35 @@ if redis.call('HGET', KEYS[3], 'fence') ~= ARGV[#ARGV] then return 0 end
     + _LUA_CAS
 )
 
+
+
+def _with_effects(cas: str, position: str) -> str:
+    """*cas*, plus an outbox message and a dead letter if it succeeds.
+
+    The last three keys are the outbox, the dead letter and the list of all dead
+    letters. ``ARGV[position]`` holds both as JSON whose leaves are the strings
+    to store. It never equals a quoted state name, so _LUA_CAS skips it.
+    """
+    return f"""
+local function cas()
+{cas}
+end
+if cas() == 0 then return 0 end
+local effects = cjson.decode(ARGV[{position}])
+if effects.dispatch then redis.call('RPUSH', KEYS[#KEYS - 2], effects.dispatch) end
+if effects.dead_letter then
+  for field, value in pairs(effects.dead_letter) do
+    redis.call('HSET', KEYS[#KEYS - 1], field, value)
+  end
+  redis.call('LPUSH', KEYS[#KEYS], effects.dead_letter_id)
+end
+return 1
+"""
+
+
+_LUA_CAS_EFFECTS = _with_effects(_LUA_CAS, "#ARGV")
+_LUA_CAS_OWNED_EFFECTS = _with_effects(_LUA_CAS_OWNED, "#ARGV - 1")  # the fence is last
+
 _LUA_START_EXECUTION = """
 for _, id in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
   local earlier = ARGV[1] .. id
@@ -1040,6 +1069,7 @@ class RedisPersistence(_RedisBase):
             dead_letter=True,
             idempotency=True,
             fenced_transitions=True,
+            transition_effects=True,
         )
 
     # -- helpers ----------------------------------------------------------
@@ -1211,7 +1241,12 @@ class RedisPersistence(_RedisBase):
         last_error: str | None = None,
         result_id: str | None = None,
         owner: ExecutionClaim | None = None,
+        headers: dict[str, str] | None = None,
+        dispatch: TaskMessage | None = None,
+        dead_letter: DeadLetterRecord | None = None,
     ) -> TaskInvocation | None:
+        from taskflow.dispatcher.dispatcher import message_to_json
+
         updates: dict[str, Any] = {"status": to_status.value}
         if worker_id is not None:
             updates["worker_id"] = worker_id
@@ -1227,20 +1262,40 @@ class RedisPersistence(_RedisBase):
             updates["last_error"] = last_error
         if result_id is not None:
             updates["result_id"] = result_id
+        if headers is not None:
+            updates["headers"] = headers
+        keys = [self._inv_key(invocation_id), self.key("idx", "inv", "status")]
         args = [
-            self._inv_key(invocation_id),
-            self.key("idx", "inv", "status"),
             utcnow().timestamp(),
             json.dumps(updates),
             invocation_id,
             # hash values are JSON-encoded; expected states must match exactly
             *[json.dumps(state.value) for state in expected_from],
         ]
-        if owner is None:
-            result = await self._eval(_LUA_CAS, 2, *args)
-        else:
-            args.insert(2, self.key("exe", owner.execution_id))
-            result = await self._eval(_LUA_CAS_OWNED, 3, *args, json.dumps(owner.fence))
+        script = _LUA_CAS if owner is None else _LUA_CAS_OWNED
+        if owner is not None:
+            keys.append(self.key("exe", owner.execution_id))
+        if dispatch is not None or dead_letter is not None:
+            script = _LUA_CAS_EFFECTS if owner is None else _LUA_CAS_OWNED_EFFECTS
+            effects: dict[str, Any] = {}
+            dead_letter_id = ""
+            if dispatch is not None:
+                effects["dispatch"] = message_to_json(dispatch)
+            if dead_letter is not None:
+                dead_letter_id = effects["dead_letter_id"] = dead_letter.id
+                effects["dead_letter"] = {
+                    field: json.dumps(value, default=str)
+                    for field, value in self._dead_letter_mapping(dead_letter).items()
+                }
+            keys += [
+                self.key("outbox"),
+                self.key("dlq", dead_letter_id),
+                self.key("dlq", "all"),
+            ]
+            args.append(json.dumps(effects))
+        if owner is not None:
+            args.append(json.dumps(owner.fence))
+        result = await self._eval(script, len(keys), *keys, *args)
         if not int(result or 0):
             return None
         return await self.get_invocation(invocation_id)
@@ -1811,8 +1866,9 @@ class RedisPersistence(_RedisBase):
         return lost
 
     # -- dead letters --------------------------------------------------------------
-    async def save_dead_letter(self, record: DeadLetterRecord) -> None:
-        mapping = {
+    @staticmethod
+    def _dead_letter_mapping(record: DeadLetterRecord) -> dict[str, Any]:
+        return {
             "id": record.id,
             "invocation_id": record.invocation_id,
             "task_name": record.task_name,
@@ -1830,7 +1886,9 @@ class RedisPersistence(_RedisBase):
             "archived_at": record.archived_at.timestamp() if record.archived_at else None,
             "tenant": record.tenant,
         }
-        await self._hset_json(self.key("dlq", record.id), mapping)
+
+    async def save_dead_letter(self, record: DeadLetterRecord) -> None:
+        await self._hset_json(self.key("dlq", record.id), self._dead_letter_mapping(record))
         await self.client.lpush(self.key("dlq", "all"), record.id)
 
     async def list_dead_letters(

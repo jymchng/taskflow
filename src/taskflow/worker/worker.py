@@ -79,6 +79,7 @@ _task_logger = logging.getLogger("taskflow.task")
 _FROM_QUEUED = frozenset({TaskState.QUEUED})
 _FROM_CLAIMABLE = frozenset({TaskState.QUEUED, TaskState.CLAIMED})
 _FROM_CLAIMED = frozenset({TaskState.CLAIMED})
+_FROM_RUNNING = frozenset({TaskState.RUNNING})
 # States only a running attempt leads out of.
 _STRANDABLE = frozenset({TaskState.RUNNING, TaskState.RETRYING})
 _FROM_EXECUTING = frozenset({TaskState.CLAIMED, TaskState.RUNNING})
@@ -163,6 +164,9 @@ class Worker:
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_requested = asyncio.Event()
         self._fenced = self._supports_fencing()
+        self._effects = getattr(
+            scheduler.persistence.capabilities(), "transition_effects", False
+        )
         self._heartbeat = HeartbeatManager(
             persistence=scheduler.persistence,
             queue=scheduler.queue,
@@ -552,11 +556,29 @@ class Worker:
         if self._fenced:
             changes["owner"] = ExecutionClaim(execution_id, claimed.lease.fence)
         invocation_id = claimed.message.invocation_id
-        updated = await self._scheduler.persistence.transition_invocation(invocation_id, **changes)
+        updated = await self._transition(invocation_id, **changes)
         if updated is None:
             raise _ClaimLostError(
                 f"invocation {invocation_id} is no longer owned by {execution_id}"
             )
+        return updated
+
+    async def _transition(
+        self, invocation_id: str, *, dead_letter: DeadLetterRecord | None = None, **changes: Any
+    ) -> TaskInvocation | None:
+        """Move the invocation, storing its *dead_letter* only if that succeeds.
+
+        Both are one atomic operation, except on a third-party backend without
+        ``transition_effects``: a crash in between loses the dead letter there.
+        """
+        persistence = self._scheduler.persistence
+        if dead_letter is not None and self._effects:
+            changes["dead_letter"] = dead_letter
+        updated: TaskInvocation | None = await persistence.transition_invocation(
+            invocation_id, **changes
+        )
+        if updated is not None and dead_letter is not None and not self._effects:
+            await persistence.save_dead_letter(dead_letter)
         return updated
 
     def _discard_stale(self, invocation_id: str) -> None:
@@ -891,28 +913,25 @@ class Worker:
                 threshold,
             )
 
+        changes: dict[str, Any] = {}
+        headers = dict(invocation.headers or {})
         if will_retry:
-            target = TaskState.RETRYING
-        else:
-            target = TaskState.TIMED_OUT if timed_out else TaskState.RUNNING
-
+            # Carry the poison markers on the record, so that consecutive
+            # failures accumulate across attempts.
+            headers[Headers.POISON_SIGNATURE] = signature
+            headers[Headers.POISON_COUNT] = str(poison_count)
+            if self._effects:
+                changes["headers"] = headers
+        # A final failure stays RUNNING until it is written with its dead letter.
         updated = await self._transition_owned(
             claimed,
             execution_id,
-            to_status=target,
+            to_status=TaskState.RETRYING if will_retry else TaskState.RUNNING,
             expected_from=_FROM_EXECUTING,
             last_error=f"{type(exc).__name__}: {exc}",
             finished_at=utcnow(),
+            **changes,
         )
-        if will_retry:
-            # Carry poison-tracking markers on the record AND on the retry
-            # submission (which re-saves the invocation) so consecutive
-            # failures accumulate across attempts.
-            headers = dict(invocation.headers or {})
-            headers[Headers.POISON_SIGNATURE] = signature
-            headers[Headers.POISON_COUNT] = str(poison_count)
-            updated = updated.copy_with(headers=headers)
-            await persistence.save_invocation(updated)
 
         if len(scheduler.middlewares):
             await scheduler.middlewares.run_on_failure(context, definition, exc)
@@ -943,23 +962,33 @@ class Worker:
             if len(scheduler.middlewares):
                 await scheduler.middlewares.run_on_retry(context, definition, exc, delay)
             retry_message = self._build_retry_message(claimed, delay)
-            # Submitting overwrites the record, and the hooks above may have
-            # outlasted the lease. The attempt finishes only once its retry is
-            # submitted: until then, its lease tells whether this worker died.
+            # The hooks above may have outlasted the lease. The attempt finishes
+            # only once its retry is submitted: until then, its lease tells
+            # whether this worker died.
             await self._renew_claim(claimed, execution_id)
-            await scheduler._submit_retry(updated, retry_message, on_submitted=finish_execution)
+            await scheduler._submit_retry(
+                updated.copy_with(headers=headers),
+                retry_message,
+                owner=ExecutionClaim(execution_id, claimed.lease.fence) if self._fenced else None,
+                on_submitted=finish_execution,
+            )
             await self._safe_ack(claimed)
             self.counts["retried"] += 1
             return
 
         # Exhausted (or poisoned): terminal FAILED / TIMED_OUT + dead letter.
-        final_target = TaskState.TIMED_OUT if timed_out else TaskState.FAILED
         await self._transition_owned(
             claimed,
             execution_id,
-            to_status=final_target,
-            expected_from=frozenset({target}),
+            to_status=TaskState.TIMED_OUT if timed_out else TaskState.FAILED,
+            expected_from=_FROM_RUNNING,
             finished_at=utcnow(),
+            dead_letter=self._build_dead_letter(
+                invocation,
+                exc,
+                attempt,
+                classification="poison" if poison_hit else "exhausted",
+            ),
         )
         await self._save_result(
             invocation, "timeout" if timed_out else "exception", None, exc, definition=definition
@@ -967,15 +996,6 @@ class Worker:
         # Only now: a finished execution no longer proves ownership, and recovery
         # would not find an invocation whose execution is not running.
         await finish_execution()
-        await persistence.save_dead_letter(
-            self._build_dead_letter(
-                invocation,
-                exc,
-                attempt,
-                classification="poison" if poison_hit else "exhausted",
-                timed_out=timed_out,
-            )
-        )
         await self._safe_ack(claimed)
         self.counts["failed"] += 1
         self.counts["dead_lettered"] += 1
@@ -1012,7 +1032,6 @@ class Worker:
         attempt: int,
         *,
         classification: str,
-        timed_out: bool = False,
     ) -> DeadLetterRecord:
         """Enriched dead-letter record: classification + payload snapshot."""
         import json as _json
@@ -1047,17 +1066,13 @@ class Worker:
         logger.error("%s (message %s)", error, message.id)
         invocation = await scheduler.persistence.get_invocation(message.invocation_id)
         if invocation is not None:
-            updated = await scheduler.persistence.transition_invocation(
+            updated = await self._transition(
                 invocation.id,
                 to_status=TaskState.FAILED,
                 expected_from=frozenset({TaskState.PENDING, TaskState.QUEUED, TaskState.SCHEDULED}),
                 last_error=error,
                 finished_at=utcnow(),
-            )
-            if updated is None and await self._defer_if_needed(claimed):
-                return
-            await scheduler.persistence.save_dead_letter(
-                DeadLetterRecord(
+                dead_letter=DeadLetterRecord(
                     id=new_id("dlq"),
                     invocation_id=invocation.id,
                     task_name=invocation.task_name,
@@ -1068,8 +1083,11 @@ class Worker:
                     created_at=utcnow(),
                     classification="unknown_task",
                     tenant=invocation.tenant,
-                )
+                ),
             )
+            if updated is None:  # still running elsewhere, or already finished
+                await self._settle_unclaimable(claimed)
+                return
         await self._safe_ack(claimed)
         self.counts["failed"] += 1
 
@@ -1233,22 +1251,14 @@ class Worker:
             f"queue wait deadline exceeded: waited {waited:.1f}s "
             f"> budget {definition.queue_wait_timeout}s"
         )
-        updated = await self._scheduler.persistence.transition_invocation(
+        updated = await self._transition(
             invocation.id,
             to_status=TaskState.TIMED_OUT,
             expected_from=_FROM_QUEUED,
             last_error=error,
             finished_at=utcnow(),
             worker_id=self._worker_id,
-        )
-        if updated is None:
-            # Lost the race; the other delivery owns the outcome.
-            await self._settle_unclaimable(claimed)
-            return
-        await self._safe_ack(claimed)
-        self.counts["timed_out"] += 1
-        await self._scheduler.persistence.save_dead_letter(
-            DeadLetterRecord(
+            dead_letter=DeadLetterRecord(
                 id=new_id("dlq"),
                 invocation_id=invocation.id,
                 task_name=invocation.task_name,
@@ -1259,8 +1269,14 @@ class Worker:
                 created_at=utcnow(),
                 classification="queue_wait_timeout",
                 tenant=invocation.tenant,
-            )
+            ),
         )
+        if updated is None:
+            # Lost the race; the other delivery owns the outcome.
+            await self._settle_unclaimable(claimed)
+            return
+        await self._safe_ack(claimed)
+        self.counts["timed_out"] += 1
         self._emit(
             TaskTimedOut(
                 invocation_id=invocation.id,

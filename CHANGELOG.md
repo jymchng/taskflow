@@ -54,6 +54,13 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Cancelling a task while its worker submits a retry can no longer be undone; the
+  task could run again after it was reported as cancelled.
+- A task that fails finally always gets exactly one dead letter. It had none when
+  the worker died just after writing the failure, and a redelivered message of a
+  task no worker knows added a second one. Custom persistence backends should
+  implement the `transition_effects` capability; see
+  `docs/development/custom_backend.md`.
 - `bulk_retry_dead_letters` no longer stops with `ConfigurationError` at a run
   that was already retried. It skips resolved dead letters, retries a run with
   several open ones once, goes on after an entry that cannot be retried, and

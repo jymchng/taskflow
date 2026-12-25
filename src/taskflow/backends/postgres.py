@@ -714,6 +714,7 @@ class PostgresPersistence(_PGBase):
             dead_letter=True,
             idempotency=True,
             fenced_transitions=True,
+            transition_effects=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -726,20 +727,13 @@ class PostgresPersistence(_PGBase):
     async def save_invocation(
         self, invocation: TaskInvocation, *, dispatch: TaskMessage | None = None
     ) -> None:
-        from taskflow.dispatcher.dispatcher import message_to_json
-
         row = _invocation_to_row(invocation, self._serializer)
         columns = list(row)
         placeholders = ", ".join(["%s"] * len(columns))
         assigns = ", ".join(f"{c}=EXCLUDED.{c}" for c in columns if c != "id")
         values = list(row.values())
         if dispatch is not None:
-            values_with_outbox = values + [
-                new_id("out"),
-                dispatch.invocation_id,
-                message_to_json(dispatch),
-                utcnow().timestamp(),
-            ]
+            values_with_outbox = [*values, *_outbox_values(dispatch)]
             await self._transaction(
                 _write_invocation_with_outbox(columns, placeholders, assigns, values_with_outbox)
             )
@@ -768,6 +762,9 @@ class PostgresPersistence(_PGBase):
         last_error: str | None = None,
         result_id: str | None = None,
         owner: ExecutionClaim | None = None,
+        headers: dict[str, str] | None = None,
+        dispatch: TaskMessage | None = None,
+        dead_letter: DeadLetterRecord | None = None,
     ) -> TaskInvocation | None:
         expected = sorted(state.value for state in expected_from)
         sets: list[str] = ["status=%s", "updated_at=(SELECT EXTRACT(EPOCH FROM now()))"]
@@ -793,6 +790,9 @@ class PostgresPersistence(_PGBase):
         if result_id is not None:
             sets.append("result_id=%s")
             params.append(result_id)
+        if headers is not None:
+            sets.append("headers_json=%s")
+            params.append(json.dumps(headers))
 
         owned = ""
         owner_params: tuple[Any, ...] = ()
@@ -815,7 +815,14 @@ class PostgresPersistence(_PGBase):
                 (*params, invocation_id, expected, *owner_params),
             )
             row = await cursor.fetchone()
-            return _row_to_invocation(_describe(cursor, row), self._serializer) if row else None
+            if row is None:
+                return None
+            updated = _row_to_invocation(_describe(cursor, row), self._serializer)
+            if dispatch is not None:
+                await cursor.execute(_INSERT_OUTBOX, _outbox_values(dispatch))
+            if dead_letter is not None:
+                await cursor.execute(_INSERT_DEAD_LETTER, _dead_letter_values(dead_letter))
+            return updated
 
         return await self._transaction(txn)
 
@@ -1277,32 +1284,7 @@ class PostgresPersistence(_PGBase):
 
     # -- dead letters --------------------------------------------------------------
     async def save_dead_letter(self, record: DeadLetterRecord) -> None:
-        await self._execute(
-            """INSERT INTO tf_dead_letters
-               (id, invocation_id, task_name, queue, error, exc_type, attempts, created_at,
-                resolved, resolved_at, classification, args_json, kwargs_json, archived,
-                archived_at, tenant)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (id) DO NOTHING""",
-            (
-                record.id,
-                record.invocation_id,
-                record.task_name,
-                record.queue,
-                record.error,
-                record.exc_type,
-                record.attempts,
-                record.created_at.timestamp() if record.created_at else None,
-                record.resolved,
-                record.resolved_at.timestamp() if record.resolved_at else None,
-                record.classification,
-                record.args_json,
-                record.kwargs_json,
-                record.archived,
-                record.archived_at.timestamp() if record.archived_at else None,
-                record.tenant,
-            ),
-        )
+        await self._execute(_INSERT_DEAD_LETTER, _dead_letter_values(record))
 
     async def list_dead_letters(
         self, *, limit: int = 50, offset: int = 0, archived: bool | None = False
@@ -2154,6 +2136,46 @@ def _row_to_worker(row: dict[str, Any]) -> WorkerRecord:
     )
 
 
+_INSERT_DEAD_LETTER = """INSERT INTO tf_dead_letters
+    (id, invocation_id, task_name, queue, error, exc_type, attempts, created_at,
+    resolved, resolved_at, classification, args_json, kwargs_json, archived,
+    archived_at, tenant)
+    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+    ON CONFLICT (id) DO NOTHING"""
+
+
+def _dead_letter_values(record: DeadLetterRecord) -> tuple[Any, ...]:
+    return (
+        record.id,
+        record.invocation_id,
+        record.task_name,
+        record.queue,
+        record.error,
+        record.exc_type,
+        record.attempts,
+        record.created_at.timestamp() if record.created_at else None,
+        record.resolved,
+        record.resolved_at.timestamp() if record.resolved_at else None,
+        record.classification,
+        record.args_json,
+        record.kwargs_json,
+        record.archived,
+        record.archived_at.timestamp() if record.archived_at else None,
+        record.tenant,
+    )
+
+
+_INSERT_OUTBOX = """INSERT INTO tf_outbox (id, invocation_id, message_json, created_at, sent_at)
+    VALUES (%s,%s,%s,%s,NULL)
+    ON CONFLICT (id) DO NOTHING"""
+
+
+def _outbox_values(message: TaskMessage) -> tuple[Any, ...]:
+    from taskflow.dispatcher.dispatcher import message_to_json
+
+    return (new_id("out"), message.invocation_id, message_to_json(message), utcnow().timestamp())
+
+
 def _row_to_dead_letter(row: dict[str, Any]) -> DeadLetterRecord:
     def _ts(key: str) -> datetime | None:
         value = row.get(key)
@@ -2259,12 +2281,7 @@ def _write_invocation_with_outbox(columns: list[str], placeholders: str, assigns
                 ON CONFLICT (id) DO UPDATE SET {assigns}""",
             invocation_values,
         )
-        await cursor.execute(
-            """INSERT INTO tf_outbox (id, invocation_id, message_json, created_at, sent_at)
-               VALUES (%s,%s,%s,%s,NULL)
-               ON CONFLICT (id) DO NOTHING""",
-            outbox_values,
-        )
+        await cursor.execute(_INSERT_OUTBOX, outbox_values)
 
     return txn
 
