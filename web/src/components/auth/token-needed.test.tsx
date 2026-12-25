@@ -110,14 +110,20 @@ describe("an action refused for want of a token", () => {
   it("keeps a submission while the user visits Settings", async () => {
     open("/submissions");
     const user = userEvent.setup();
-    await screen.findByRole("option", { name: /reports\.sync/ });
-    await user.selectOptions(screen.getByLabelText("Task"), "reports.sync");
-    await user.type(screen.getByLabelText("Queue"), "slow");
-    await user.click(screen.getByRole("button", { name: "Submit" }));
+    // The list's filter has a task field too.
+    const form = async () =>
+      within((await screen.findByLabelText("Queue")).closest("form")!);
+    const task = { name: /reports\.sync/ };
+    await (await form()).findByRole("option", task);
+    await user.selectOptions((await form()).getByLabelText("Task"), "reports.sync");
+    await user.type((await form()).getByLabelText("Queue"), "slow");
+    await user.click((await form()).getByRole("button", { name: "Submit" }));
 
     await visitSettings(user, "Couldn't submit the task");
     await user.click(screen.getAllByRole("link", { name: "Submissions" })[0]);
-    expect(await screen.findByLabelText("Queue")).toHaveValue("slow");
+    expect((await form()).getByLabelText("Queue")).toHaveValue("slow");
+    await (await form()).findByRole("option", task);
+    expect((await form()).getByLabelText("Task")).toHaveValue("reports.sync");
   }, 20_000);
 
   it("keeps an edit, and says what is needed for run-now", async () => {
