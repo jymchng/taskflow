@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -12,10 +13,12 @@ from tests.contract.services import (
     reset_postgres,
 )
 
+from taskflow.checkpoints import CheckpointManager
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
 from taskflow.persistence.models import (
     DeadLetterRecord,
+    EventRecord,
     ExecutionRecord,
     ScheduleRecord,
     WorkerRecord,
@@ -843,3 +846,83 @@ async def test_redis_recovery_does_not_expire_a_lease_renewed_meanwhile(monkeypa
     assert await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0) == []
     monkeypatch.undo()
     assert (await persistence.get_invocation("inv-lease")).status is TaskState.RUNNING
+
+
+JSON_VALUES = [
+    {"a": [1, {"b": None}]}, {}, [1, "a", None], [], "text", "", "null", '"quoted"', "nul\x00 \ud800",
+    None, 0, 1, True, False, 1.5, -0.0, 1e16, 10**30, [float("nan"), float("inf"), float("-inf")],
+]
+
+
+@pytest.mark.parametrize("value", JSON_VALUES, ids=repr)
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_json_values_round_trip(stack, value):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    manager = CheckpointManager(invocation_id="i", task_name="t", store=persistence)
+    await manager.save(value)
+    # repr tells 1 from True and 1.0, and shows NaN.
+    assert repr((await manager.load()).payload) == repr(value)
+
+    text = json.dumps(value)
+    await persistence.append_event(
+        EventRecord(
+            id="e", event_type="t", payload_json=text, attributes_json=text,
+            occurred_at=datetime.now(tz=UTC),
+        )
+    )
+    listed = (await persistence.list_events()).items[0]
+    for event in (await persistence.get_event("e"), listed):
+        assert repr(json.loads(event.payload_json)) == repr(value)
+        assert repr(json.loads(event.attributes_json)) == repr(value)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_instances_starting_together_do_not_deadlock(stack):
+    persistence, _results, _coord = stack
+    for _ in range(5):
+        await asyncio.gather(*(persistence.connect() for _ in range(8)))
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_reads_json_stored_as_jsonb_by_earlier_versions(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    for table, column in (
+        ("tf_checkpoints", "payload_json"),
+        ("tf_events", "payload_json"),
+        ("tf_events", "attributes_json"),
+    ):
+        await persistence._execute(
+            f"""ALTER TABLE {table} ALTER COLUMN {column} DROP DEFAULT,
+                ALTER COLUMN {column} TYPE JSONB USING {column}::jsonb,
+                ALTER COLUMN {column} SET DEFAULT '{{}}'::jsonb"""
+        )
+    values = [{"a": 1}, [1, "a"], "text", "{}", None, 0, False]
+
+    async def store_like_earlier_versions(prefix: str) -> None:
+        for index, value in enumerate(values):
+            await persistence._execute(
+                """INSERT INTO tf_checkpoints (invocation_id, task_name, payload_json)
+                   VALUES (%s, 't', %s::jsonb)""",
+                (f"{prefix}{index}", json.dumps(value)),
+            )
+            await persistence._execute(
+                """INSERT INTO tf_events (id, event_type, payload_json, attributes_json)
+                   VALUES (%s, 't', %s::jsonb, %s::jsonb)""",
+                (f"{prefix}{index}", json.dumps(value), json.dumps(value)),
+            )
+
+    await store_like_earlier_versions("before")
+    # Several instances may start at once.
+    await asyncio.gather(*(persistence.connect() for _ in range(4)))
+    # An instance of an earlier version may still be running next to them.
+    await store_like_earlier_versions("after")
+    for prefix in ("before", "after"):
+        for index, value in enumerate(values):
+            checkpoint = await persistence.get_checkpoint(f"{prefix}{index}")
+            event = await persistence.get_event(f"{prefix}{index}")
+            for text in (checkpoint.payload_json, event.payload_json, event.attributes_json):
+                assert repr(json.loads(text)) == repr(value)

@@ -130,6 +130,14 @@ versions follow [Semantic Versioning](https://semver.org).
   JSON quotes around their format and type, so every result failed with
   `ConfigurationError`. Results stored by earlier versions become readable,
   `expires_at` is kept, and overwriting a result also replaces its TTL.
+- PostgreSQL: checkpoints that are not a JSON object load again (a list or string
+  raised `CheckpointError`; `None`, `0`, `False` and empty values came back as
+  `{}`), and event payloads that are lists are returned as valid JSON. NaN,
+  infinity and `"\u0000"` can be saved, as on the other backends. The checkpoint
+  and event JSON columns become `TEXT` on the first connect; see
+  `docs/backends/postgres.md` before upgrading a large event log.
+- PostgreSQL: instances that start at the same moment no longer fail with
+  `deadlock detected` while they create the tables.
 
 ### Performance
 

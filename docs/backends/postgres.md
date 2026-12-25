@@ -65,3 +65,11 @@ limitation).
   bloat on `tf_messages`.
 - Pool sizes: keep `pool_size` ≥ worker concurrency per process.
 - Claims use `now()` (server clock) — worker host clock drift is tolerated.
+- Checkpoint and event payloads are stored as JSON text (`TEXT`), so every value
+  reads back as it was saved, including NaN and `"\u0000"`. Earlier versions used
+  `JSONB`; the first connect of this version converts the columns. That rewrites
+  `tf_events` under an exclusive lock, so plan for it if the event log is large.
+  Instances of earlier versions keep working on the converted tables, but one
+  that is already running can fail its first checkpoint or event read per pooled
+  connection ("cached plan must not change result type"). Your own SQL needs a
+  cast: `payload_json::jsonb ->> 'key'`.
