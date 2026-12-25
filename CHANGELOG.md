@@ -146,6 +146,10 @@ versions follow [Semantic Versioning](https://semver.org).
   The "cannot reach" errors of the Redis and PostgreSQL backends contained the
   password as well. It is now shown as `***`. Change passwords that such an
   endpoint or your logs may have exposed.
+- Security: `redact_mapping`, and with it `AdminAPI.inspect_task`, only hid a
+  sensitive value when it was a string. A dict, list or number under a key such as
+  `password`, and a dict under a key declared in `sensitive_args`, stayed readable.
+  They now show as `***`, which also applies to numbers such as `max_tokens`.
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the

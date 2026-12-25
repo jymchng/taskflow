@@ -71,19 +71,21 @@ def redact_mapping(
     """Return a copy of *values* safe for logging.
 
     ``SecretRef`` instances, values under sensitive-looking keys and values
-    under explicitly declared ``sensitive_keys`` are replaced with ``***``.
+    under explicitly declared ``sensitive_keys`` are replaced with ``***``,
+    whatever their type. ``None`` and booleans under a key that only looks
+    sensitive stay visible.
     Nested mappings are redacted one level deep.
     """
     declared = {k.lower() for k in (sensitive_keys or ())}
     redacted: dict[str, Any] = {}
     for key, value in values.items():
         key_str = str(key)
-        if isinstance(value, SecretRef):
+        if isinstance(value, SecretRef) or key_str.lower() in declared or (
+            _is_sensitive_key(key_str) and value is not None and not isinstance(value, bool)
+        ):
             redacted[key_str] = REDACTED
         elif isinstance(value, Mapping) and _depth < 1:
             redacted[key_str] = redact_mapping(value, sensitive_keys=sensitive_keys, _depth=_depth + 1)
-        elif key_str.lower() in declared or (_is_sensitive_key(key_str) and isinstance(value, str)):
-            redacted[key_str] = REDACTED
         else:
             redacted[key_str] = value
     return redacted
