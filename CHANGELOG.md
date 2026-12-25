@@ -52,6 +52,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Notifications: the Discord, Telegram and email channels no longer block the
+  event loop while they talk to the service, which froze heartbeats and every
+  running async task, and made `attempt_timeout` ineffective. Blocking calls now
+  run in a few threads owned by each channel. See `docs/notifications.md`.
 - Two `@event_handler(..., dedup=True)` handlers without a `name` on the same
   event type shared one identity, so the second never ran. Registering the
   second now raises `ConfigurationError` asking for a `name`. Existing
