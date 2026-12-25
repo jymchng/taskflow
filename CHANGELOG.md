@@ -50,6 +50,9 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
+- Web console: editing the interval of a fixed-delay schedule
+  (`fixed_rate: false`) keeps it fixed-delay instead of silently switching it
+  to fixed rate.
 
 ### Performance
 
