@@ -1357,6 +1357,22 @@ class Scheduler:
             except PayloadTooLargeError as exc:
                 await self._record_refused_fire(invocation, exc)
                 return
+        elif self._transition_effects:
+            # Never save it whole: that would undo a cancel since it was read.
+            queued = await self.persistence.transition_invocation(
+                invocation.id,
+                to_status=TaskState.QUEUED,
+                expected_from=frozenset({TaskState.SCHEDULED, TaskState.QUEUED}),
+                scheduled_at=invocation.scheduled_at,
+                dispatch=message if self._uses_outbox_dispatch() else None,
+            )
+            if queued is None:
+                logger.info("one-shot run %s was cancelled as it fired", invocation.id)
+                return
+            if not self._uses_outbox_dispatch():
+                await self.dispatcher.enqueue_message(message)
+            self.metrics.incr("taskflow_tasks_enqueued")
+            return
         await self._dispatch_or_outbox(invocation, message)
         self.metrics.incr("taskflow_tasks_enqueued")
 
@@ -1404,8 +1420,7 @@ class Scheduler:
             "expected_from": frozenset({TaskState.RETRYING}),
             "next_retry_at": message.ready_at,
         }
-        effects = getattr(self.persistence.capabilities(), "transition_effects", False)
-        if effects and self._uses_outbox_dispatch():
+        if self._transition_effects and self._uses_outbox_dispatch():
             if owner is not None:
                 changes["owner"] = owner
             requeued = await self.persistence.transition_invocation(
@@ -1417,7 +1432,7 @@ class Scheduler:
                     raise LeaseLostError(f"invocation {invocation.id} was taken over")
             await on_submitted()
         else:
-            if not effects:  # third-party backend: also stores the new headers
+            if not self._transition_effects:  # third-party backend: also stores the new headers
                 await self.persistence.save_invocation(invocation)
             await self.dispatcher.enqueue_message(message)
             await on_submitted()
@@ -1432,6 +1447,10 @@ class Scheduler:
                 queue=invocation.queue,
             )
         )
+
+    @property
+    def _transition_effects(self) -> bool:
+        return bool(getattr(self.persistence.capabilities(), "transition_effects", False))
 
     def _uses_outbox_dispatch(self) -> bool:
         """Whether engine dispatches go through the transactional outbox.

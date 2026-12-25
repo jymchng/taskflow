@@ -1432,7 +1432,8 @@ async def test_transition_writes_its_effects_atomically(stack, owned):
             "inv-effects",
             to_status=TaskState.FAILED,
             expected_from=frozenset({expected, TaskState.PENDING}),
-            headers={"new": "\u00e9/\"x\""},
+            headers={"new": '\u00e9/"x"'},
+            scheduled_at=now + timedelta(hours=1),
             dispatch=TaskMessage(
                 id=f"msg-{name}",
                 invocation_id="inv-effects",
@@ -1462,14 +1463,16 @@ async def test_transition_writes_its_effects_atomically(stack, owned):
         assert await move(TaskState.CLAIMED, fence=2, name="wrong-fence") is None
     unchanged = await persistence.get_invocation("inv-effects")
     assert (unchanged.status, unchanged.headers) == (TaskState.CLAIMED, {"old": "1"})
+    assert unchanged.scheduled_at is None
     assert await persistence.count_unsent_outbox() == 0
     assert (await persistence.list_dead_letters(archived=None)).total == 0
 
     updated = await move(TaskState.CLAIMED, name="done")
     stored = await persistence.get_invocation("inv-effects")
     assert stored.copy_with(updated_at=now) == updated.copy_with(updated_at=now)
-    assert (updated.status, updated.headers) == (TaskState.FAILED, {"new": "\u00e9/\"x\""})
+    assert (updated.status, updated.headers) == (TaskState.FAILED, {"new": '\u00e9/"x"'})
     assert updated.args == ((1, 2),)
+    assert abs(updated.scheduled_at - now - timedelta(hours=1)) < timedelta(milliseconds=1)
     assert (await persistence.count_by_status([TaskState.FAILED])) == {"failed": 1}
     [letter] = (await persistence.list_dead_letters()).items
     assert letter == await persistence.get_dead_letter("dlq-done")

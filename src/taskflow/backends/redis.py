@@ -1243,6 +1243,7 @@ class RedisPersistence(_RedisBase):
         result_id: str | None = None,
         owner: ExecutionClaim | None = None,
         headers: dict[str, str] | None = None,
+        scheduled_at: datetime | None = None,
         dispatch: TaskMessage | None = None,
         dead_letter: DeadLetterRecord | None = None,
     ) -> TaskInvocation | None:
@@ -1265,6 +1266,8 @@ class RedisPersistence(_RedisBase):
             updates["result_id"] = result_id
         if headers is not None:
             updates["headers"] = headers
+        if scheduled_at is not None:
+            updates["scheduled_at"] = scheduled_at.timestamp()
         keys = [self._inv_key(invocation_id), self.key("idx", "inv", "status")]
         args = [
             utcnow().timestamp(),

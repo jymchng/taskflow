@@ -469,6 +469,7 @@ class MemoryPersistence:
         result_id: str | None = None,
         owner: ExecutionClaim | None = None,
         headers: dict[str, str] | None = None,
+        scheduled_at: datetime | None = None,
         dispatch: TaskMessage | None = None,
         dead_letter: DeadLetterRecord | None = None,
     ) -> TaskInvocation | None:
@@ -501,6 +502,8 @@ class MemoryPersistence:
                 updates["result_id"] = result_id
             if headers is not None:
                 updates["headers"] = dict(headers)
+            if scheduled_at is not None:
+                updates["scheduled_at"] = scheduled_at
             updated = invocation.copy_with(**updates)
             self._invocations[invocation_id] = updated
             if dispatch is not None:

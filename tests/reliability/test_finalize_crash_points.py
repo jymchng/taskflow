@@ -12,15 +12,16 @@ import inspect
 import sys
 import uuid
 from contextvars import ContextVar
+from datetime import timedelta
 
 import pytest
 from tests.contract.services import fake_redis_client, require_postgres, require_redis
 from tests.fixtures.helpers import fast_config
 
 from taskflow import Scheduler, task
-from taskflow._utils import new_id
+from taskflow._utils import new_id, utcnow
 from taskflow.backends import memory, redis, sqlite
-from taskflow.core.states import ExecutionStatus, TaskState
+from taskflow.core.states import ExecutionStatus, TaskState, terminal_states
 from taskflow.dispatcher.dispatcher import Dispatcher
 from taskflow.exceptions import TaskExecutionError, TaskTimeoutError
 from taskflow.persistence.models import ExecutionRecord
@@ -166,13 +167,18 @@ async def dead_letters(scheduler, invocation_id: str) -> list:
 
 
 async def nothing_left_to_deliver(backends) -> None:
+    unfinished = [state for state in TaskState if state not in terminal_states()]
     left = None
     try:
         async with asyncio.timeout(20):
             while True:
                 stats = await backends["queue"].stats("default")
                 left = [stats, await backends["persistence"].count_unsent_outbox()]
-                if not (stats.ready or stats.delayed or stats.in_flight or left[1]):
+                # Redis stats are not a snapshot: a message on its way back from
+                # an expired lease can be in none of the counts.
+                left.append(await backends["persistence"].count_by_status(unfinished))
+                counts = (stats.ready, stats.delayed, stats.in_flight, left[1])
+                if not any((*counts, *left[2].values())):
                     return
                 await asyncio.sleep(0.02)
     except TimeoutError:
@@ -468,3 +474,36 @@ async def test_task_that_never_starts_gets_one_dead_letter(new_backends, reason)
     status = TaskState.FAILED if reason == "unknown_task" else TaskState.TIMED_OUT
     wrong = [f"died at {o[-1]}: {o[:2]}" for o in outcomes if o[:2] != (status, [reason])]
     assert not wrong, "\n".join(wrong)
+
+
+@pytest.mark.parametrize("outbox", [True, False])
+async def test_one_off_cancelled_as_it_fires_does_not_run(new_backends, outbox):
+    """The engine has read the scheduled run, and is about to queue it."""
+    starts, cancelled = [], []
+
+    @task(name="crash.one_off")
+    async def body() -> None:
+        starts.append(1)
+
+    backends = new_backends()
+    async with running(backends, body) as (scheduler, worker):
+        scheduler._outbox_dispatch = outbox
+        await scheduler._engine.stop()  # only the tick below fires
+        run_at = utcnow() + timedelta(seconds=0.05)
+        handle = await scheduler.schedule_once(body, run_at=run_at)
+        submit = scheduler._engine._submit
+
+        async def cancel_first(invocation, message):
+            cancelled.append(await handle.cancel())
+            await submit(invocation, message)
+
+        scheduler._engine._submit = cancel_first
+        async with asyncio.timeout(20):
+            while not cancelled:
+                await asyncio.sleep(0.02)
+                await scheduler._engine.tick_once()
+        assert cancelled == [True]
+        await scheduler.dispatcher.drain_outbox()
+        await worker.start()
+        await nothing_left_to_deliver(backends)
+        assert (await handle.status(), starts) == (TaskState.CANCELLED, [])

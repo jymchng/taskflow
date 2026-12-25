@@ -95,10 +95,11 @@ backend is first-class: implement the protocol, pass the suite, ship it.
   running executions `LOST`. Without the capability workers never pass `owner`,
   log a warning, and cannot stop a stale worker from overwriting a newer claim.
 - **Transition effects**: declare `transition_effects=True` only if
-  `transition_invocation()` also takes `headers`, `dispatch` and `dead_letter`,
-  and writes all of them in the same atomic operation as the status, or none if
-  the transition is refused. Without it a crash can leave a failed task without
-  a dead letter, and a cancel during a retry can be undone.
+  `transition_invocation()` also takes `headers`, `scheduled_at`, `dispatch` and
+  `dead_letter`, and writes all of them in the same atomic operation as the
+  status, or none if the transition is refused. Without it a crash can leave a
+  failed task without a dead letter, and a cancel can be undone while a retry is
+  submitted or a one-off run fires.
 - **One-offs**: implement `save_scheduled_invocation(invocation, schedule)` so
   that both records are stored or neither. It is optional: without it, or if a
   subclass of a built-in backend overrides only `save_invocation` or

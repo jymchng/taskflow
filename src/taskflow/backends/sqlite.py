@@ -820,6 +820,7 @@ class SQLitePersistence:
         result_id: str | None = None,
         owner: ExecutionClaim | None = None,
         headers: dict[str, str] | None = None,
+        scheduled_at: datetime | None = None,
         dispatch: TaskMessage | None = None,
         dead_letter: DeadLetterRecord | None = None,
     ) -> TaskInvocation | None:
@@ -863,6 +864,9 @@ class SQLitePersistence:
                 if headers is not None:
                     sets.append("headers_json=?")
                     params.append(json.dumps(headers))
+                if scheduled_at is not None:
+                    sets.append("scheduled_at=?")
+                    params.append(scheduled_at.timestamp())
                 params.append(invocation_id)
                 conn.execute(f"UPDATE invocations SET {', '.join(sets)} WHERE id=?", params)
                 if dispatch is not None:
@@ -1434,7 +1438,9 @@ class SQLitePersistence:
 
     # -- dead letters -------------------------------------------------------------
     async def save_dead_letter(self, record: DeadLetterRecord) -> None:
-        await self._db.run(lambda: self._db.execute(_INSERT_DEAD_LETTER, _dead_letter_values(record)))
+        await self._db.run(
+            lambda: self._db.execute(_INSERT_DEAD_LETTER, _dead_letter_values(record))
+        )
 
     async def list_dead_letters(
         self, *, limit: int = 50, offset: int = 0, archived: bool | None = False

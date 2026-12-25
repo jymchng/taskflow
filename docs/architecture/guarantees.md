@@ -199,6 +199,7 @@ A run that fails again after a manual retry gets another one. Two exceptions:
 - Pending/queued/retrying: CAS to `CANCELLED`; queued messages are acked
   without executing at claim time. A worker about to submit a retry does not
   bring the task back: it changes the status only while it is still `RETRYING`.
+  The same holds for a one-off run (`schedule_once`) cancelled as it fires.
   Workers of earlier versions, and backends without the `transition_effects`
   capability, can still undo a cancel at that moment.
 - Running: cooperative — the executor cancels the asyncio task (async kinds)

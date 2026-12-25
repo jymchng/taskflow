@@ -27,7 +27,7 @@ Mapping to code:
 | Transition | Where | Mechanism |
 |---|---|---|
 | PENDING→SCHEDULED | `schedule_once` / `enqueue_at` | direct persist |
-| SCHEDULED→QUEUED | engine fires a pre-created invocation | persist copy |
+| SCHEDULED→QUEUED | engine fires a pre-created invocation | CAS expected `{SCHEDULED, QUEUED}` + outbox message |
 | QUEUED→CLAIMED | worker claim | **CAS** expected `{QUEUED, CLAIMED}` |
 | CLAIMED→RUNNING | worker before execution | owned CAS expected `{CLAIMED}` |
 | RUNNING→SUCCEEDED | worker finalize | owned CAS expected `{CLAIMED, RUNNING}` |

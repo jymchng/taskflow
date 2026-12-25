@@ -164,9 +164,7 @@ class Worker:
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_requested = asyncio.Event()
         self._fenced = self._supports_fencing()
-        self._effects = getattr(
-            scheduler.persistence.capabilities(), "transition_effects", False
-        )
+        self._effects = getattr(scheduler.persistence.capabilities(), "transition_effects", False)
         self._heartbeat = HeartbeatManager(
             persistence=scheduler.persistence,
             queue=scheduler.queue,

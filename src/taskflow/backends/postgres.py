@@ -763,6 +763,7 @@ class PostgresPersistence(_PGBase):
         result_id: str | None = None,
         owner: ExecutionClaim | None = None,
         headers: dict[str, str] | None = None,
+        scheduled_at: datetime | None = None,
         dispatch: TaskMessage | None = None,
         dead_letter: DeadLetterRecord | None = None,
     ) -> TaskInvocation | None:
@@ -793,6 +794,9 @@ class PostgresPersistence(_PGBase):
         if headers is not None:
             sets.append("headers_json=%s")
             params.append(json.dumps(headers))
+        if scheduled_at is not None:
+            sets.append("scheduled_at=%s")
+            params.append(to_utc(scheduled_at).timestamp())
 
         owned = ""
         owner_params: tuple[Any, ...] = ()
