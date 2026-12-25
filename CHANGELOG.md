@@ -88,6 +88,10 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
 - `list_workflows` returns the newest workflow first in a stable order on every
   backend, and documents (dicts) also on the memory backend. On Redis, workflows
   started by an earlier version have no creation time and are listed last.
+- Cancelling a running task reports success only if the attempt was asked to stop. For a
+  task that runs in another process or is just finishing, `cancel()` now returns `False`
+  and `taskflow task cancel` exits with `1` and says why. Scripts that relied on exit
+  code `0` must change; the task itself behaves as before.
 - `bulk_retry_dead_letters` retries a run with several open dead letters once, goes on
   after an entry that cannot be retried, and lists those in `failed` on the returned
   list. It stopped with `ConfigurationError`.
@@ -129,6 +133,7 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   returns although an async task suppresses cancellation.
 - SQLite: blocking synchronous tasks no longer hold up the store. When they filled the
   thread pool they shared with it, leases were not renewed.
+- `cancel()` reaches a running task on its sixth or later attempt.
 - A child process that dies no longer makes every later process task fail, nor the
   others running at that moment. See `docs/guides/tasks.md`.
 - A manual retry whose enqueue fails puts the run back to `failed` or `timed_out`
@@ -165,6 +170,9 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   a concurrent change or repeats a run, and an edit that is refused changes nothing.
   `taskflow schedule recalc` waits for a `start_at` that is still ahead.
 - A schedule no longer runs once after its `end_at`.
+- Event-triggered schedules (`@schedule(on_event=...)`) stop at `max_runs` and count their
+  runs correctly, also with simultaneous events and several schedulers. They ran on every
+  event.
 - Daylight saving time: when clocks go back, periodic expressions such as
   `*/15 * * * *` run through both passes of the repeated hour. When clocks go forward,
   cron expressions and calendar rules no longer lose a fire.
@@ -201,6 +209,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   task no longer loses it.
 - Paused, disabled, completed or leased schedules no longer starve due ones.
 - A workflow is listed only under its current status.
+- Queue counts are read as one snapshot. A queue that held work could look empty, for
+  example to an autoscaler that uses `taskflow queue inspect`.
 - A timeout or missing permission while connecting is reported as such, not as "Lua
   scripting is not available".
 
@@ -211,6 +221,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
 - Checkpoints that are not a JSON object load again, and NaN, infinity and `"\u0000"`
   can be saved. The checkpoint and event JSON columns become `TEXT` on the first
   connect; see `docs/backends/postgres.md` before upgrading a large event log.
+- A coordination lock or `token_bucket` rate limit that several processes use for the
+  first time at the same moment works. All of them got the lock, or the full capacity.
 - Starting an instance no longer fails with `deadlock detected`, or makes others fail,
   while they start or work. On an up-to-date database it takes no table locks.
 
@@ -267,6 +279,8 @@ optional, and without it a backend keeps the gaps of 0.3.0. See
   keys.
 - Redis: recovery of crashed workers looks up unfinished tasks only. It read every stored
   execution every 5 seconds.
+- PostgreSQL: `overlap_policy` looks up the runs of a schedule by index instead of
+  scanning all invocations twice on every fire. The first start builds the index.
 - Starting a workflow takes one write transaction less.
 
 ## [0.3.0] - 2026-12-21

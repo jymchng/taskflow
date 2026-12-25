@@ -4,14 +4,13 @@ The short version: stop **every** 0.3.0 process, back up the store, uninstall th
 package `taskflow`, install `aiotaskflow`, and start 0.4.0 without editing your
 `@schedule()` declarations. Do not run the two versions side by side.
 
-<!-- TODO(#389): replace the interim test results in this file with the final
-report: Redis mixed run, going back to 0.3.0, PostgreSQL unfinished work. -->
-
 **What was tested.** Small stores written by 0.3.0 (about 35 tasks, 16 schedules
 and 6 workflows, some of them unfinished) were opened with a development version of
-0.4.0. On SQLite and Redis 7 the checked records stayed readable and unfinished
-work completed. Tasks that were running when 0.3.0 was killed ran again. Larger
-stores were not tested. Try the upgrade on a copy of yours first.
+0.4.0, on SQLite, Redis 7 and PostgreSQL 16 (with a patched 0.3.0, see
+[below](#postgresql)). All unfinished work ran to the end, no task was left `queued`,
+`claimed` or `running`, and schedules kept their next run. Tasks that were running
+when 0.3.0 was killed ran again. Larger stores were not tested. Try the upgrade on a
+copy of yours first.
 
 ## Before
 
@@ -94,13 +93,13 @@ only if you patched 0.3.0 or ran a development version.
 The first start converts the JSON columns of `tf_checkpoints` and `tf_events` from
 `JSONB` to `TEXT`. PostgreSQL rewrites both tables under an exclusive lock, so
 nothing can read or write them meanwhile, and it needs free disk space for a second
-copy. A start that converted 250,000 events (102 MB) took 11 s on a busy 4-core
-machine, and up to 20 s with two processes starting together. If it is interrupted,
+copy and about as much again for the write-ahead log. With payloads of 250 bytes,
+100,000 events took 2 s and 1,000,000 events 25 s. If it is interrupted,
 the next start does it again. Your own SQL on these columns needs a cast, for
 example `payload_json::jsonb ->> 'key'`.
 
-An index on `tf_workflows` is also added, which blocks writes to that table while
-it is built.
+Indexes on `tf_workflows` and `tf_invocations` are also added. Each blocks writes to
+its table while it is built (0.6 s for 100,000 invocations).
 
 ## After
 
@@ -126,17 +125,24 @@ it is built.
 
 Older processes do not take part in the new checks. While one of them runs:
 
-- tasks and workflow steps can run twice (seen on SQLite and PostgreSQL);
+- tasks and workflow steps can run twice (seen on all three backends);
 - one-off runs that a 0.3.0 scheduler reaches late are dropped, also those that
   0.4.0 created;
 - each start of a 0.3.0 scheduler adds copies of its `@schedule()` declarations;
 - a cancelled task can still run, and a retry or dead letter can be lost;
-- on SQLite, four tasks in one test ended `queued` without a message, so they never
-  ran. The cause is not known;
+- a task whose worker died can stay `queued` without a message and never run: 0.3.0
+  acknowledges its redelivered message too early;
 - on PostgreSQL, starting both versions at the same moment can deadlock.
 
-**Going back to 0.3.0** has not been tested on its own. Restore the backup from
-step 2; work done since then is lost.
+In a test on Redis with both versions, 51 of 56 items ran the right number of times,
+two ran twice and three one-off runs were dropped.
+
+**Going back to 0.3.0** means restoring the backup from step 2; work done since then is
+lost. 0.3.0 does open a store that 0.4.0 has used, but do not rely on that:
+
+- tasks that were running when 0.4.0 was killed can be lost (in one test 1 on SQLite
+  and 3 on Redis, of about 35);
+- on Redis, tasks receive `datetime`, enum and dataclass arguments as strings and lists.
 
 ## Behaviour changes
 
@@ -156,6 +162,9 @@ Scheduling:
 
 Tasks and workers:
 
+- Cancelling a running task succeeds only if the attempt was asked to stop. For a task
+  that runs in another process, `cancel()` returns `False` and `taskflow task cancel`
+  exits with 1; they reported success although the task went on.
 - Arguments larger than `payload_max_bytes` (1 MB by default) are refused with
   `PayloadTooLargeError`. `enqueue()` accepted them.
 - Tasks that run longer than `lease_seconds` (300 s) are no longer started a second
@@ -167,7 +176,6 @@ Tasks and workers:
 - On Redis, `result()` works, also for results 0.3.0 stored, and arguments keep
   types such as `datetime`, `tuple` and `bytes`. Code that converted the strings
   itself must accept the real types.
-
 - `worker start` and `scheduler start` end with exit code `3` when they had to leave a
   synchronous task running. Set `SuccessExitStatus=3` in your own systemd units; the
   ones in `deploy/systemd/` have it.
@@ -236,7 +244,7 @@ work may be long out of date.
 | --- | --- | --- |
 | A one-off run that was dropped because the scheduler was late | `taskflow schedule list --status completed --json`: `run_count` is 0. Its task stays `scheduled` | cancel the task; enqueue the work again if it is still needed |
 | A one-off run whose time had passed when it was created, or that was paused | see [One-shot runs stuck](guides/scheduling.md#one-shot-runs-stuck-since-an-earlier-version) | resume or delete the schedule |
-| Tasks that are `queued` without a message; the 0.3.0 command line lost retries and schedule fires on SQLite this way | `taskflow task list --status queued` lists tasks while `taskflow queue inspect <queue>` shows `ready`, `delayed` and `in_flight` all 0 | cancel them and enqueue again; `task retry` refuses a queued task |
+| Tasks that are `queued` without a message: 0.3.0 lost some when a worker died, and its command line lost retries and schedule fires on SQLite | `taskflow task list --status queued` lists tasks while `taskflow queue inspect <queue>` shows `ready`, `delayed` and `in_flight` all 0 | cancel them and enqueue again; `task retry` refuses a queued task |
 | Duplicate schedules | the warning at start | see [After](#after) |
 | A workflow stuck on an empty `map_over` | `taskflow workflow list --status running` | cancel it and start it again |
 | Values whose type Redis or a workflow already lost | not marked | nothing; they stay strings and lists |
@@ -258,6 +266,8 @@ from a development version:
   token, not only submissions. Scripts that create, edit, delete, pause, resume or run
   schedules without it get `401`: send `Authorization: Bearer <token>`. In the browser,
   save the token once under Settings. See [API token](web-console.md#api-token).
+- `DELETE /api/submissions/{id}` answers `409 not_cancellable` for a running task that
+  was not asked to stop, for example because another process runs it. It answered 200.
 - The console API returns 422 for invalid queue names and for numbers and dates out
   of range. Submissions report a bad queue name as `validation_error`, no longer as
   `invalid_submission`.
