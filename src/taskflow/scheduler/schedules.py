@@ -126,7 +126,7 @@ class Schedule:
         queue: str | None = None,
         priority: int | None = None,
     ) -> None:
-        """Update configuration; ``next_run_at`` is recomputed immediately."""
+        """Update configuration; new timing moves ``next_run_at`` immediately."""
         await self._scheduler.reschedule_schedule(
             self.id,
             trigger=trigger,

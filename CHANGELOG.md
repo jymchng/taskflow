@@ -57,6 +57,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Resuming a schedule no longer skips its next run: each pause and resume of a
+  daily 09:00 schedule moved it one more day ahead. The same happened on
+  `reschedule()`, where a new trigger also started only after the next run of the
+  old one. Resuming no longer overwrites a concurrent change or repeats a run,
+  drops a due run of a schedule that is already active, or runs a schedule once
+  more after its `end_at`.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.
