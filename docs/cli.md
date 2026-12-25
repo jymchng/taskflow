@@ -217,6 +217,10 @@ taskflow dead-letter discard DEAD_LETTER_ID --yes
 taskflow dead-letter export --json
 ```
 
+`inspect` and `export` show sensitive arguments as `***`. Pass `--app`, the module
+that defines the task: without it the CLI cannot know which arguments are
+sensitive, and hides them all.
+
 ### `diagnose`
 
 Read-only report of stalled tasks, expired leases, unpublished outbox

@@ -287,15 +287,39 @@ class TaskDefinition:
             hints = inspect.signature(self.func).parameters
         except (TypeError, ValueError):
             return False
-        for param_name, param in hints.items():
-            if param_name == "context":
-                return True
-            ann = param.annotation
-            if ann is not inspect.Parameter.empty:
-                ann_str = ann if isinstance(ann, str) else getattr(ann, "__name__", str(ann))
-                if "TaskContext" in str(ann_str):
-                    return True
+        return any(_is_context(param) for param in hints.values())
+
+    def positional_names(self, count: int) -> list[str | None]:
+        """The parameter each of *count* positional arguments belongs to.
+
+        The injected context is left out, since callers never pass it. ``None``
+        stands for an argument without a known parameter: one too many, any if
+        the signature is unavailable, and those in ``*args`` when a name in
+        ``sensitive_args`` is not a parameter, because it may be meant for them.
+        """
+        try:
+            parameters = inspect.signature(self.func).parameters.values()
+        except (TypeError, ValueError):
+            return [None] * count
+        names: list[str | None] = [
+            p.name
+            for p in parameters
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and not _is_context(p)
+        ]
+        rest = next((p.name for p in parameters if p.kind is p.VAR_POSITIONAL), None)
+        if not {n.lower() for n in self.sensitive_args} <= {p.name.lower() for p in parameters}:
+            rest = None
+        return (names + [rest] * count)[:count]
+
+
+def _is_context(param: inspect.Parameter) -> bool:
+    """Whether the runtime injects its ``TaskContext`` for *param*."""
+    ann = param.annotation
+    if param.name == "context":
+        return True
+    if ann is inspect.Parameter.empty:
         return False
+    return "TaskContext" in (ann if isinstance(ann, str) else getattr(ann, "__name__", str(ann)))
 
 
 CoroutineLike = Coroutine[Any, Any, Any]

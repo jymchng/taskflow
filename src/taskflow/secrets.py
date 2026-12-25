@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
-__all__ = ["REDACTED", "SECRET_KEY_PATTERN", "SecretRef", "redact_mapping", "redact_url"]
+if TYPE_CHECKING:
+    from taskflow.core.task import TaskDefinition
+
+__all__ = ["REDACTED", "SECRET_KEY_PATTERN", "SecretRef", "redact_arguments", "redact_mapping", "redact_url"]
 
 REDACTED = "***"
 
@@ -89,6 +92,39 @@ def redact_mapping(
         else:
             redacted[key_str] = value
     return redacted
+
+
+def redact_arguments(
+    definition: TaskDefinition | None, args: Sequence[Any], kwargs: Mapping[str, Any]
+) -> tuple[list[Any], dict[str, Any]]:
+    """A task's arguments, safe for showing.
+
+    Positional arguments follow the rules of :func:`redact_mapping` under the
+    name of their parameter. Those without a known parameter are hidden. So is
+    every value when *definition* is ``None``: which arguments the task declares
+    in ``sensitive_args`` is then unknown.
+    """
+    from taskflow.core.unreadable import UnreadableValue
+
+    def hide(value: Any) -> Any:
+        # Keeps the reason, which never quotes the data, but not the data.
+        return UnreadableValue({}, value.reason) if isinstance(value, UnreadableValue) else REDACTED
+
+    if definition is None:
+        return [hide(value) for value in args], {str(k): hide(v) for k, v in kwargs.items()}
+    sensitive = set(definition.sensitive_args)
+
+    def show(name: str | None, value: Any) -> Any:
+        if name is None:
+            return hide(value)
+        shown = redact_mapping({name: value}, sensitive_keys=sensitive)[name]
+        return hide(value) if shown is REDACTED else shown
+
+    names = definition.positional_names(len(args))
+    return (
+        [show(name, value) for name, value in zip(names, args, strict=True)],
+        {str(key): show(str(key), value) for key, value in kwargs.items()},
+    )
 
 
 _URL_PASSWORD = re.compile(r"(\w*password=)[^&#]*", re.IGNORECASE)

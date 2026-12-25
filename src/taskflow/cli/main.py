@@ -96,6 +96,9 @@ See docs/cli.md for the complete command reference.
 """
 
 
+_DLQ_APP_HELP = "module that defines the task; without it all arguments show as ***"
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="taskflow",
@@ -230,6 +233,7 @@ def _build_parser() -> argparse.ArgumentParser:
     dlq_list.add_argument("--archived", action="store_true", help="list archived letters")
     dlq_inspect = dlq_sub.add_parser("inspect", help="inspect one dead letter", parents=[common])
     dlq_inspect.add_argument("dead_letter_id")
+    dlq_inspect.add_argument("--app", help=_DLQ_APP_HELP, default=None)
     dlq_retry = dlq_sub.add_parser("retry", help="re-enqueue a dead-lettered task")
     dlq_retry.add_argument("dead_letter_id")
     dlq_discard = dlq_sub.add_parser("discard", help="permanently discard a dead letter")
@@ -237,7 +241,8 @@ def _build_parser() -> argparse.ArgumentParser:
     dlq_discard.add_argument("--yes", action="store_true", help="skip confirmation (non-interactive)")
     dlq_archive = dlq_sub.add_parser("archive", help="archive a dead letter")
     dlq_archive.add_argument("dead_letter_id")
-    dlq_sub.add_parser("export", help="export dead letters as JSON", parents=[common])
+    dlq_export = dlq_sub.add_parser("export", help="export dead letters as JSON", parents=[common])
+    dlq_export.add_argument("--app", help=_DLQ_APP_HELP, default=None)
 
     # diagnose / audit / events / config
     sub.add_parser("diagnose", help="find stalled tasks, expired leases, unpublished outbox, backlogs", parents=[common])
@@ -1090,8 +1095,7 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
                     f"dead letter {args.dead_letter_id} not found",
                     hint="list dead letters with `taskflow dead-letter list`",
                 )
-            import json as _json
-
+            letter_args, letter_kwargs = scheduler.shown_dead_letter_arguments(record)
             _emit(
                 args,
                 {
@@ -1102,8 +1106,8 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
                     "exc_type": record.exc_type,
                     "attempts": record.attempts,
                     "classification": record.classification,
-                    "args": _json.loads(record.args_json) if record.args_json else None,
-                    "kwargs": _json.loads(record.kwargs_json) if record.kwargs_json else None,
+                    "args": letter_args,
+                    "kwargs": letter_kwargs,
                 },
             )
             return 0

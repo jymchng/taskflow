@@ -150,6 +150,14 @@ versions follow [Semantic Versioning](https://semver.org).
   sensitive value when it was a string. A dict, list or number under a key such as
   `password`, and a dict under a key declared in `sensitive_args`, stayed readable.
   They now show as `***`, which also applies to numbers such as `max_tokens`.
+- Security: arguments passed by position were shown in full even if declared in
+  `sensitive_args`: by `AdminAPI.inspect_task`, and with the keyword arguments by
+  `AdminAPI.list_tasks`, `list_schedules` and `list_dead_letters`,
+  `Scheduler.export_dead_letters` and `taskflow dead-letter inspect` and `export`.
+  All of them now show sensitive arguments as `***`. If the task is not
+  registered in the process, which arguments are sensitive is unknown, and all
+  are hidden. The two commands accept `--app` for that. `Scheduler.list_tasks`,
+  `get_task` and `list_dead_letters` still return the stored values.
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the
