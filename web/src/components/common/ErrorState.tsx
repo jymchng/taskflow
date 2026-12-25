@@ -1,4 +1,5 @@
 import { AlertTriangle, RotateCw } from "lucide-react";
+import { useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 
 import { Button } from "@/components/ui";
@@ -10,6 +11,11 @@ export interface ErrorStateProps {
   title?: string;
   onRetry?: () => void;
   compact?: boolean;
+  /**
+   * Focus the error when it appears, which also scrolls it into view. For a
+   * form the API refused: its button can be far below the error.
+   */
+  takeFocus?: boolean;
   className?: string;
 }
 
@@ -19,11 +25,20 @@ export function ErrorState({
   title = "Couldn't load this section",
   onRetry,
   compact = false,
+  takeFocus = false,
   className,
 }: ErrorStateProps) {
+  const ref = useRef<HTMLDivElement>(null);
+  // On mount only: callers may pass a new `error` object on every render.
+  useEffect(() => {
+    if (takeFocus) ref.current?.focus();
+  }, [takeFocus]);
+
   return (
     <div
+      ref={ref}
       role="alert"
+      tabIndex={takeFocus ? -1 : undefined}
       className={cn(
         "flex flex-col items-start gap-2 rounded-lg border border-danger/25 bg-danger-soft px-4 py-3",
         compact && "px-3 py-2.5",
@@ -41,7 +56,7 @@ export function ErrorState({
         {error.needsToken && (
           <Link
             to="/settings"
-            className="rounded-sm text-sm font-medium text-accent underline-offset-4 hover:underline"
+            className="rounded-sm text-sm font-medium text-danger underline underline-offset-4"
           >
             Open Settings
           </Link>
