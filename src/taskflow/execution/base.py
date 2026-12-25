@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import Any
 
@@ -10,6 +11,11 @@ from taskflow.core.context import TaskContext, reset_current_context, set_curren
 from taskflow.execution.executor import ExecutionOutcome
 
 __all__ = ["BaseExecutor", "measure"]
+
+logger = logging.getLogger("taskflow.execution")
+
+# How long stop() waits for cancelled attempts to unwind.
+_UNWIND_TIMEOUT = 5.0
 
 
 class BaseExecutor:
@@ -29,6 +35,8 @@ class BaseExecutor:
         self._semaphore: asyncio.Semaphore | None = asyncio.Semaphore(concurrency) if concurrency else None
         self._running: dict[str, asyncio.Task[ExecutionOutcome]] = {}
         self._contexts: dict[str, TaskContext] = {}
+        # Attempts given up by abandon_execution() that are still running.
+        self._abandoned: set[str] = set()
         self._started = False
         self._stopping = False
 
@@ -41,12 +49,19 @@ class BaseExecutor:
         """Stop accepting work and wait (up to *grace*) for in-flight attempts.
 
         Attempts still running after the grace period are cancelled
-        cooperatively (their contexts are marked cancelled). Threads or
+        cooperatively (their contexts are marked cancelled) and get up to 5
+        seconds to unwind. One that suppresses cancellation for longer is left
+        running, as is one already given up by :meth:`abandon_execution`:
+        waiting for it could block shutdown forever. Threads or
         processes that ignore cooperative cancellation cannot be force-killed
         by Python; this is documented platform behaviour, not a guarantee.
         """
         self._stopping = True
-        pending = [t for t in self._running.values() if not t.done()]
+        pending = [
+            task
+            for execution_id, task in self._running.items()
+            if not task.done() and execution_id not in self._abandoned
+        ]
         if not pending:
             self._started = False
             return
@@ -59,7 +74,14 @@ class BaseExecutor:
                 if context is not None:
                     context.request_cancellation()
                 task.cancel()
-            await asyncio.gather(*still_pending, return_exceptions=True)
+            if still_pending:
+                _, stuck = await asyncio.wait(still_pending, timeout=_UNWIND_TIMEOUT)
+                for task in stuck:
+                    logger.warning(
+                        "%s ignored cancellation for %.0fs; stopping without it",
+                        task.get_name(),
+                        _UNWIND_TIMEOUT,
+                    )
         self._started = False
 
     @property
@@ -89,6 +111,8 @@ class BaseExecutor:
             return True
         await self.cancel_execution(execution_id)
         done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            self._abandoned.add(execution_id)
         return bool(done)
 
     # ------------------------------------------------------------------ #
@@ -112,6 +136,7 @@ class BaseExecutor:
                 reset_current_context(token)
                 self._running.pop(execution_id, None)
                 self._contexts.pop(execution_id, None)
+                self._abandoned.discard(execution_id)
                 if self._semaphore is not None:
                     self._semaphore.release()
 

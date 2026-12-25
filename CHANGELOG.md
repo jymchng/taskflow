@@ -57,6 +57,17 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- `taskflow worker start` and `scheduler start` end after draining although a
+  synchronous task still runs. The process waited for that task, for up to its
+  whole length, while another worker could already run it again. It now ends with
+  exit code `3` once the tasks are requeued and the stores closed. See
+  `docs/cli.md`; systemd units should set `SuccessExitStatus=3`.
+- `Scheduler.stop(grace=...)` returns although an async task suppresses
+  cancellation. It waited for that task without a limit, so the backends were
+  never closed. It now waits up to 5 seconds after cancelling, as the worker does.
+- SQLite: blocking synchronous tasks no longer hold up the store. They shared a
+  small thread pool (8 threads on 4 CPUs) with it, so when they filled it, leases
+  were not renewed and a stopping worker could not hand its tasks back.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.
