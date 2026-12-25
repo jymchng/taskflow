@@ -6,10 +6,7 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
-## [0.4.0] - unreleased
-
-<!-- Release checklist: set the date here and in docs/RELEASES.md. A late entry goes
-under the area it belongs to; describe the change from 0.3.0, not from `main`. -->
+## [0.4.0] - 2026-12-25
 
 Web console, remote submission, notifications and an installer, and many fixes for
 lost, stuck and repeated tasks. **Not strictly additive**: read

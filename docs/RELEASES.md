@@ -10,7 +10,7 @@ Release and tag history for taskflow. The highlights below are drawn from
 | [0.1.0](../CHANGELOG.md) | 2026-11-30 | Initial release. The changelog records the version and date but no itemised entries for this release. |
 | [0.2.0](../CHANGELOG.md) | 2026-12-01 | Advanced Features and Platform Enhancement release: scheduling reliability, advanced execution, reliability, workflow and event engines, administration and security, an expanded CLI and plugin discovery. Strictly additive over 0.1.0. |
 | [0.3.0](../CHANGELOG.md) | 2026-12-21 | Ergonomics and performance release: `managed`/`run_task`/`gather`/`as_completed`/`wait_all`, awaitable handles, context helpers, richer CLI (`version`, `doctor`, `config validate`, `--json`), structured errors, Python 3.14/3.15 support, and measured performance work. Strictly additive over 0.2.0. |
-| [0.4.0](../CHANGELOG.md) | not released yet | Package renamed to `aiotaskflow` (still `import taskflow`). Web console, remote submission, notifications, installer, container images and adaptive concurrency, and many fixes for lost, stuck or repeated tasks. **Not strictly additive**: see [upgrading.md](upgrading.md). |
+| [0.4.0](../CHANGELOG.md) | 2026-12-25 | Package renamed to `aiotaskflow` (still `import taskflow`). Web console, remote submission, notifications, installer, container images and adaptive concurrency, and many fixes for lost, stuck or repeated tasks. **Not strictly additive**: see [upgrading.md](upgrading.md). |
 
 ### Why 0.4.0, and why not "strictly additive"
 
