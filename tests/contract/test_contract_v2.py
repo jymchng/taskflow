@@ -322,3 +322,29 @@ async def test_invocation_schedule_id_filter(persistence) -> None:
     assert [inv.id for inv in page.items] == ["inv-s1"]
     by_workflow = await persistence.list_invocations(InvocationFilter(workflow_id="wf-1"), limit=10)
     assert by_workflow.total == 0
+
+
+async def test_invocation_statuses_filter(persistence) -> None:
+    from taskflow.core.invocation import TaskInvocation
+    from taskflow.core.states import TaskState
+    from taskflow.persistence.protocols import InvocationFilter
+
+    now = datetime.now(tz=UTC)
+    states = (TaskState.QUEUED, TaskState.RUNNING, TaskState.SUCCEEDED, TaskState.QUEUED)
+    for index, state in enumerate(states):
+        await persistence.save_invocation(
+            TaskInvocation(
+                id=f"inv-{index}",
+                task_name="t",
+                status=state,
+                created_at=now + timedelta(seconds=index),
+                schedule_id="other" if index == 3 else "sch",
+            )
+        )
+    active = (TaskState.QUEUED, TaskState.RUNNING)
+    page = await persistence.list_invocations(InvocationFilter(statuses=active), limit=2)
+    assert ([inv.id for inv in page.items], page.total) == (["inv-3", "inv-1"], 3)
+    page = await persistence.list_invocations(InvocationFilter(statuses=active, schedule_id="sch"))
+    assert [inv.id for inv in page.items] == ["inv-1", "inv-0"]
+    both = InvocationFilter(status=TaskState.RUNNING, statuses=active)
+    assert [inv.id for inv in (await persistence.list_invocations(both)).items] == ["inv-1"]

@@ -77,7 +77,12 @@ scheduler = Scheduler(
   have no typed copy and load as before. Arguments the JSON serializer cannot
   encode (a task with its own `serializer`) are stored as plain JSON only.
 - Persistence data is hash-per-record with index sets; consider Redis AOF
-  persistence for durability, and expect O(n) scans for filtered admin lists.
+  persistence for durability. Admin lists compare the filtered fields of every
+  candidate record, in pipelines of 500, and read whole records for the
+  requested page only. Lists of invocations filtered by status read the
+  invocations in that status; other filters look at all of them.
+- A fire of a schedule with an overlap policy other than `allow` looks at the
+  unfinished invocations only, so its cost does not grow with finished tasks.
 - Evictions (`maxmemory-policy allkeys-lru`) can silently lose tasks — use
   `noeviction` for the taskflow DB.
 - Connect failures raise `BackendUnavailableError` immediately (loud, not

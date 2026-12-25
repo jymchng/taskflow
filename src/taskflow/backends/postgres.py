@@ -42,7 +42,13 @@ from taskflow.persistence.models import (
     ScheduleRecord,
     WorkerRecord,
 )
-from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.protocols import (
+    FINISHED_STATES,
+    FINISHED_WORKFLOWS,
+    InvocationFilter,
+    Page,
+    PersistenceCapabilities,
+)
 from taskflow.persistence.workflow_documents import (
     dump_workflow_document,
     load_workflow_document,
@@ -431,6 +437,22 @@ class _PGBase:
         return _make
 
 
+# Finished invocations of one range of ids that nothing needs any more, except that
+# workflows are checked separately. GREATEST: a cancel does not set finished_at, and
+# a retried invocation keeps the old one until it finishes again.
+_SELECT_DELETABLE = """SELECT i.id, i.workflow_id FROM tf_invocations i
+    WHERE i.id > %s AND i.id <= %s AND i.status = ANY(%s)
+      AND GREATEST(i.finished_at, i.updated_at, i.created_at) < %s
+      AND NOT EXISTS (SELECT 1 FROM tf_idempotency k
+                      WHERE k.key = i.idempotency_key AND k.invocation_id = i.id
+                        AND k.expires_at > (SELECT EXTRACT(EPOCH FROM now())))
+      AND NOT EXISTS (SELECT 1 FROM tf_dead_letters d
+                      WHERE d.invocation_id = i.id AND NOT d.resolved)
+      AND NOT EXISTS (SELECT 1 FROM tf_schedules s
+                      WHERE s.options_json ->> 'invocation_id' = i.id
+                        AND s.status NOT IN ('completed', 'deleted'))
+    FOR UPDATE OF i SKIP LOCKED"""
+
 # How long an upgrade waits for a table that others use, in seconds. Everybody else
 # who needs the table waits behind it, so the start fails rather than going on.
 _TABLE_WAIT_SECONDS = 30
@@ -775,6 +797,7 @@ class PostgresPersistence(_PGBase):
             idempotency=True,
             fenced_transitions=True,
             transition_effects=True,
+            retention=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -909,6 +932,9 @@ class PostgresPersistence(_PGBase):
         if filter.status is not None:
             clauses.append("status=%s")
             params.append(filter.status.value)
+        if filter.statuses:
+            clauses.append("status = ANY(%s)")
+            params.append([state.value for state in filter.statuses])
         if filter.task_name is not None:
             clauses.append("task_name=%s")
             params.append(filter.task_name)
@@ -1727,6 +1753,54 @@ class PostgresPersistence(_PGBase):
         )
         return {"idempotency_keys": len(keys)}
 
+    async def delete_finished_invocations(
+        self, *, before: datetime, limit: int = 200, cursor: str | None = None
+    ) -> tuple[list[str], str | None]:
+        after = cursor or ""
+
+        async def txn(db: Any) -> tuple[list[str], str | None]:
+            await db.execute(
+                "SELECT id FROM tf_invocations WHERE id > %s ORDER BY id LIMIT %s", (after, limit)
+            )
+            page = [_describe(db, row)["id"] for row in await db.fetchall()]
+            if not page:
+                return [], None
+            following = page[-1] if len(page) == limit else None
+            await db.execute(
+                _SELECT_DELETABLE,
+                (
+                    after,
+                    page[-1],
+                    [state.value for state in FINISHED_STATES],
+                    to_utc(before).timestamp(),
+                ),
+            )
+            rows = [_describe(db, row) for row in await db.fetchall()]
+            workflows = list({row["workflow_id"] for row in rows if row["workflow_id"]})
+            if workflows:
+                # Locked until the commit, so that no retry reopens them meanwhile.
+                await db.execute(
+                    """SELECT id FROM tf_workflows WHERE id = ANY(%s) AND status = ANY(%s)
+                       FOR SHARE SKIP LOCKED""",
+                    (workflows, list(FINISHED_WORKFLOWS)),
+                )
+                finished = {_describe(db, row)["id"] for row in await db.fetchall()}
+                await db.execute("SELECT id FROM tf_workflows WHERE id = ANY(%s)", (workflows,))
+                needed = {_describe(db, row)["id"] for row in await db.fetchall()} - finished
+                rows = [row for row in rows if row["workflow_id"] not in needed]
+            ids = [row["id"] for row in rows]
+            if ids:
+                for table, column in (
+                    ("tf_executions", "invocation_id"),
+                    ("tf_checkpoints", "invocation_id"),
+                    ("tf_results", "invocation_id"),
+                    ("tf_invocations", "id"),
+                ):
+                    await db.execute(f"DELETE FROM {table} WHERE {column} = ANY(%s)", (ids,))
+            return ids, following
+
+        return await self._transaction(txn)
+
 
 # ====================================================================== #
 # Results
@@ -1780,6 +1854,11 @@ class PostgresResultStore(_PGBase):
     async def delete_result(self, invocation_id: str) -> None:
         await self._execute("DELETE FROM tf_results WHERE invocation_id=%s", (invocation_id,))
 
+    async def delete_results(self, invocation_ids: Sequence[str]) -> None:
+        await self._execute(
+            "DELETE FROM tf_results WHERE invocation_id = ANY(%s)", (list(invocation_ids),)
+        )
+
     async def purge_expired(self, now: datetime) -> int:
         status = await self._execute(
             "DELETE FROM tf_results WHERE expires_at IS NOT NULL AND expires_at <= %s",
@@ -1823,23 +1902,21 @@ class PostgresCoordination(_PGBase):
         self, key: str, *, owner: str, ttl: float, now: datetime
     ) -> Any | None:
         async def txn(cursor: Any) -> Any | None:
-            await cursor.execute("SELECT fence, owner, expires FROM tf_locks WHERE key=%s FOR UPDATE", (key,))
-            row = await cursor.fetchone()
-            if row is not None:
-                data = _describe(cursor, row)
-                now_ts = to_utc(now).timestamp()
-                if data["owner"] is not None and data["expires"] is not None and float(data["expires"]) > now_ts:
-                    return None
-                new_fence = int(data["fence"]) + 1
-            else:
-                new_fence = 1
-            expires = to_utc(now).timestamp() + ttl
+            now_ts = to_utc(now).timestamp()
+            expires = now_ts + ttl
+            # One statement, so that a key without a row yet has one winner too.
             await cursor.execute(
-                """INSERT INTO tf_locks (key, owner, fence, expires) VALUES (%s,%s,%s,%s)
+                """INSERT INTO tf_locks AS held (key, owner, fence, expires) VALUES (%s,%s,1,%s)
                    ON CONFLICT (key) DO UPDATE SET owner=EXCLUDED.owner,
-                   fence=EXCLUDED.fence, expires=EXCLUDED.expires""",
-                (key, owner, new_fence, expires),
+                   fence=held.fence + 1, expires=EXCLUDED.expires
+                   WHERE held.owner IS NULL OR held.expires IS NULL OR held.expires <= %s
+                   RETURNING fence""",
+                (key, owner, expires, now_ts),
             )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            new_fence = int(_describe(cursor, row)["fence"])
             from taskflow.backends.base import FenceToken
 
             return FenceToken(key=key, owner=owner, fence=new_fence, expires_at=from_epoch(expires))
@@ -1923,6 +2000,10 @@ class PostgresCoordination(_PGBase):
     ) -> tuple[bool, float]:
         now_ts = to_utc(now).timestamp()
         async def txn(cursor: Any) -> tuple[bool, float]:
+            # Locks a bucket that has no row yet, too.
+            await cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"tf_token_buckets:{key}",)
+            )
             await cursor.execute("SELECT tokens, last_ts FROM tf_token_buckets WHERE key=%s FOR UPDATE", (key,))
             row = await cursor.fetchone()
             if row is not None:

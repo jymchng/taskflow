@@ -11,7 +11,8 @@ Temporal semantics are explicit and narrow — no ambiguous combinations:
   continues with the others and ends when none is left.
 * **Exclusion (NOT)** — an optional ``exclude`` list: candidate fires that
   coincide with any excluded trigger's fire are skipped. Works with both OR
-  and AND; documented as "skip instants matched by these triggers".
+  and AND; documented as "skip instants matched by these triggers". A search
+  that meets too many excluded fires in a row raises ``ValueError``.
 
 All members use the common ``next_fire_time(*, after, anchor, last_fire)``
 convention, so composites compose recursively and serialize via
@@ -22,11 +23,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from taskflow._utils import to_utc
 from taskflow.exceptions import TaskflowError
+from taskflow.scheduler.cron import CronTrigger
 
 __all__ = ["CompositeTrigger"]
 
@@ -133,17 +135,34 @@ class CompositeTrigger:
         if not self.exclude:
             return candidate
         current = to_utc(candidate)
+        whole_minutes = (any if self.operator == "and" else all)(
+            isinstance(member, CronTrigger) and member.whole_minutes for member in self.triggers
+        )
         for _ in range(_MAX_ITERATIONS):
-            if not any(self._member_fires_at(ex, current, anchor, last_fire) for ex in self.exclude):
+            blocking = [
+                ex for ex in self.exclude if self._member_fires_at(ex, current, anchor, last_fire)
+            ]
+            if not blocking:
                 return current
+            search_from = current
+            if whole_minutes:
+                # Every candidate up to there is excluded: skip them together.
+                for ex in blocking:
+                    until = ex.every_minute_until(current) if isinstance(ex, CronTrigger) else None
+                    if until is not None:
+                        search_from = max(search_from, until - timedelta(microseconds=1))
             if self.operator == "or":
-                nxt = self._next_or(current, anchor, last_fire)
+                nxt = self._next_or(search_from, anchor, last_fire)
             else:
-                nxt = self._next_and(current, anchor, last_fire)
+                nxt = self._next_and(search_from, anchor, last_fire)
             if nxt is None or (not _same_instant(nxt, current) and to_utc(nxt) <= to_utc(current)):
                 return None
             current = to_utc(nxt)
-        return None
+        # Not None, which would mean that no fire is left.
+        raise ValueError(
+            f"composite trigger: gave up looking for a fire after {_MAX_ITERATIONS} excluded "
+            f"ones, at {current.isoformat()}"
+        )
 
     # ------------------------------------------------------------------ #
     def _member_fires_at(
@@ -154,8 +173,6 @@ class CompositeTrigger:
             return bool(fires_at(to_utc(moment), anchor=anchor))
         # Generic fallback: reconstruct whether the member's next fire after
         # the previous instant equals *moment* (works for grid-like triggers).
-        from datetime import timedelta
-
         probe = to_utc(moment) - timedelta(seconds=_EPSILON * 2)
         nxt = member.next_fire_time(after=probe, anchor=anchor, last_fire=last_fire)
         return nxt is not None and _same_instant(nxt, moment)

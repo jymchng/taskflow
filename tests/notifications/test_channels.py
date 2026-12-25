@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import traceback
+
 import pytest
 from tests.notifications.fakes import (
     SmtpRecorder,
@@ -34,7 +36,7 @@ async def test_discord_posts_json_payload() -> None:
     assert result.channel == "discord"
     url, payload, headers, timeout = calls[0]
     assert url == "https://discord.test/api/webhooks/abc"
-    assert payload == {"content": "**Hello**\nWorld"}
+    assert payload["content"] == "**Hello**\nWorld"
     assert headers["Content-Type"] == "application/json"
     assert timeout == 3.5
 
@@ -46,6 +48,13 @@ async def test_discord_non_2xx_raises() -> None:
     notifier = DiscordNotifier("https://discord.test/hook", transport=transport)
     with pytest.raises(NotificationError, match="HTTP 500"):
         await notifier.send(Notification(title="t", body="b"))
+
+
+async def test_discord_text_cannot_mention_anyone() -> None:
+    calls: list = []
+    notifier = DiscordNotifier("https://discord.test/hook", transport=discord_transport(calls))
+    await notifier.send(Notification(title="t", body="@everyone"))
+    assert calls[0][1]["allowed_mentions"] == {"parse": []}
 
 
 def test_discord_repr_masks_webhook() -> None:
@@ -179,3 +188,35 @@ def test_email_repr_masks_password() -> None:
 def test_email_requires_recipients() -> None:
     with pytest.raises(NotificationError, match="recipient"):
         EmailNotifier(host="smtp.test", sender="from@test", recipients=[])
+
+
+async def test_email_title_with_line_breaks_is_sent_on_one_line() -> None:
+    recorder = SmtpRecorder()
+    notifier = EmailNotifier(
+        host="smtp.test", sender="a@test", recipients=["b@test"], smtp_factory=recorder
+    )
+    result = await notifier.send(Notification(title="Failed: one\r\nBcc: x@test\ntwo", body="b"))
+    assert result.ok is True
+    message = recorder.instances[0].messages[0]
+    assert message["Subject"] == "Failed: one Bcc: x@test two"
+    assert message["Bcc"] is None
+
+
+@pytest.mark.parametrize(
+    "notifier",
+    [
+        TelegramNotifier("123:SEC RET", "1"),
+        TelegramNotifier("123:SEC\nRET", "1"),
+        TelegramNotifier("123:SEC\u00e9RET", "1"),
+        DiscordNotifier("discord.test/api/webhooks/1/SECRET"),
+        DiscordNotifier("https://discord.test:x/api/webhooks/1/SEC RET"),
+        DiscordNotifier("https://127.0.0.1:1/api/webhooks/1/SEC RET"),
+    ],
+    ids=["space", "newline", "non-ascii", "no-scheme", "bad-port", "discord-space"],
+)
+async def test_an_unusable_address_is_reported_without_the_secret(notifier) -> None:
+    with pytest.raises(NotificationError, match="not valid") as caught:
+        await notifier.send(Notification(title="t", body="b"))
+    shown = "".join(traceback.format_exception(caught.value))
+    assert "SEC" not in shown
+    assert "RET" not in shown

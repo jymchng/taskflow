@@ -161,6 +161,8 @@ class Worker:
         self._state = WorkerState.INITIALIZING
         self._active: set[asyncio.Task[None]] = set()
         self._task_started: dict[asyncio.Task[None], float] = {}
+        #: Active tasks whose attempt has ended and whose outcome is being saved.
+        self._saving: set[asyncio.Task[Any]] = set()
         self._loop_task: asyncio.Task[None] | None = None
         self._stop_requested = asyncio.Event()
         self._fenced = self._supports_fencing()
@@ -309,9 +311,17 @@ class Worker:
         pending = [t for t in self._active if not t.done()]
         if pending:
             _, still = await asyncio.wait(set(pending), timeout=grace)
-            for task in still:
+            # An attempt that has ended is no longer cancelled right away: that
+            # would leave a succeeded task without its result.
+            saving = still & self._saving
+            for task in still - saving:
                 task.cancel()
+            if saving:
+                _, unsaved = await asyncio.wait(saving, timeout=_ABANDON_TIMEOUT)
+                for task in unsaved:
+                    task.cancel()
             await asyncio.gather(*still, return_exceptions=True)
+        await self._join_loop()
         await self._heartbeat.stop()
         try:
             await self._scheduler.persistence.heartbeat_worker(
@@ -322,6 +332,20 @@ class Worker:
             logger.warning("could not deregister worker %s cleanly", self._worker_id, exc_info=True)
         self._state = WorkerState.STOPPED
         self._emit(WorkerStopped(worker_id=self._worker_id))
+
+    async def _join_loop(self) -> None:
+        """Wait for the claim loop to end, so that nothing is claimed afterwards.
+
+        It ends by itself after the current poll. Cancelling is the last resort:
+        a message claimed at that moment stays invisible until its lease expires.
+        """
+        loop_task = self._loop_task
+        if loop_task is None:
+            return
+        _, running = await asyncio.wait({loop_task}, timeout=_ABANDON_TIMEOUT)
+        if running:
+            loop_task.cancel()
+            await asyncio.wait({loop_task}, timeout=_ABANDON_TIMEOUT)
 
     # ------------------------------------------------------------------ #
     # Claim loop
@@ -342,6 +366,9 @@ class Worker:
                         timeout=self._poll_timeout,
                         lease_seconds=self._lease_seconds,
                     )
+                except asyncio.CancelledError:
+                    self._capacity.release()
+                    raise
                 except Exception as exc:
                     self._capacity.release()
                     logger.warning("dequeue failed (%r); retrying after backoff", exc)
@@ -369,6 +396,7 @@ class Worker:
 
     def _on_task_done(self, task: asyncio.Task[None]) -> None:
         self._active.discard(task)
+        self._saving.discard(task)
         started = self._task_started.pop(task, None)
         latency = (time.perf_counter() - started) if started is not None else 0.0
         failed = False
@@ -496,11 +524,15 @@ class Worker:
                 await self._hand_back(claimed, execution_id)
                 raise
             except _ClaimLostError:
-                self._discard_stale(message.invocation_id)
+                if not await self._settle_cancelled(claimed, execution_id):
+                    self._discard_stale(message.invocation_id)
                 return
             except Exception as exc:
                 outcome = ExecutionOutcome(status="failed", exception=exc)
         finally:
+            current = asyncio.current_task()
+            if current is not None:
+                self._saving.add(current)
             if soft_timeout_task is not None:
                 soft_timeout_task.cancel()
             self._heartbeat.untrack(execution_id)
@@ -581,6 +613,24 @@ class Worker:
     def _discard_stale(self, invocation_id: str) -> None:
         logger.warning("lost ownership of invocation %s; discarding local result", invocation_id)
         self.counts["skipped_stale"] += 1
+
+    async def _settle_cancelled(self, claimed: ClaimedMessage, execution_id: str) -> bool:
+        """Finish an attempt whose task was cancelled before its body started."""
+        persistence = self._scheduler.persistence
+        invocation = await persistence.get_invocation(claimed.message.invocation_id)
+        if invocation is None or invocation.status is not TaskState.CANCELLED:
+            return False
+        await persistence.complete_execution(
+            execution_id,
+            fence=claimed.lease.fence,
+            status=ExecutionStatus.FAILED,
+            error="cancelled",
+            exc_type="TaskCancelledError",
+            finished_at=utcnow(),
+        )
+        await self._safe_ack(claimed)
+        self.counts["cancelled"] += 1
+        return True
 
     async def _settle_unclaimable(self, claimed: ClaimedMessage) -> None:
         """Ack a stale duplicate, or defer a message that is still needed."""

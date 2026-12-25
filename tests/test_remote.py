@@ -11,7 +11,8 @@ import json
 import socket
 import threading
 import urllib.parse
-from collections.abc import Iterator
+import urllib.request
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -394,3 +395,62 @@ def test_cli_cancel_without_url_is_a_usage_error(
     assert out == ""
     assert "--url is required" in err
     assert "hint:" in err
+
+
+@pytest.fixture
+def redirecting() -> Iterator[Callable[[str], str]]:
+    """Start servers that redirect every GET to a given root."""
+    servers: list[ThreadingHTTPServer] = []
+
+    def start(target: str) -> str:
+        class Redirect(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", target + self.path)
+                self.end_headers()
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        servers.append(httpd)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    yield start
+    for httpd in servers:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_token_is_not_sent_to_the_target_of_a_redirect(
+    base_url: str, server: _Server, redirecting: Callable[[str], str]
+) -> None:
+    with pytest.raises(RemoteError) as caught:
+        RemoteClient(redirecting(base_url), TOKEN).list()
+    assert caught.value.status_code == 401
+    [request] = server.state.requests
+    assert request["path"] == "/api/submissions"
+    assert "Authorization" not in request["headers"]
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "kept"),
+    [
+        ("https://a.test/x", "https://a.test/y", True),
+        ("https://a.test/x", "https://a.test:443/y", True),
+        ("http://a.test/x", "https://A.test/x", True),
+        ("http://a.test:8000/x", "http://a.test:9000/x", False),
+        ("http://a.test:8000/x", "https://a.test/x", False),
+        ("https://a.test/x", "http://a.test/x", False),
+        ("https://a.test/x", "https://b.test/x", False),
+        ("https://a.test/x", "https://a.test.b.test/x", False),
+    ],
+)
+def test_token_stays_with_the_same_server(source: str, target: str, kept: bool) -> None:
+    from taskflow.remote import _SameServerToken
+
+    request = urllib.request.Request(source, headers={"Authorization": f"Bearer {TOKEN}"})
+    redirected = _SameServerToken().redirect_request(request, None, 302, "", {}, target)
+    assert redirected is not None
+    assert redirected.has_header("Authorization") is kept

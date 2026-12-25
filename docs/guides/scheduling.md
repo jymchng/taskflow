@@ -156,6 +156,10 @@ repeated time fires in the first pass only. Composite triggers inherit the rules
 of their members. Intervals, including `align_to`, count elapsed time and are
 not affected.
 
+Rules such as `monthly` or `nth_weekday_of_month` are searched for about five
+years ahead. A combination that matches less often is taken to have no more runs.
+Dates given with `on_dates` have no limit.
+
 Custom providers: subclass or compose `CalendarRule` (or register a new
 trigger type in `scheduler/triggers.py`).
 
@@ -327,6 +331,17 @@ passed), an **AND** ends and its schedule is marked `completed`. An **OR**
 continues with its remaining members. Composites can be nested, also inside
 `exclude`; a nested composite's own exclusions apply.
 
+Members keep their own timezone, given as a name or a `ZoneInfo`. A `tzinfo`
+without a name, such as a fixed offset, cannot be stored and raises `ValueError`.
+
+A search stops after 10,000 excluded fires in a row. Five-field cron members can
+be excluded for much longer by an expression that covers every minute, such as
+`* * 20-31 12 *`: whole hours or days are skipped at once. If the search does stop,
+creating the schedule raises `ValueError`. A running schedule still makes its due
+run, is then `paused`, and an error is logged; change its trigger, or resume it
+near the end of the excluded time. The same applies to any trigger that raises
+while its next run is computed.
+
 ### Event-driven schedules
 
 ```python
@@ -358,6 +373,8 @@ linkage, so it holds across multiple schedulers. `replace` is the exception: a
 fire that is already running can only be asked to stop by the process that runs
 it. If a separate worker process runs it, it runs on beside the new one. Use
 `queue` or `forbid` if two must never run at once.
+For event-driven schedules see
+[events.md](events.md#event-triggered-schedules): they do not support `queue`.
 
 ### Schedule lifecycle and preview (PRD 4.7/4.9)
 
