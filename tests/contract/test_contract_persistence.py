@@ -1370,6 +1370,37 @@ async def test_postgres_upgrade_does_not_deadlock_with_running_transactions(stac
 
 @pytest.mark.postgres
 @pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_finds_the_runs_of_a_schedule_by_index(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    # Before schema v2 the indexed column was missing too.
+    await persistence._execute("ALTER TABLE tf_invocations DROP COLUMN schedule_id")
+    await persistence.connect()
+    await persistence._execute(
+        """INSERT INTO tf_invocations (id, task_name, queue, status, created_at, schedule_id)
+           SELECT 'inv-' || i, 't', 'q', 'succeeded', i, 'sch-' || mod(i, 500)
+           FROM generate_series(1, 5000) i"""
+    )
+    await persistence._execute("ANALYZE tf_invocations")
+
+    asked = []
+    fetchall = persistence._fetchall
+
+    async def explained(sql, params=()):
+        asked.append(await fetchall(f"EXPLAIN {sql}", params))
+        return await fetchall(sql, params)
+
+    persistence._fetchall = explained
+    page = await persistence.list_invocations(InvocationFilter(schedule_id="sch-3"), limit=50)
+
+    assert page.total == 10
+    [plan] = asked
+    text = "\n".join(row["QUERY PLAN"] for row in plan)
+    assert "tf_inv_schedule_idx" in text and "Seq Scan" not in text, text
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
 async def test_postgres_upgrade_gives_up_on_a_table_in_use(stack, monkeypatch):
     persistence, _results, _coord = stack
     await persistence.connect()

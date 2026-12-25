@@ -270,6 +270,8 @@ ALTER TABLE tf_schedules ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFA
 ALTER TABLE tf_schedules ADD COLUMN IF NOT EXISTS overlap_policy TEXT NOT NULL DEFAULT 'allow';
 ALTER TABLE tf_schedules ADD COLUMN IF NOT EXISTS tenant TEXT;
 ALTER TABLE tf_invocations ADD COLUMN IF NOT EXISTS schedule_id TEXT;
+-- For the overlap check of every fire: the unfinished runs of one schedule.
+CREATE INDEX IF NOT EXISTS tf_inv_schedule_idx ON tf_invocations (schedule_id, status);
 ALTER TABLE tf_invocations ADD COLUMN IF NOT EXISTS scheduled_fire_time DOUBLE PRECISION;
 ALTER TABLE tf_outbox ADD COLUMN IF NOT EXISTS claimed_by TEXT;
 ALTER TABLE tf_outbox ADD COLUMN IF NOT EXISTS lease_expires DOUBLE PRECISION;
