@@ -117,7 +117,8 @@ Services:
   Python API. The `taskflow` CLI currently wires the SQLite backend only, so
   the compose worker does not consume them; the URLs are in
   `deploy/compose/taskflow.toml` for app code that does.
-- The API is open unless `TASKFLOW_WEBADMIN_API_TOKEN` is set, and there is no
+- The API is open unless `TASKFLOW_WEBADMIN_API_TOKEN` is set. The token
+  protects changes and submissions; viewing stays open. There is no
   TLS termination or auth proxy in front of it.
 - The console's built-in worker is still enabled, so it also executes tasks;
   run the external worker for scale, not for correctness.
@@ -164,7 +165,7 @@ The console reads `TASKFLOW_WEBADMIN_*` (see
 | `TASKFLOW_WEBADMIN_DISPATCH_BATCH_SIZE` | `100` | Max dispatches per tick. |
 | `TASKFLOW_WEBADMIN_SCHEDULER` | `true` | Run the scheduler engine. |
 | `TASKFLOW_WEBADMIN_TITLE` | `taskflow web console` | API/UI title. |
-| `TASKFLOW_WEBADMIN_API_TOKEN` | unset (open) | Bearer token for submission endpoints. |
+| `TASKFLOW_WEBADMIN_API_TOKEN` | unset (open) | Bearer token for every change and for submissions. |
 
 The worker/scheduler CLI is configured with `--config taskflow.toml` (or
 JSON/YAML). `TASKFLOW_*` environment variables override the file, except for

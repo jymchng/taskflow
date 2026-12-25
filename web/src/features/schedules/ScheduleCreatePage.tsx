@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Plus } from "lucide-react";
-import { useRef, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { ErrorState } from "@/components/common/ErrorState";
@@ -21,6 +21,7 @@ import {
   useToast,
 } from "@/components/ui";
 import { api, normalizeError } from "@/lib/api";
+import { useKeepDraft, useKeptDraft } from "@/lib/kept-draft";
 import { queryKeys, useTasks } from "@/lib/queries";
 import type { ApiErrorShape, ScheduleCreate } from "@/types/api";
 import { JsonField } from "@/features/schedules/JsonField";
@@ -42,6 +43,27 @@ interface FormErrors {
   kwargs?: string;
 }
 
+/** Everything the user can enter, as kept while they add an API token. */
+interface FormDraft {
+  taskName: string;
+  trigger: TriggerDraft;
+  args: string;
+  kwargs: string;
+  queue: string;
+  description: string;
+}
+
+function emptyDraft(): FormDraft {
+  return {
+    taskName: "",
+    trigger: defaultCronDraft(),
+    args: "[]",
+    kwargs: "{}",
+    queue: "",
+    description: "",
+  };
+}
+
 function hasTriggerErrors(errors?: TriggerErrors): boolean {
   return Boolean(
     errors && (errors.expr || errors.timezone || errors.interval || errors.runAt),
@@ -55,35 +77,30 @@ export function ScheduleCreatePage() {
   const tasksQuery = useTasks();
   const tasks = tasksQuery.data ?? [];
 
-  const [taskName, setTaskName] = useState("");
-  const [triggerDraft, setTriggerDraft] =
-    useState<TriggerDraft>(defaultCronDraft);
-  const [argsText, setArgsText] = useState("[]");
-  const [kwargsText, setKwargsText] = useState("{}");
-  const [queue, setQueue] = useState("");
-  const [description, setDescription] = useState("");
+  const [initial] = useState(emptyDraft);
+  const start = useKeptDraft<FormDraft>("schedule-new") ?? initial;
+  const [taskName, setTaskName] = useState(start.taskName);
+  const [triggerDraft, setTriggerDraft] = useState(start.trigger);
+  const [argsText, setArgsText] = useState(start.args);
+  const [kwargsText, setKwargsText] = useState(start.kwargs);
+  const [queue, setQueue] = useState(start.queue);
+  const [description, setDescription] = useState(start.description);
   const [errors, setErrors] = useState<FormErrors>({});
   const [formError, setFormError] = useState<ApiErrorShape | null>(null);
   const [showSummary, setShowSummary] = useState(false);
 
-  const initial = useRef({
-    taskName: "",
+  const draft: FormDraft = {
+    taskName,
     trigger: triggerDraft,
-    args: "[]",
-    kwargs: "{}",
-    queue: "",
-    description: "",
-  });
-
-  const dirty =
-    taskName !== initial.current.taskName ||
-    argsText !== initial.current.args ||
-    kwargsText !== initial.current.kwargs ||
-    queue !== initial.current.queue ||
-    description !== initial.current.description ||
-    JSON.stringify(triggerDraft) !== JSON.stringify(initial.current.trigger);
+    args: argsText,
+    kwargs: kwargsText,
+    queue,
+    description,
+  };
+  const dirty = JSON.stringify(draft) !== JSON.stringify(initial);
 
   const { confirmDiscard } = useDirtyGuard(dirty);
+  useKeepDraft("schedule-new", draft, dirty);
 
   const selectedTask = tasks.find((task) => task.name === taskName);
 

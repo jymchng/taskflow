@@ -47,6 +47,14 @@ versions follow [Semantic Versioning](https://semver.org).
   finished task. It looks up unfinished invocations only. An attempt left open
   by a worker that died after its task had finished is marked `lost` some passes
   later; see `docs/backends/redis.md`.
+- Web console: with `TASKFLOW_WEBADMIN_API_TOKEN` set, every request that changes
+  something needs the token, not only submissions. Viewing stays open, and
+  without a configured token nothing changes. **Upgrade note:** scripts that
+  create, edit, delete, pause, resume or run schedules without a token now get
+  `401`; send `Authorization: Bearer <token>`. In the browser, save the token
+  under Settings once. See `docs/web-console.md`.
+- Web console: starting without a token on an address others can reach, such as
+  `0.0.0.0` in the Docker image, logs a warning.
 - Starting a workflow takes one write transaction less: its first save already
   contains the first steps' reservations. If the process dies right after that
   save, recovery enqueues the steps once the 60-second reservation has expired.

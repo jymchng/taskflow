@@ -35,6 +35,7 @@ from starlette.types import Scope
 from taskflow import __version__
 from taskflow.exceptions import PayloadTooLargeError, ScheduleNotFoundError, TaskNotFoundError
 from taskflow.scheduler.scheduler import Scheduler
+from taskflow.webadmin.auth import TokenForChanges, document_api_token
 from taskflow.webadmin.errors import ApiError, error_payload
 from taskflow.webadmin.routes import router
 from taskflow.webadmin.service import WebAdminService
@@ -233,6 +234,10 @@ def create_app(
     app.state.service = admin_service
     app.state.settings = settings
 
+    # Added first, so that it runs inside CORS and a console on another origin can
+    # read the refusal.
+    app.add_middleware(TokenForChanges)
+
     if settings.cors_origins:
         app.add_middleware(
             CORSMiddleware,
@@ -247,4 +252,5 @@ def create_app(
     app.include_router(router)
     _install_error_handlers(app)
     _install_spa(app, settings.web_dist_dir)
+    document_api_token(app)
     return app

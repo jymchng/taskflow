@@ -6,8 +6,8 @@ import { isAuthRequired, subscribeAuthRequired } from "@/lib/api-token";
 
 /**
  * Shown when the API answered 401 (or rejected the token with 403). Disappears
- * on its own after the next successful request, for example once a valid token
- * is saved in Settings.
+ * on its own after the next request that the API accepts the token for, for
+ * example once a valid one is saved in Settings.
  */
 export function AuthRequiredBanner() {
   const required = useSyncExternalStore(
@@ -28,8 +28,8 @@ export function AuthRequiredBanner() {
           The API needs an access token
         </p>
         <p className="text-xs text-muted">
-          Requests are being rejected. Paste a valid token in Settings to
-          reconnect.
+          A request was refused. Save a valid token in Settings, then try
+          again.
         </p>
       </div>
       <Link

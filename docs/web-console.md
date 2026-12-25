@@ -66,7 +66,7 @@ variable:
 | Dispatch batch size (schedules per tick) | `TASKFLOW_WEBADMIN_DISPATCH_BATCH_SIZE` | `100` |
 | Start the scheduler | `TASKFLOW_WEBADMIN_SCHEDULER` | `true` |
 | OpenAPI title | `TASKFLOW_WEBADMIN_TITLE` | `taskflow web console` |
-| API token for submissions | `TASKFLOW_WEBADMIN_API_TOKEN` | none (open access) |
+| API token for changes and submissions | `TASKFLOW_WEBADMIN_API_TOKEN` | none (open access) |
 
 The data directory and database parent are created on startup.
 
@@ -439,11 +439,39 @@ framework errors such as unknown routes or wrong HTTP methods.
   scheduling engine uses for a due fire, because `Scheduler` has no public
   "fire this schedule now" method. The invocation is attributed to the
   schedule and the action is written to the audit log.
-- The service is intentionally single-user. Schedules and runs have no
-  authentication; the remote submission endpoints are guarded only when
-  `TASKFLOW_WEBADMIN_API_TOKEN` is set (see
-  [remote-submission.md](remote-submission.md)). Deploy it behind your own auth
-  proxy if it is exposed beyond localhost.
+- The service is intentionally single-user. Its one shared token protects
+  changes, not viewing (see [API token](#api-token)). Deploy it behind your own
+  auth proxy if it is exposed beyond localhost.
+
+## API token
+
+Without `TASKFLOW_WEBADMIN_API_TOKEN` the whole API is open. The server warns at
+startup when it then listens on more than the local machine, as the Docker image
+does (`TASKFLOW_WEBADMIN_HOST=0.0.0.0`). With a token:
+
+| Request | Token |
+|---|---|
+| Any method other than `GET`, `HEAD` and `OPTIONS` under `/api`: create, edit, delete, pause, resume and run schedules, submit and cancel tasks | required |
+| `GET /api/submissions` and `GET /api/submissions/{id}` | required |
+| Every other `GET`: schedules, runs, workflows, tasks, workers, stats, health | open |
+
+Send it as `Authorization: Bearer <token>` or `X-API-Key: <token>`:
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/schedules/$ID/pause" \
+  -H "Authorization: Bearer $TASKFLOW_WEBADMIN_API_TOKEN"
+```
+
+A missing token is `401 authentication_required`, a wrong one
+`403 invalid_token`. Both are answered before the request body is read, and
+nothing is changed. The rule follows the HTTP method, so it also covers
+endpoints added later, including your own under `/api`.
+
+Viewing includes runs that came from submissions, with their task name, status
+and error text. Task arguments and results are not shown there.
+
+In the console, save the token under Settings. An action refused without it
+says so and links there; a half-filled form keeps its input meanwhile.
 
 ## Development
 

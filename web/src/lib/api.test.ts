@@ -172,6 +172,34 @@ describe("api request handling", () => {
     await api.submissions.list();
     expect(isAuthRequired()).toBe(false);
   });
+
+  it("stays flagged after a refused change until the token is accepted", async () => {
+    const page = { data: [], meta: { limit: 5, offset: 0, total: 0 } };
+    for (const accepted of [
+      () => api.schedules.pause("s1"),
+      () => api.submissions.list(),
+    ]) {
+      mockFetch(
+        jsonResponse(
+          { error: { code: "authentication_required", message: "no token" } },
+          401,
+        ),
+      );
+      await expect(api.schedules.runNow("s1")).rejects.toMatchObject({
+        needsToken: true,
+        message: "Refused: an API token is needed. Add it in Settings.",
+      });
+
+      // Reading the same resource needs no token, so it proves nothing.
+      mockFetch(jsonResponse(page));
+      await api.schedules.list();
+      expect(isAuthRequired()).toBe(true);
+
+      mockFetch(jsonResponse([]));
+      await accepted();
+      expect(isAuthRequired()).toBe(false);
+    }
+  });
 });
 
 describe("api error normalization", () => {
