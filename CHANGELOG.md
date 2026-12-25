@@ -70,6 +70,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Redis: queue counts (`taskflow queue inspect`, `queue_depth` in the console) are
+  read as one snapshot. A message on its way back from an expired lease could be in
+  none of them, so a queue that held work looked empty, for example to an autoscaler.
 - Resuming a schedule no longer skips its next run: each pause and resume of a
   daily 09:00 schedule moved it one more day ahead. The same happened on
   `reschedule()`, where a new trigger also started only after the next run of the

@@ -94,6 +94,17 @@ end
 return moved
 """
 
+# One snapshot: read one by one, a message moving between the structures could be
+# in none of the counts, and a queue that holds work would look empty.
+_LUA_STATS = """
+local ready = 0
+for _, priority in ipairs(redis.call('ZRANGE', KEYS[2], 0, -1)) do
+  ready = ready + redis.call('LLEN', KEYS[1] .. ':' .. priority)
+end
+return {ready, redis.call('ZCARD', KEYS[3]), redis.call('ZCARD', KEYS[4]),
+        redis.call('EXISTS', KEYS[5])}
+"""
+
 # KEYS[3] is the queue's priority index: a sorted set of the priorities that may
 # have ready messages, kept up to date by every push. Priority 0 is always tried
 # because versions without the index push there most. Exhausted priorities stay
@@ -1058,17 +1069,22 @@ class RedisQueue(_RedisBase):
         await self.client.delete(self._paused_key(queue))
 
     async def stats(self, queue: str) -> QueueStats:
-        ready = 0
-        for priority in await self._priorities(queue):
-            ready += await self.client.llen(self._ready_key(queue, priority))
-        delayed = await self.client.zcard(self._delayed_key(queue))
-        in_flight = await self.client.zcard(self._processing_key(queue))
+        await self._index_unlisted_priorities()
+        ready, delayed, in_flight, paused = await self._eval(
+            _LUA_STATS,
+            5,
+            self.key("q", queue, "ready"),
+            self._priorities_key(queue),
+            self._delayed_key(queue),
+            self._processing_key(queue),
+            self._paused_key(queue),
+        )
         return QueueStats(
             name=queue,
-            ready=ready,
-            delayed=delayed,
-            in_flight=in_flight,
-            paused=bool(await self.client.get(self._paused_key(queue))),
+            ready=int(ready),
+            delayed=int(delayed),
+            in_flight=int(in_flight),
+            paused=bool(paused),
         )
 
     async def depths(self, queues: list[str] | tuple[str, ...]) -> dict[str, int]:
