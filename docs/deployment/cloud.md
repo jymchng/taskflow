@@ -49,5 +49,5 @@ multiprocessing of workers).
 2. SIGTERM → drain; stop timeout > drain_grace.
 3. Health/readiness wired (`taskflow backend health`).
 4. Structured logs shipped (`configure_logging(structured=True)`).
-5. Metrics exposed (`taskflow[metrics]` PrometheusCollector.serve or push).
+5. Metrics exposed (`aiotaskflow[metrics]` PrometheusCollector.serve or push).
 6. Schedules owned by a highly-available scheduler deployment (2 replicas).

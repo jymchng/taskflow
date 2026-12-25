@@ -205,6 +205,23 @@ def composite_to_spec(trigger: CompositeTrigger) -> dict[str, Any]:
     }
 
 
+def spec_stored_by_0_3(trigger: Any) -> dict[str, Any]:
+    """The spec that 0.3.0 stored for *trigger*, a composite or one of its members.
+
+    It kept a member's timezone only when that was a name. A ``ZoneInfo`` was
+    dropped, and the member ran in UTC.
+    """
+    from taskflow.scheduler.triggers import trigger_to_spec
+
+    spec = trigger_to_spec(trigger)
+    if isinstance(trigger, CompositeTrigger):
+        spec["triggers"] = [spec_stored_by_0_3(member) for member in trigger.triggers]
+        spec["exclude"] = [spec_stored_by_0_3(member) for member in trigger.exclude]
+    elif "timezone" in spec and not isinstance(getattr(trigger, "timezone", None), str):
+        spec["timezone"] = "UTC"
+    return spec
+
+
 def composite_from_spec(spec: dict[str, Any]) -> CompositeTrigger:
     """Rebuild a composite trigger from its serialized form."""
     from taskflow.scheduler.triggers import build_trigger

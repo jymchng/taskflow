@@ -82,10 +82,20 @@ changelog:
 - **Performance** — measured improvements in the memory queue, JSON
   serializer, scheduler engine and worker; throughput numbers are recorded in
   [benchmarks.md](benchmarks.md) and are machine-dependent.
-- **Web and tooling** (post-0.3.0, changelog "Unreleased") — due-schedule
-  min-heap index, pluggable poison signatures, scheduler introspection,
-  `taskflow remote cancel`, the web console Vitest harness, and the console's
-  read-only workflow list and step graph.
+
+## 0.4.0 — web console and reliability fixes
+
+Not strictly additive over 0.3.0; see [upgrading.md](upgrading.md). From the
+changelog:
+
+- **New** — the web console and its API, remote submission, notifications, the
+  installer, container images, adaptive worker concurrency, pluggable poison
+  signatures and scheduler introspection.
+- **Reliability** — atomic claims, retries, dead letters and one-off runs; stale
+  workers can no longer overwrite a newer result; one stored schedule per
+  `@schedule()` declaration; workflow steps enqueued once.
+- **Performance** — due-schedule index for idle ticks, and Redis claims that no
+  longer scan the keyspace.
 
 ## Open items
 

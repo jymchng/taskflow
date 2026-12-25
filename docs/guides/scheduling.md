@@ -120,7 +120,7 @@ await scheduler.schedule_cron(build_report, cron="0 */6 * * *")
 
 Five-field expressions with ranges, steps, lists, month/weekday names, the
 cron dom/dow OR rule, and timezone-aware evaluation. Six-field/extended syntax
-delegates to croniter when `taskflow[cron]` is installed; it follows the same
+delegates to croniter when `aiotaskflow[cron]` is installed; it follows the same
 timezone and DST rules.
 
 When clocks change, each instant fires at most once:
@@ -269,6 +269,11 @@ copies fire. They look exactly like schedules created with
 - If there are several, or the only one with the same trigger differs in
   another setting, the declaration is **not applied**. Nothing is added, the
   stored schedules go on as before, and a warning lists their ids.
+- 0.3.0 stored a composite trigger's `ZoneInfo` members as UTC. Such a schedule is
+  recognised too: it gets the declared timezone and keeps its id, pause and run
+  count. If another declaration of the task would have been stored alike, for
+  example the same times in two timezones, nothing is changed; a warning asks you to
+  delete these schedules, and the next start creates one for each declaration.
 
 To upgrade: stop all schedulers running the old version, back up the store, and
 start the new version **without changing the declarations in the same release**
@@ -278,7 +283,7 @@ delete the others:
 
 ```bash
 taskflow schedule list --json
-taskflow schedule delete <schedule-id>
+taskflow schedule delete <schedule-id> --yes
 ```
 
 The console and `scheduler.delete_schedule(id)` do the same, also for Redis and

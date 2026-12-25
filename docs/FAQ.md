@@ -165,9 +165,8 @@ Python 3.12+ is required.
 
 ## What is the current release status?
 
-The current release is **0.3.0** (ergonomics and performance), strictly
-additive over **0.2.0** (advanced features) and **0.1.0** (the base
-framework). [CHANGELOG.md](../CHANGELOG.md) is the source of truth for what
+The current release is **0.4.0** (web console and reliability fixes). It is not
+strictly additive over 0.3.0; see [upgrading.md](upgrading.md). [CHANGELOG.md](../CHANGELOG.md) is the source of truth for what
 each release added and [acceptance.md](acceptance.md) for criterion-level
 status: of the 67 numbered criteria, 65 are PASS and 2 are PARTIAL (WF-009,
 runtime-added workflow steps, and OBS-005, queue age). A separate table lists documented non-goals and

@@ -89,6 +89,7 @@ exit codes:
   0    success
   1    operational error (bad config, unreachable backend, unknown id)
   2    usage error (bad arguments, destructive command without --yes)
+  3    worker or scheduler stopped, but cut off task code that was still running
   130  interrupted (Ctrl+C)
 
 Set TASKFLOW_DEBUG=1 to see a full traceback for unexpected errors.
@@ -541,7 +542,7 @@ def _collect_doctor_checks(config_path: str | None) -> dict[str, dict[str, Any]]
         checks[module] = {
             "status": "ok" if available else "optional",
             "detail": purpose if available else f"{purpose} (not installed)",
-            "hint": None if available else f"pip install 'taskflow[{extra}]'",
+            "hint": None if available else f"pip install 'aiotaskflow[{extra}]'",
         }
     try:
         _load_config(config_path)
@@ -797,7 +798,7 @@ def _run_web(args: argparse.Namespace) -> int:
     except ImportError:
         return _fail(
             "the web console requires the 'web' extra",
-            hint="pip install 'taskflow[web]'",
+            hint="pip install 'aiotaskflow[web]'",
         )
     from taskflow.webadmin.auth import warn_if_open
 

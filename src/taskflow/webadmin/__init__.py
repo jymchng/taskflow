@@ -10,7 +10,7 @@ process::
     app = create_app()                 # uvicorn app:app
     # python -m taskflow.webadmin      # equivalent, reads env config
 
-The web stack is an optional extra: ``pip install "taskflow[web]"``.
+The web stack is an optional extra: ``pip install "aiotaskflow[web]"``.
 """
 
 from __future__ import annotations

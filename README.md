@@ -63,11 +63,15 @@ from Temporal. It is built on a modular, protocol-driven architecture and is
 
 ## Release highlights
 
-The current release is **0.3.0** (ergonomics and performance), strictly
-additive over **0.2.0** (advanced features). See
-[CHANGELOG.md](CHANGELOG.md) and [docs/RELEASES.md](docs/RELEASES.md) for the
-full history.
+The current release is **0.4.0** (web console and reliability fixes). It is not
+strictly additive: read [docs/upgrading.md](docs/upgrading.md) before upgrading
+from 0.3.0. See [CHANGELOG.md](CHANGELOG.md) and
+[docs/RELEASES.md](docs/RELEASES.md) for the full history.
 
+- **0.4.0** adds the web console and its API, remote submission
+  (`taskflow remote`), notifications, an installer, container images and adaptive
+  worker concurrency. It fixes lost, stuck and repeated tasks after crashes and
+  with several schedulers or workers.
 - **0.3.0** added `taskflow.managed`, `run_task`, `gather`, `as_completed` and
   `wait_all`; made `TaskHandle` awaitable with `done()` and `map()`; added
   `TaskContext` logging/deadline helpers; added `taskflow version`,
@@ -81,10 +85,6 @@ full history.
   triggers, execution profiles, queue-wait deadlines, checkpoints, circuit
   breakers, poison detection, dead-letter management, workflow sagas and
   suspension, application events, RBAC-guarded `AdminAPI` and an extended CLI.
-
-Post-0.3.0 work on `main` (recorded under **Unreleased** in the changelog)
-adds the due-schedule min-heap index, pluggable poison signatures, scheduler
-introspection, `taskflow remote cancel`, and the web console test harness.
 
 ## Key features
 
@@ -147,11 +147,12 @@ pip install -e ".[dev]"              # tests, linting and type checking
 
 `sqlite` is an (empty) extra because SQLite ships with Python.
 
-**This project is not on PyPI.** `taskflow` there is OpenStack's unrelated
-library, so do not `pip install taskflow`. To install a release without a
-checkout, name its tag:
-`pip install "taskflow[redis] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"`.
-The web console and remote submission came after 0.3.0, so they need a checkout.
+**The package is named `aiotaskflow`**; you still `import taskflow` and run
+`taskflow`. Do not `pip install taskflow`: on PyPI that is OpenStack's unrelated
+library. Releases from 0.4.0 on are published there as `aiotaskflow`:
+`pip install "aiotaskflow[web]"`. If pip does not find it yet, install the release
+from GitHub by its tag:
+`pip install "aiotaskflow[web] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.4.0.tar.gz"`.
 
 The installer's flags, what it puts where, and uninstall steps are documented
 in [docs/installation.md](docs/installation.md).

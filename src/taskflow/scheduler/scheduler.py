@@ -1282,10 +1282,21 @@ class Scheduler:
         for spec in specs:
             try:
                 record = self._build_schedule_record(task_name, spec, now=now)
+                old_trigger = None
+                if spec.trigger_of_0_3 is not None:
+                    old_trigger = trigger_to_spec(
+                        build_trigger(spec.trigger_of_0_3, default_timezone=record.timezone),
+                        timezone=record.timezone,
+                    )
             except Exception:
                 logger.exception("invalid @schedule() declaration on %s", task_name)
                 continue
-            declaration = Declaration(key=spec.key, slot=len(declarations), record=record)
+            declaration = Declaration(
+                key=spec.key,
+                slot=len(declarations),
+                record=record,
+                trigger_of_0_3=old_trigger,
+            )
             if spec.key is None and any(
                 d.key is None and d.content == declaration.content for d in declarations
             ):
@@ -1310,14 +1321,22 @@ class Scheduler:
             if not await self._compare_and_save(updated, expected_revision=record.revision):
                 return record.id
             records[updated.id] = updated
-            if marker_of(record) is None:
+            adopted = marker_of(record) is None
+            if adopted and changed:
+                logger.warning(
+                    "schedule %s of %s now runs in the timezones that its @schedule() composite "
+                    "trigger declares, which 0.3.0 had stored as UTC. Next run: %s",
+                    updated.id,
+                    updated.task_name,
+                    updated.next_run_at,
+                )
+            elif adopted:
                 logger.info(
                     "schedule %s of %s now belongs to its @schedule() declaration",
                     updated.id,
                     updated.task_name,
                 )
-                await self._audit("schedule.adopt", "schedule", updated.id, actor="scheduler")
-            if changed:
+            elif changed:
                 logger.info(
                     "schedule %s of %s (%s) updated from its @schedule() declaration: %s",
                     updated.id,
@@ -1325,6 +1344,9 @@ class Scheduler:
                     updated.status.value,
                     ", ".join(changed),
                 )
+            if adopted:
+                await self._audit("schedule.adopt", "schedule", updated.id, actor="scheduler")
+            if changed:
                 await self._audit(
                     "schedule.declaration_changed",
                     "schedule",
@@ -1363,7 +1385,21 @@ class Scheduler:
         return True
 
     def _report_declaration_plan(self, task_name: str, plan: Plan) -> None:
-        for _declaration, records in plan.held:
+        for declaration, records in plan.held:
+            if plan.is_guess(declaration):
+                logger.warning(
+                    "a @schedule() of %s with a composite trigger was not applied. 0.3.0 stored "
+                    "its timezone as UTC, so these stored schedules may be it, and they still "
+                    "run in UTC: %s. %s with `taskflow schedule delete <id> --yes` or "
+                    "Scheduler.delete_schedule(), and restart",
+                    task_name,
+                    _describe_schedules(records),
+                    "Delete all of them"
+                    if plan.is_shared(declaration)
+                    else "Keep one that has the settings of the declaration and delete the "
+                    "others, or delete all of them,",
+                )
+                continue
             logger.warning(
                 "a @schedule() on %s was not applied: %d stored schedules may already be it, "
                 "possibly copies left by an earlier version: %s. Keep one, delete the others "
