@@ -51,6 +51,25 @@ Delivery semantics (EVT-002):
 | Dedup | `dedup=True` handlers process each event id at most once per consumer (EVT-005) |
 | Ordering | per-emitter in emission order; not guaranteed across processes |
 
+A dedup consumer is identified by the handler's `name`, or by its event type
+when it has none. This identity is stored with every consumed event, so keep it
+stable. Two different dedup handlers with the same event type and identity are
+rejected at registration with `ConfigurationError`, because only one of them
+would run:
+
+```python
+@event_handler("order.paid", dedup=True, name="receipt")
+async def send_receipt(event): ...
+
+@event_handler("order.paid", dedup=True, name="ledger")
+async def update_ledger(event): ...
+```
+
+When you add a second handler, leave the existing one unnamed or name it after
+the event type; a new name would let it process old events again on replay.
+Give handlers names too when several services share one backend: registration
+only sees the handlers of its own process.
+
 ## Inspecting and replaying
 
 ```python

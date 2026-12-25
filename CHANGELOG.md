@@ -52,6 +52,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Two `@event_handler(..., dedup=True)` handlers without a `name` on the same
+  event type shared one identity, so the second never ran. Registering the
+  second now raises `ConfigurationError` asking for a `name`. Existing
+  identities are unchanged. **Upgrade note:** an application with such a pair
+  fails at registration until one of them is named.
 - Emitting a lifecycle event outside a running event loop no longer raises a
   "coroutine was never awaited" warning. An async listener is still skipped in
   that case, with a log warning, because there is no loop to run it on.

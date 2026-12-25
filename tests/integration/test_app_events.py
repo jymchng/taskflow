@@ -7,6 +7,7 @@ import asyncio
 import pytest
 
 from taskflow.app_events import ApplicationEvent, event_handler
+from taskflow.exceptions import ConfigurationError
 
 
 @pytest.mark.integration
@@ -168,3 +169,68 @@ async def test_manual_resume_of_suspended_workflow(memory_sandbox) -> None:
     assert await scheduler.resume_workflow(handle.id) is True
     state = await handle.wait(timeout=10, poll=0.05)
     assert state["status"] == "completed"
+
+
+@pytest.mark.integration
+async def test_unnamed_dedup_handlers_of_one_event_type_are_rejected(memory_sandbox) -> None:
+    """They would share one consumer identity, so only the first would ever run."""
+    engine = memory_sandbox.scheduler.event_engine
+    calls: list[str] = []
+
+    @event_handler("order.paid", dedup=True)
+    async def send_receipt(event: ApplicationEvent) -> None:
+        calls.append("receipt")
+
+    @event_handler("order.shipped")
+    @event_handler("order.paid", dedup=True)
+    async def update_ledger(event: ApplicationEvent) -> None:
+        calls.append("ledger")
+
+    engine.register(send_receipt)
+    with pytest.raises(ConfigurationError, match=r"send_receipt.*update_ledger.*name=") as error:
+        engine.register(update_ledger)
+    assert error.value.context["consumer"] == "order.paid"
+    # Nothing of the rejected handler was registered.
+    assert [item["name"] for item in engine.registered_handlers()] == ["send_receipt"]
+
+
+@pytest.mark.integration
+async def test_named_dedup_handlers_of_one_event_type_all_run_once(memory_sandbox) -> None:
+    engine = memory_sandbox.scheduler.event_engine
+    calls: list[str] = []
+
+    @event_handler("order.paid", dedup=True)
+    async def unnamed(event: ApplicationEvent) -> None:
+        calls.append("unnamed")
+
+    @event_handler("order.paid", dedup=True, name="ledger")
+    async def ledger(event: ApplicationEvent) -> None:
+        calls.append("ledger")
+
+    @event_handler("order.paid")
+    async def no_dedup(event: ApplicationEvent) -> None:
+        calls.append("no_dedup")
+
+    for handler in (unnamed, ledger, no_dedup):
+        engine.register(handler)
+    engine.register(unnamed)  # the same handler again is harmless
+    event = await engine.emit(ApplicationEvent("order.paid"))
+    await engine.emit(event)
+    assert sorted(calls) == ["ledger", "no_dedup", "no_dedup", "unnamed"]
+
+
+@pytest.mark.integration
+async def test_unnamed_dedup_identity_is_unchanged(memory_sandbox) -> None:
+    """Events consumed before an upgrade must not be processed again after it."""
+    scheduler = memory_sandbox.scheduler
+    calls: list[str] = []
+
+    @event_handler("order.paid", dedup=True)
+    async def handler(event: ApplicationEvent) -> None:
+        calls.append(event.event_id)
+
+    scheduler.event_engine.register(handler)
+    event = ApplicationEvent("order.paid")
+    await scheduler.persistence.mark_event_consumed("order.paid", event.event_id)
+    await scheduler.event_engine.emit(event)
+    assert calls == []
