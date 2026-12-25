@@ -72,6 +72,10 @@ evaluating the same due schedule produce exactly one dispatch per fire —
 verified by `test_two_schedulers_do_not_double_fire` (two schedulers, one
 SQLite file).
 
+A `fire_all` backlog is dispatched under one such claim, verified by
+`test_backlog_is_dispatched_once_by_two_schedulers`. If the scheduler crashes
+part-way, or the claim lease expires first, fires can be dispatched again.
+
 ## Clock drift
 
 Claim and misfire predicates compare against the **backend clock** where the

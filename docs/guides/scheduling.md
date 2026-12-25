@@ -80,7 +80,7 @@ its `misfire_policy`:
 | `skip` | drop missed fires; jump to the next future fire |
 | `fire_once` (default) | coalesce everything missed into one execution now |
 | `fire_latest` | run only the most recent missed fire |
-| `fire_all` | run every missed fire, capped by `misfire_catchup_limit` (latest kept) |
+| `fire_all` | run every missed fire, capped by `misfire_catchup_limit` (latest kept, see below) |
 
 A fire within `misfire_grace_seconds` of its scheduled time is normal
 operation, not a misfire. The policy also covers a schedule's very first fire:
@@ -89,6 +89,20 @@ like any other. A one-shot dropped by `skip` has its invocation `cancelled`.
 A one-shot invocation that was already started or cancelled is not dispatched
 again. Configure globally
 (`SchedulerConfig.misfire_*`) or per schedule (`misfire_policy=`).
+
+`fire_all` runs every fire since the schedule's due time, also when the newest is
+within the grace window. Limits:
+
+- **`misfire_catchup_limit`** (default 50): the latest fires run. Older ones are
+  dropped for good, not deferred to a later tick, and counted in the engine's
+  `misfires` and `skipped_by_reason["misfire:fire_all"]`.
+- **`max_runs`**: catch-up only uses the runs that are left, on the latest fires.
+- **`end_at`**: fires after it are not caught up.
+
+Several schedulers do not repeat each other's catch-up: one claims the schedule
+and dispatches its backlog. If a dispatch fails, the retry continues from that
+fire. Delivery stays at-least-once: a scheduler that crashes mid-backlog, or
+takes longer than `scheduler_lease_seconds`, can cause fires to be dispatched again.
 
 ## Managing schedules
 

@@ -64,6 +64,10 @@ versions follow [Semantic Versioning](https://semver.org).
 - Six-field cron expressions (croniter) are evaluated in the schedule's
   timezone. They were evaluated in UTC, so **their fire times change** for
   schedules in any other timezone.
+- `misfire_policy="fire_all"` now runs the whole backlog when the latest missed
+  fire is within the grace window; it used to run only that one. Fires beyond
+  `misfire_catchup_limit` are counted as skipped, catch-up stops at `end_at`, and
+  no policy dispatches more than `max_runs`.
 
 ### Performance
 
