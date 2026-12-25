@@ -198,7 +198,7 @@ def _install_spa(app: FastAPI, dist_dir: Path | None) -> None:
             if full_path:
                 try:
                     candidate = (dist / full_path).resolve()
-                    # Not is_file(): since Python 3.13 it hides the errors below.
+                    # Not is_file(): since Python 3.14 it hides the errors below.
                     is_file = stat.S_ISREG(candidate.stat().st_mode)
                 except (FileNotFoundError, NotADirectoryError):
                     is_file = False
