@@ -55,6 +55,18 @@ versions follow [Semantic Versioning](https://semver.org).
 - `handle.result()` no longer loses the error type and traceback of a task that
   failed a moment earlier: it waits up to one second for the stored error. A
   timed-out task without a stored error raises `TaskTimeoutError`.
+- Notifications: the Discord, Telegram and email channels no longer block the
+  event loop while they talk to the service, which froze heartbeats and every
+  running async task, and made `attempt_timeout` ineffective. Blocking calls now
+  run in a few threads owned by each channel. See `docs/notifications.md`.
+- Two `@event_handler(..., dedup=True)` handlers without a `name` on the same
+  event type shared one identity, so the second never ran. Registering the
+  second now raises `ConfigurationError` asking for a `name`. Existing
+  identities are unchanged. **Upgrade note:** an application with such a pair
+  fails at registration until one of them is named.
+- Emitting a lifecycle event outside a running event loop no longer raises a
+  "coroutine was never awaited" warning. An async listener is still skipped in
+  that case, with a log warning, because there is no loop to run it on.
 - Web console: an open dialog no longer moves keyboard focus when the page
   behind it re-renders, for example on each poll of a running submission.
 - An unknown key in `[taskflow.worker]` (`WorkerConfig.from_dict`) is a

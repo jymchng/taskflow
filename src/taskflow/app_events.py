@@ -31,7 +31,7 @@ from datetime import datetime
 from typing import Any
 
 from taskflow._utils import new_id, to_utc, utcnow
-from taskflow.exceptions import TaskflowError
+from taskflow.exceptions import ConfigurationError, TaskflowError
 from taskflow.persistence.models import AuditRecord, EventRecord
 
 logger = logging.getLogger("taskflow.app_events")
@@ -105,6 +105,11 @@ class AppHandlerSpec:
 
     @property
     def consumer_id(self) -> str:
+        """Identity under which consumed events are recorded for ``dedup``.
+
+        It is persisted, so changing how it is derived would make handlers
+        process already consumed events again.
+        """
         return self.name or self.event_type
 
 
@@ -126,6 +131,10 @@ def event_handler(
 
         @event_handler("customer.created", dedup=True)
         async def send_welcome(event: ApplicationEvent) -> None: ...
+
+    ``dedup`` records each consumed event under ``name``, or under the event
+    type when no name is given. Give every handler its own ``name`` when an
+    event type has more than one ``dedup`` handler.
     """
     if not isinstance(event_type, str) or not event_type.strip():
         raise ValueError("event_handler() requires a non-empty event_type string")
@@ -166,12 +175,18 @@ class ApplicationEventEngine:
 
     # ------------------------------------------------------------------ #
     def register(self, fn: Any, *, spec: AppHandlerSpec | None = None) -> Callable[[], None]:
-        """Register a handler (explicitly or via ``@event_handler`` metadata)."""
+        """Register a handler (explicitly or via ``@event_handler`` metadata).
+
+        Raises :class:`ConfigurationError` when another ``dedup`` handler of the
+        same event type has the same identity: only one of them would run.
+        """
         specs = [spec] if spec is not None else list(getattr(fn, "__taskflow_app_handlers__", ()))
         if not specs:
             raise TaskflowError(
                 f"{fn!r} has no event_handler metadata; decorate it with @event_handler(...)"
             )
+        for spec_item in specs:
+            self._reject_shared_identity(spec_item, fn)
         unsubscribers: list[Callable[[], None]] = []
 
         def make_unsubscriber(spec: AppHandlerSpec, handler: Callable[[Any], Any]) -> Callable[[], None]:
@@ -192,6 +207,24 @@ class ApplicationEventEngine:
                 unsubscribe()
 
         return unsubscribe_all
+
+    def _reject_shared_identity(self, spec: AppHandlerSpec, fn: Any) -> None:
+        if not spec.dedup:
+            return
+        for other, other_fn in self._handlers:
+            if (
+                other.dedup
+                and other.event_type == spec.event_type
+                and other.consumer_id == spec.consumer_id
+                and other_fn != fn
+            ):
+                first, second = (getattr(f, "__name__", repr(f)) for f in (other_fn, fn))
+                raise ConfigurationError(
+                    f"dedup handlers {first!r} and {second!r} for event type "
+                    f"{spec.event_type!r} share the consumer identity {spec.consumer_id!r}, "
+                    "so only one of them would receive each event; give each its own name=...",
+                    context={"event_type": spec.event_type, "consumer": spec.consumer_id},
+                )
 
     def registered_handlers(self) -> list[dict[str, Any]]:
         return [

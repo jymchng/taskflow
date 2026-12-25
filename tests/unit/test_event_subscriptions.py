@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import warnings
 
 from tests.fixtures.helpers import fast_config
 
@@ -115,6 +117,27 @@ def test_async_listener_without_running_loop_never_raises():
 
     bus.subscribe(handler)
     bus.emit(TaskSucceeded(task_name="a"))  # no loop: dropped, not raised
+
+
+def test_async_listener_without_running_loop_is_dropped_cleanly(caplog):
+    """Nothing runs, the log says so, and no coroutine is left un-awaited."""
+    bus = EventBus()
+    ran: list = []
+
+    async def handler(event):  # pragma: no cover - never awaited
+        ran.append(event)
+
+    bus.subscribe(handler)
+    bus.subscribe(ran.append)
+    event = TaskSucceeded(task_name="a")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        bus.emit(event)
+        gc.collect()
+    assert [str(item.message) for item in caught] == []
+    assert ran == [event]  # the sync listener only
+    assert "dropping async handler for TaskSucceeded" in caplog.text
+    assert bus.pending_count == 0
 
 
 # --------------------------------------------------------------------- #
