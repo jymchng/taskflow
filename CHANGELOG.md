@@ -52,6 +52,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- One-shot runs (`schedule_once`, `enqueue_at`, `once` schedules in the web
+  console) are no longer lost when `run_at` has passed or passes while they are
+  saved: they run at once, subject to the misfire policy. Pausing and resuming,
+  or rescheduling, a pending one-shot no longer loses it either. Runs already
+  stuck stay as they are; see "One-shot runs stuck since an earlier version" in
+  `docs/guides/scheduling.md`.
 - `handle.result()` no longer loses the error type and traceback of a task that
   failed a moment earlier: it waits up to one second for the stored error. A
   timed-out task without a stored error raises `TaskTimeoutError`.
@@ -135,8 +141,7 @@ versions follow [Semantic Versioning](https://semver.org).
   changed declaration updates it, and pauses, run counts and console edits
   survive restarts. New `@schedule(key=...)` names a declaration. Copies left
   by earlier versions are reported, never deleted: see "Copies left by earlier
-  versions" in `docs/guides/scheduling.md` before upgrading. PostgreSQL
-  processes starting together no longer deadlock while creating the tables.
+  versions" in `docs/guides/scheduling.md` before upgrading.
 - Deployment assets: `deploy/docker-compose.yml` builds and starts again, and
   its scheduler and workers share one SQLite database, so scheduled tasks are
   executed. `deploy/k8s/taskflow.yaml` runs the scheduler and worker in one pod
@@ -221,6 +226,19 @@ versions follow [Semantic Versioning](https://semver.org).
   other supported types arrived as strings or lists on direct runs, retries and
   scheduled runs. Records of earlier versions still load, and instances of both
   versions can share a database; see `docs/backends/redis.md`.
+- One record whose arguments cannot be read, for example because a class was
+  renamed, no longer breaks task and schedule lists, the web console API and the
+  CLI. Such records are returned with `arguments_error` set. A worker that cannot
+  read the arguments fails the task instead of never finishing it, and a retry
+  works once the class can be imported again. See `docs/guides/tasks.md`.
+- PostgreSQL: checkpoints that are not a JSON object load again (a list or string
+  raised `CheckpointError`; `None`, `0`, `False` and empty values came back as
+  `{}`), and event payloads that are lists are returned as valid JSON. NaN,
+  infinity and `"\u0000"` can be saved, as on the other backends. The checkpoint
+  and event JSON columns become `TEXT` on the first connect; see
+  `docs/backends/postgres.md` before upgrading a large event log.
+- PostgreSQL: instances that start at the same moment no longer fail with
+  `deadlock detected` while they create the tables.
 
 ### Performance
 

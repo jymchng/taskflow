@@ -29,6 +29,7 @@ from enum import Enum
 from typing import Any
 from uuid import UUID
 
+from taskflow.core.unreadable import UnreadableValue
 from taskflow.exceptions import DeserializationError, SerializationError
 from taskflow.secrets import SecretRef
 
@@ -111,6 +112,25 @@ class JSONSerializer:
             raise DeserializationError(f"invalid JSON payload: {exc}") from exc
         return _decode(raw, self)
 
+    def deserialize_arguments(self, payload: str, container: type) -> Any:
+        """Decode stored task arguments, keeping what cannot be read.
+
+        For persistence backends: one argument whose class cannot be imported
+        must not make a record, or a list containing it, unreadable. Each such
+        value becomes an ``UnreadableValue``, which :meth:`serialize` writes
+        back as it was stored. ``container`` is ``list`` or ``dict``.
+        """
+        try:
+            value = _decode(json.loads(payload), self, lenient=True)
+            if isinstance(value, container):
+                return value
+            reason = f"stored arguments are not a {container.__name__}"
+        except (ValueError, RecursionError, DeserializationError) as exc:
+            reason = f"stored arguments are corrupt: {exc}"
+        # Tagged with a name no version decodes, so it stays unreadable.
+        broken = UnreadableValue({_TAG: "unreadable", "v": payload}, reason)
+        return [broken] if container is list else {"<unreadable>": broken}
+
 
 # ---------------------------------------------------------------------- #
 # Encoding
@@ -192,6 +212,8 @@ def _encode(value: Any, *, depth: int, max_depth: int) -> Any:
         return {_TAG: "decimal", "v": str(value)}
     if isinstance(value, UUID):
         return {_TAG: "uuid", "v": str(value)}
+    if isinstance(value, UnreadableValue):
+        return value.raw
     if isinstance(value, SecretRef):
         return {_TAG: "secret", "v": value.reference}
     if isinstance(value, Enum):
@@ -241,7 +263,7 @@ def _class_path(cls: type) -> str:
 # ---------------------------------------------------------------------- #
 # Decoding
 # ---------------------------------------------------------------------- #
-def _decode(value: Any, serializer: JSONSerializer, *, depth: int = 0) -> Any:
+def _decode(value: Any, serializer: JSONSerializer, *, depth: int = 0, lenient: bool = False) -> Any:
     max_depth = serializer._max_depth
     if depth > max_depth:
         raise DeserializationError(f"payload exceeds maximum nesting depth ({max_depth})")
@@ -253,7 +275,7 @@ def _decode(value: Any, serializer: JSONSerializer, *, depth: int = 0) -> Any:
                     break
             else:
                 return value  # nothing to decode, nothing to copy
-        return [_decode(item, serializer, depth=depth + 1) for item in value]
+        return [_decode(item, serializer, depth=depth + 1, lenient=lenient) for item in value]
     if kind is dict:
         tag = value.get(_TAG)
         if tag is None:
@@ -263,25 +285,51 @@ def _decode(value: Any, serializer: JSONSerializer, *, depth: int = 0) -> Any:
                         break
                 else:
                     return value
-            return {key: _decode(item, serializer, depth=depth + 1) for key, item in value.items()}
-        return _decode_tagged(str(tag), value, serializer, depth=depth + 1)
+            return {key: _decode(item, serializer, depth=depth + 1, lenient=lenient) for key, item in value.items()}
+        return _decode_tagged(str(tag), value, serializer, depth=depth + 1, lenient=lenient)
     if isinstance(value, list):
-        return [_decode(item, serializer, depth=depth + 1) for item in value]
+        return [_decode(item, serializer, depth=depth + 1, lenient=lenient) for item in value]
     if isinstance(value, dict):
         tag = value.get(_TAG)
         if tag is None:
-            return {key: _decode(item, serializer, depth=depth + 1) for key, item in value.items()}
-        return _decode_tagged(str(tag), value, serializer, depth=depth + 1)
+            return {key: _decode(item, serializer, depth=depth + 1, lenient=lenient) for key, item in value.items()}
+        return _decode_tagged(str(tag), value, serializer, depth=depth + 1, lenient=lenient)
     return value
 
 
-def _decode_tagged(tag: str, value: dict[str, Any], serializer: JSONSerializer, *, depth: int) -> Any:
+def _decode_tagged(
+    tag: str, value: dict[str, Any], serializer: JSONSerializer, *, depth: int, lenient: bool = False
+) -> Any:
+    if lenient:
+        # Containers keep their readable items; anything else is all or nothing,
+        # so a class is never built around a stand-in.
+        inner = tag in ("tuple", "set", "frozenset")
+        try:
+            return _decode_tagged_value(tag, value, serializer, depth=depth, lenient=inner)
+        except Exception as exc:  # importing or building a class can raise anything
+            return UnreadableValue(value, _unreadable_reason(tag, value, exc))
+    return _decode_tagged_value(tag, value, serializer, depth=depth, lenient=False)
+
+
+def _unreadable_reason(tag: str, value: dict[str, Any], exc: Exception) -> str:
+    """Describe a decoding failure without quoting the stored data."""
+    cause = exc.__cause__ or exc
+    if "cls" not in value:
+        return f"invalid or unknown type tag {tag!r}"
+    if isinstance(cause, (ImportError, AttributeError)):
+        return f"cannot import {value['cls']!r} for {tag} argument: {cause}"
+    return f"cannot rebuild {tag} argument of class {value['cls']!r} ({type(cause).__name__})"
+
+
+def _decode_tagged_value(
+    tag: str, value: dict[str, Any], serializer: JSONSerializer, *, depth: int, lenient: bool
+) -> Any:
     if tag == "tuple":
-        return tuple(_decode(item, serializer, depth=depth) for item in value["v"])
+        return tuple(_decode(item, serializer, depth=depth, lenient=lenient) for item in value["v"])
     if tag == "set":
-        return {_decode(item, serializer, depth=depth) for item in value["v"]}
+        return {_decode(item, serializer, depth=depth, lenient=lenient) for item in value["v"]}
     if tag == "frozenset":
-        return frozenset(_decode(item, serializer, depth=depth) for item in value["v"])
+        return frozenset(_decode(item, serializer, depth=depth, lenient=lenient) for item in value["v"])
     if tag == "bytes":
         try:
             return base64.b64decode(value["v"], validate=True)

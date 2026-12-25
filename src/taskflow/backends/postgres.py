@@ -235,15 +235,15 @@ CREATE TABLE IF NOT EXISTS tf_checkpoints (
     invocation_id TEXT PRIMARY KEY,
     task_name TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
-    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    payload_json TEXT NOT NULL DEFAULT '{}',
     updated_at DOUBLE PRECISION
 );
 
 CREATE TABLE IF NOT EXISTS tf_events (
     id TEXT PRIMARY KEY,
     event_type TEXT NOT NULL,
-    payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-    attributes_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    attributes_json TEXT NOT NULL DEFAULT '{}',
     occurred_at DOUBLE PRECISION,
     source TEXT NOT NULL DEFAULT 'application',
     tenant TEXT,
@@ -321,6 +321,28 @@ CREATE TABLE IF NOT EXISTS tf_lease_sets (
     expires DOUBLE PRECISION NOT NULL,
     PRIMARY KEY (key, member)
 );
+"""
+
+
+# Earlier versions stored checkpoints and events as JSONB, which refuses NaN and
+# "\u0000" and rewrites some numbers. Their instances work with TEXT columns too.
+_DDL_JSON_TEXT = """
+DO $$
+DECLARE tab record;
+BEGIN
+  FOR tab IN
+    SELECT table_name, string_agg(format(
+      'ALTER %1$I DROP DEFAULT, ALTER %1$I TYPE TEXT USING %1$I::text, ALTER %1$I SET DEFAULT ''{}''',
+      column_name), ', ') AS changes
+    FROM information_schema.columns
+    WHERE table_schema = current_schema() AND data_type = 'jsonb'
+      AND table_name IN ('tf_checkpoints', 'tf_events')
+      AND column_name IN ('payload_json', 'attributes_json')
+    GROUP BY table_name
+  LOOP
+    EXECUTE format('ALTER TABLE %I ', tab.table_name) || tab.changes;
+  END LOOP;
+END $$;
 """
 
 
@@ -410,19 +432,19 @@ class _PGBase:
         return _make
 
 
-#: Advisory lock key, "taskflow" in ASCII.
-_DDL_LOCK = 0x7461736B666C6F77
-
-
 class _PGSchema:
     @staticmethod
     async def ensure(pool: Any) -> None:
+        # The advisory lock keeps instances that start together from deadlocking.
+        # The JSON conversion is a separate transaction, so rewriting a long
+        # event log locks no other table.
         async with pool.connection() as conn:
-            # Processes starting together would deadlock on each other's DDL
-            # locks, so they take turns; the lock ends with the transaction.
-            await conn.execute("SELECT pg_advisory_xact_lock(%s)", (_DDL_LOCK,))
-            await conn.execute(_DDL)
-            await conn.commit()
+            for ddl in (_DDL, _DDL_JSON_TEXT):
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('taskflow:schema', 0))"
+                )
+                await conn.execute(ddl)
+                await conn.commit()
 
 
 class PostgresQueue(_PGBase):
@@ -1373,7 +1395,7 @@ class PostgresPersistence(_PGBase):
     async def save_checkpoint(self, record: CheckpointRecord) -> None:
         await self._execute(
             """INSERT INTO tf_checkpoints (invocation_id, task_name, version, payload_json, updated_at)
-               VALUES (%s,%s,%s,%s::jsonb,(SELECT EXTRACT(EPOCH FROM now())))
+               VALUES (%s,%s,%s,%s,(SELECT EXTRACT(EPOCH FROM now())))
                ON CONFLICT (invocation_id) DO UPDATE SET task_name=EXCLUDED.task_name,
                version=EXCLUDED.version, payload_json=EXCLUDED.payload_json,
                updated_at=(SELECT EXTRACT(EPOCH FROM now()))""",
@@ -1384,12 +1406,11 @@ class PostgresPersistence(_PGBase):
         row = await self._fetchone("SELECT * FROM tf_checkpoints WHERE invocation_id=%s", (invocation_id,))
         if not row:
             return None
-        payload = row["payload_json"]
         return CheckpointRecord(
             invocation_id=row["invocation_id"],
             task_name=row["task_name"],
             version=int(row["version"]),
-            payload_json=json.dumps(payload) if isinstance(payload, dict) else str(payload or "{}"),
+            payload_json=row["payload_json"],
             updated_at=from_epoch(row["updated_at"]) if row["updated_at"] else None,
         )
 
@@ -1405,7 +1426,7 @@ class PostgresPersistence(_PGBase):
             """INSERT INTO tf_events
                (id, event_type, payload_json, attributes_json, occurred_at, source, tenant,
                 version, correlation_id, dead_letter, delivery_error)
-               VALUES (%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s,%s)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (id) DO NOTHING""",
             (
                 record.id,
@@ -1951,8 +1972,8 @@ def _row_to_invocation(row: dict[str, Any], serializer: JSONSerializer) -> TaskI
     return TaskInvocation(
         id=row["id"],
         task_name=row["task_name"],
-        args=tuple(serializer.deserialize(bytes(row["args_json"].encode("utf-8")))),
-        kwargs=serializer.deserialize(bytes(row["kwargs_json"].encode("utf-8"))),
+        args=tuple(serializer.deserialize_arguments(row["args_json"], list)),
+        kwargs=serializer.deserialize_arguments(row["kwargs_json"], dict),
         queue=row["queue"],
         priority=int(row["priority"]),
         status=TaskState(row["status"]),
@@ -2049,8 +2070,8 @@ def _row_to_schedule(row: dict[str, Any], serializer: JSONSerializer) -> Schedul
     return ScheduleRecord(
         id=row["id"],
         task_name=row["task_name"],
-        args=tuple(serializer.deserialize(bytes(row["args_json"].encode("utf-8")))),
-        kwargs=serializer.deserialize(bytes(row["kwargs_json"].encode("utf-8"))),
+        args=tuple(serializer.deserialize_arguments(row["args_json"], list)),
+        kwargs=serializer.deserialize_arguments(row["kwargs_json"], dict),
         trigger=trigger if isinstance(trigger, dict) else json.loads(trigger),
         timezone=row["timezone"],
         status=ScheduleStatus(row["status"]),
@@ -2145,15 +2166,11 @@ def _row_to_event(row: dict[str, Any]) -> EventRecord:
         value = row.get(key)
         return from_epoch(float(value)) if value is not None else None
 
-    payload = row["payload_json"]
-    attributes = row["attributes_json"]
     return EventRecord(
         id=row["id"],
         event_type=row["event_type"],
-        payload_json=json.dumps(payload) if isinstance(payload, dict) else str(payload or "{}"),
-        attributes_json=(
-            json.dumps(attributes) if isinstance(attributes, dict) else str(attributes or "{}")
-        ),
+        payload_json=row["payload_json"],
+        attributes_json=row["attributes_json"],
         occurred_at=_ts("occurred_at"),
         source=row.get("source") or "application",
         tenant=row.get("tenant"),

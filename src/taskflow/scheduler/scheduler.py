@@ -69,7 +69,7 @@ from taskflow.scheduler.declarations import (
 )
 from taskflow.scheduler.engine import SchedulerEngine
 from taskflow.scheduler.schedules import Schedule, ScheduleSpec
-from taskflow.scheduler.triggers import build_trigger, trigger_to_spec
+from taskflow.scheduler.triggers import OnceTrigger, build_trigger, trigger_to_spec
 from taskflow.serialization.registry import SerializerRegistry
 from taskflow.worker.worker import Worker
 from taskflow.workflow.runtime import WorkflowRuntime
@@ -820,7 +820,7 @@ class Scheduler:
         now = await self.persistence.now()
         trigger = build_trigger(record.trigger, default_timezone=record.timezone)
         anchor = record.start_at or record.created_at or now
-        record.next_run_at = trigger.next_fire_time(
+        record.next_run_at = _owed_one_off(record, trigger) or trigger.next_fire_time(
             after=max(to_utc(now), to_utc(record.next_run_at or now)),
             anchor=to_utc(anchor),
             last_fire=record.last_run_at,
@@ -896,7 +896,11 @@ class Scheduler:
         now = await self.persistence.now()
         built = build_trigger(record.trigger, default_timezone=record.timezone)
         anchor = record.start_at or record.created_at or now
-        record.next_run_at = built.next_fire_time(
+        if trigger is not None and isinstance(built, OnceTrigger):
+            owed: datetime | None = to_utc(built.run_at)  # asked for just now
+        else:
+            owed = _owed_one_off(record, built)
+        record.next_run_at = owed or built.next_fire_time(
             after=max(to_utc(now), to_utc(record.next_run_at or now)),
             anchor=to_utc(anchor),
             last_fire=record.last_run_at,
@@ -977,7 +981,7 @@ class Scheduler:
         built = build_trigger(record.trigger, default_timezone=record.timezone)
         now = await self.persistence.now()
         anchor = record.start_at or record.created_at or now
-        record.next_run_at = built.next_fire_time(
+        record.next_run_at = _owed_one_off(record, built) or built.next_fire_time(
             after=to_utc(now),
             anchor=to_utc(anchor),
             last_fire=record.last_run_at,
@@ -1099,6 +1103,10 @@ class Scheduler:
             anchor=to_utc(anchor),
             last_fire=None,
         )
+        if invocation_id is not None and isinstance(trigger, OnceTrigger):
+            # Its run is already stored, so the fire is owed even if run_at has
+            # passed, before the call or while saving.
+            initial = to_utc(trigger.run_at)
         queue_name = spec.queue or self.router.route(task_name, definition=self.registry.get_or_none(task_name))
         return ScheduleRecord(
             id=new_id("sch"),
@@ -1407,6 +1415,7 @@ class Scheduler:
             "tenant": invocation.tenant,
             "workflow_id": invocation.workflow_id,
             "last_error": invocation.last_error,
+            "arguments_error": invocation.arguments_error,
         }
 
     async def handle_wait(self, invocation_id: str, timeout: float | None) -> TaskState:
@@ -1999,6 +2008,20 @@ def _event(name: str, /, **fields: Any) -> Any:
 
 def _describe_schedules(records: Sequence[ScheduleRecord]) -> str:
     return ", ".join(f"{r.id} ({r.status.value}, {r.run_count} runs)" for r in records)
+
+
+def _owed_one_off(record: ScheduleRecord, trigger: Any) -> datetime | None:
+    """``run_at`` of a one-off schedule that has not fired yet, however late.
+
+    Computing the next fire after now would lose it once ``run_at`` has passed.
+    One stored without a due time owes nothing unless ``schedule_once`` made it:
+    ``@schedule(at=...)`` with a past date never fires.
+    """
+    if not isinstance(trigger, OnceTrigger) or record.last_run_at is not None:
+        return None
+    if record.next_run_at is None and "invocation_id" not in (record.options or {}):
+        return None
+    return to_utc(trigger.run_at)
 
 
 def _rule_to_dict(rule: Any) -> dict[str, Any]:

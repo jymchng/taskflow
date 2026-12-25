@@ -819,6 +819,7 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
                         "queue": inv.queue,
                         "status": inv.status.value,
                         "attempts": inv.attempts,
+                        "arguments_error": inv.arguments_error,
                     }
                     for inv in page.items
                 ],
@@ -904,6 +905,7 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
                         "run_count": record.run_count,
                         "overlap": record.overlap_policy,
                         "revision": record.revision,
+                        "arguments_error": record.arguments_error,
                     }
                     for record in page.items
                 ],

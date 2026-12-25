@@ -1,6 +1,7 @@
 """Serialization round-trip and security tests."""
 
 import dataclasses
+import json
 from datetime import UTC, date, datetime, time, timezone
 from decimal import Decimal
 from enum import Enum
@@ -179,3 +180,47 @@ def timedelta_hours(hours: int):
     from datetime import timedelta
 
     return timedelta(hours=hours)
+
+
+def test_unreadable_arguments_are_kept_and_written_back() -> None:
+    from tests.fixtures.typed_args import WHEN, Item, Point
+
+    from taskflow.core.unreadable import UnreadableValue, find_unreadable
+
+    serializer = JSONSerializer(allow_all=True)
+    missing = {"__tf": "enum", "cls": "gone.module.Color", "v": "s3cret"}
+    stored = {
+        "nested": [{"__tf": "tuple", "v": [1, missing]}, {"__tf": "set", "v": [missing]}],
+        # A class is never built around a stand-in: the whole value is unreadable.
+        "outer": json.loads(serializer.serialize(Point(1, WHEN))),
+        "invalid": json.loads(serializer.serialize(Item(name="a", day=WHEN.date()))),
+        "unknown": {"__tf": "from-a-newer-version", "v": 1},
+        "fine": {"__tf": "bytes", "v": "eA=="},
+    }
+    stored["outer"]["v"]["when"] = missing
+    stored["invalid"]["v"]["day"] = "s3cret"
+    value = serializer.deserialize_arguments(json.dumps(stored), dict)
+
+    assert value["fine"] == b"x"
+    assert value["nested"][0][0] == 1
+    assert value["nested"][1] == {value["nested"][0][1]}
+    for name in ("outer", "invalid", "unknown"):
+        assert isinstance(value[name], UnreadableValue)
+        assert "s3cret" not in repr(value[name])
+    assert find_unreadable((), {"a": value["nested"]}) == (
+        "cannot import 'gone.module.Color' for enum argument: No module named 'gone'"
+    )
+    assert json.loads(serializer.serialize(value)) == stored
+
+
+@pytest.mark.parametrize("container", [list, dict])
+@pytest.mark.parametrize("payload", ["{broken", "3", ""])
+def test_corrupt_stored_arguments_stay_unreadable(container: type, payload: str) -> None:
+    from taskflow.core.unreadable import find_unreadable
+
+    serializer = JSONSerializer()
+    value = serializer.deserialize_arguments(payload, container)
+    assert isinstance(value, container)
+    assert find_unreadable(value, {}) is not None
+    again = serializer.deserialize_arguments(serializer.serialize(value).decode(), container)
+    assert again == value

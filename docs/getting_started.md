@@ -59,7 +59,7 @@ What happens:
 ## Scheduling
 
 ```python
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from taskflow import schedule
 
 @schedule(every=60.0)
@@ -71,7 +71,7 @@ async def nightly(): ...
 scheduler.register(heartbeat)     # explicit; start() creates or updates schedules
 scheduler.register(nightly)
 
-await scheduler.schedule_once(task_fn, run_at=datetime.now() + timedelta(hours=1), x=1)
+await scheduler.schedule_once(task_fn, run_at=datetime.now(UTC) + timedelta(hours=1), x=1)
 await scheduler.schedule_interval(task_fn, every=30.0, max_runs=5)
 ```
 

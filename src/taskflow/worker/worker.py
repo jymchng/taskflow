@@ -55,6 +55,7 @@ from taskflow.events.events import (
     WorkerStopped,
 )
 from taskflow.exceptions import (
+    DeserializationError,
     LeaseLostError,
     TaskNotFoundError,
 )
@@ -1232,6 +1233,12 @@ class Worker:
     async def _execute_with_breaker(
         self, definition: Any, invocation: TaskInvocation, context: TaskContext, timeout: float | None
     ) -> ExecutionOutcome:
+        arguments_error = invocation.arguments_error
+        if arguments_error is not None:
+            # Never run a task with stand-in arguments. Failing the attempt lets
+            # a retry reach a worker that can read them; it is not the task's
+            # own failure, so it does not count for the circuit breaker.
+            raise DeserializationError(f"cannot read the task arguments: {arguments_error}")
         breaker_spec = getattr(definition, "circuit_breaker", None)
         if breaker_spec is None:
             return await self._scheduler.executor.execute(
