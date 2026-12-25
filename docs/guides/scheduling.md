@@ -208,7 +208,7 @@ logged. Give them different keys to keep both.
 | On start | Effect on the stored schedule |
 |---|---|
 | Declaration unchanged | Nothing is written: pause, run count, next fire and console edits stay. |
-| Declaration changed | Only the changed fields are updated. The next fire is recomputed only if the trigger, timezone or `start_at` changed. A paused, disabled or cancelled schedule stays so; one that ended by itself (`max_runs`, `end_at`, one-shot fired) resumes if the change allows more runs. |
+| Declaration changed | Only the changed fields are updated. The next fire is recomputed only if the trigger, timezone or `start_at` changed. A one-shot that is overdue still fires once. A paused, disabled or cancelled schedule stays so; one that ended by itself (`max_runs`, `end_at`, one-shot fired) resumes if the change allows more runs. |
 | Edited in the console or API | The edit stays until the code changes that same field; then the code wins. |
 | Deleted in the console or API | It is created again. Pause it, or remove the declaration. |
 | Declaration removed | The schedule stays and **keeps firing**; a warning names it on every start. Delete it if you no longer need it. Declaring the same thing again picks it up. |
