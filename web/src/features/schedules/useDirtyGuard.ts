@@ -9,9 +9,7 @@ import { addLeaveGuard, confirmLeave } from "@/lib/navigation-guard";
  *   stops the router's link handler when the user keeps editing;
  * - the command palette, which navigates without a link and asks the shared
  *   leave guard registered here;
- * - browser Back and Forward. They cannot be cancelled, so a declined one is
- *   undone with the opposite step before the router hears of it. Entries keep
- *   their place, and the prompt never repeats by itself.
+ * - browser Back and Forward, through the same leave guard.
  *
  * Callers should also confirm from their own Cancel button via
  * `confirmDiscard`.
@@ -64,41 +62,11 @@ export function useDirtyGuard(dirty: boolean): {
       }
     };
 
-    // React Router numbers its history entries. `useBlocker` does the same
-    // with them, but needs a data router.
-    const entryIndex = () =>
-      (window.history.state as { idx?: number } | null)?.idx;
-    const { pathname, search } = window.location;
-    let index = entryIndex();
-
-    const onPopState = (event: PopStateEvent) => {
-      const next = entryIndex();
-      if (
-        window.location.pathname === pathname &&
-        window.location.search === search
-      ) {
-        index = next;
-        return;
-      }
-      // Without both positions the step could not be undone.
-      if (index === undefined || next === undefined || next === index) return;
-      if (confirmLeave()) {
-        // The page can stay mounted while the next one loads: ask only once.
-        index = undefined;
-        return;
-      }
-      event.stopImmediatePropagation();
-      window.history.go(index - next);
-    };
-
     const removeLeaveGuard = addLeaveGuard();
-    // Capture, to run before the router's own listener.
-    window.addEventListener("popstate", onPopState, true);
     window.addEventListener("beforeunload", onBeforeUnload);
     document.addEventListener("click", onClick, true);
     return () => {
       removeLeaveGuard();
-      window.removeEventListener("popstate", onPopState, true);
       window.removeEventListener("beforeunload", onBeforeUnload);
       document.removeEventListener("click", onClick, true);
     };

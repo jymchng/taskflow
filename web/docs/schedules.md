@@ -143,6 +143,8 @@ There is no local test runner for this slice. `npm run typecheck` and
   address bar shows the other page while the prompt is open. It relies on the
   entry numbers React Router keeps in `history.state`: an entry without one,
   such as a `#fragment` typed into the address bar, is not guarded.
+  jsdom runs `window` listeners in another order than Chromium, so check changes
+  to `src/lib/navigation-guard.ts` in a real browser too.
 - Upcoming runs are whatever `/api/stats` reports for the schedule plus the
   schedule's `next_fire_at`; the console does not project future cron fires.
 - `run-now` has no schedule state to optimistically update; it toasts the
