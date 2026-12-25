@@ -62,13 +62,13 @@ def test_oversized_body_is_refused_before_it_is_read(
 
 
 async def test_reading_stops_at_the_body_limit(app: FastAPI) -> None:
-    """The rest of an endless body is never asked for."""
+    """The rest of an oversized body is never asked for."""
     asked = 0
 
     async def receive() -> dict[str, Any]:
         nonlocal asked
         asked += 1
-        return {"type": "http.request", "body": b" " * 1_000_000, "more_body": True}
+        return {"type": "http.request", "body": b" " * 1_000_000, "more_body": asked < 20}
 
     sent: list[dict[str, Any]] = []
 
@@ -112,7 +112,8 @@ def test_too_deeply_nested_arguments_are_refused(client: TestClient, field: str)
     value: Any = 1
     for _ in range(60):
         value = [value]
-    body = {"task_name": "record", field: [value] if field == "args" else {"path": "x", "value": value}}
+    arguments: Any = [value] if field == "args" else {"path": "x", "value": value}
+    body = {"task_name": "record", field: arguments}
 
     for path, extra in (
         ("/api/submissions", {}),
