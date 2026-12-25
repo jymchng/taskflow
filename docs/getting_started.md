@@ -15,8 +15,8 @@ pip install -e ".[web]"              # web console / remote submission API
 pip install -e ".[dev]"              # tests, linting, type checking
 ```
 
-From PyPI use the package name instead of `.`, e.g.
-`pip install "taskflow[web]"`. The full extras list (`cron`, `redis`,
+These commands need a checkout. `taskflow` on PyPI is an unrelated project; see
+[installation.md](installation.md#pip--uv) to install a release with pip. The full extras list (`cron`, `redis`,
 `postgres`, `sqlite`, `yaml`, `pydantic`, `metrics`, `tracing`, `web`, `all`,
 `dev`) is in [pyproject.toml](../pyproject.toml).
 
@@ -32,6 +32,7 @@ async def greet(name: str) -> str:
 
 async def main() -> None:
     scheduler = Scheduler()
+    scheduler.register(greet)
     await scheduler.start()
 
     handle = await scheduler.enqueue(greet, name="world")
@@ -50,7 +51,8 @@ What happens:
 2. `enqueue` creates a persisted invocation, routes it (default queue), and
    hands it to the queue backend.
 3. The built-in worker executes it on the event loop and stores the result.
-4. `handle.result()` waits for completion and re-raises task exceptions.
+4. `handle.result()` waits for completion. If the task failed, it raises
+   `TaskExecutionError`.
 
 > In-process execution is a development convenience. For production, run a
 > separate worker process (below) so crashes and deployments do not take your

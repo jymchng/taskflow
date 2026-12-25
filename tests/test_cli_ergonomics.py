@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import sys
@@ -218,9 +219,14 @@ def test_web_serve_invokes_uvicorn_factory(capsys, monkeypatch):
 
     calls = {}
 
+    async def serve():
+        calls["served"] = True
+
     def fake_run(app, **kwargs):
         calls["app"] = app
         calls.update(kwargs)
+        # Like the real one, which cannot start inside a running event loop.
+        asyncio.run(serve())
 
     monkeypatch.setattr(uvicorn, "run", fake_run)
     code, out, err = _run(capsys, "web", "serve", "--host", "0.0.0.0", "--port", "9000")
@@ -232,6 +238,7 @@ def test_web_serve_invokes_uvicorn_factory(capsys, monkeypatch):
         "factory": True,
         "host": "0.0.0.0",
         "port": 9000,
+        "served": True,
     }
 
 

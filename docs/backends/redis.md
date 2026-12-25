@@ -1,6 +1,6 @@
 # Backend reference: Redis
 
-**Extras:** `pip install taskflow[redis]` · **Requires:** Redis 6+ with Lua
+**Extras:** `pip install -e ".[redis]"` · **Requires:** Redis 6+ with Lua
 scripting enabled (managed services: enable scripting).
 
 ## Purpose

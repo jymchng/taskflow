@@ -71,6 +71,14 @@ versions follow [Semantic Versioning](https://semver.org).
   task no worker knows added a second one. Custom persistence backends should
   implement the `transition_effects` capability; see
   `docs/development/custom_backend.md`.
+- `scripts/install.sh --system` passes its options on when it re-runs itself
+  through `sudo`. It dropped them all, so `--prefix`, `--version` and
+  `--from-source` had no effect and `--system --dry-run` started a real install.
+- `taskflow web serve` starts the web console. It always exited with
+  `asyncio.run() cannot be called from a running event loop`.
+- `scheduler.diagnostics()`, `taskflow diagnose` and
+  `scheduler.autoscaling_snapshot()` report how many messages each queue holds
+  (ready, delayed and in flight). The number was always `None`.
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the
@@ -78,6 +86,11 @@ versions follow [Semantic Versioning](https://semver.org).
   seconds"; the command palette scrolls to the selected option; keyboard focus
   survives opening and closing the schedule editor; error details meet contrast
   requirements.
+- Queue, global and task concurrency slots are given back however an attempt
+  ends. An attempt that failed waiting for its rate limit, or was stopped by
+  shutdown while waiting, kept the slots it already had. Enough of these stopped
+  the queue until a restart (up to 5 minutes per slot on SQLite, Redis and
+  PostgreSQL), and its tasks stayed `claimed`.
 - `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
   write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
   between the two writes left a run that stayed `scheduled` forever. Custom
@@ -335,6 +348,24 @@ versions follow [Semantic Versioning](https://semver.org).
   on SQLite, Redis and PostgreSQL. Datetimes, bytes, `Decimal` and `UUID` arrived
   as strings, tuples as lists. Workflows stored by earlier versions still load,
   and older instances can work on the same workflows.
+- `scripts/install.sh` installs this project. Without options, and with
+  `--version`, it asked PyPI for `taskflow`, which is OpenStack's unrelated
+  library, and failed. It now installs the checkout it is in, or the release tag
+  on GitHub for `--version`; copied out of a checkout, it needs one of
+  `--version` and `--from-source`. The documentation no longer says to
+  `pip install taskflow`.
+- `scripts/install.sh --system` gives an install that every user can run. It put
+  the managed Python in root's home directory, or used one in the caller's, and
+  followed a private umask. It also no longer writes to the caller's home
+  directory as root.
+- `scripts/install.sh` checks the prefix before it downloads anything, downloads
+  nothing with `--dry-run`, and with `--no-uv` no longer leaves a broken
+  virtualenv that made every later run fail.
+- Documentation: the examples were run against the code and the wrong ones
+  corrected. The quickstarts in the README and `docs/getting_started.md` failed
+  because they never registered their task. The distributed example now leaves
+  execution to its worker process, as it says, and the custom queue example no
+  longer fails each time it is idle.
 
 ### Performance
 

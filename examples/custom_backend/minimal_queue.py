@@ -66,7 +66,10 @@ class MinimalFifoQueue:
             if deadline is None or asyncio.get_running_loop().time() > deadline:
                 return None
             self._event.clear()
-            await asyncio.wait_for(self._event.wait(), timeout=0.1)
+            try:
+                await asyncio.wait_for(self._event.wait(), timeout=0.1)
+            except TimeoutError:
+                pass  # nothing arrived; look again until the deadline
 
     async def renew_lease(self, claimed: ClaimedMessage, *, lease_seconds: float) -> datetime:
         return utcnow() + timedelta(seconds=lease_seconds)

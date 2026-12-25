@@ -36,7 +36,9 @@ scheduler = Scheduler()   # these are the defaults
 - Coordination primitives are process-local: rate limits and concurrency
   slots only bind workers inside the same event loop.
 - Capacity limits are per-queue via `MemoryQueue(capacities={"reports": 100})`;
-  full queues raise `QueueFullError` (backpressure).
+  a full queue refuses `MemoryQueue.enqueue()` with `QueueFullError`.
+  `scheduler.enqueue()` does not raise with the default configuration: the
+  message waits in the outbox until the queue has room.
 
 ## Failure behaviour
 

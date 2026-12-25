@@ -145,8 +145,13 @@ pip install -e ".[all]"              # every runtime integration
 pip install -e ".[dev]"              # tests, linting and type checking
 ```
 
-`sqlite` is an (empty) extra because SQLite ships with Python. From PyPI,
-replace `-e .` with the package name, e.g. `pip install "taskflow[web]"`.
+`sqlite` is an (empty) extra because SQLite ships with Python.
+
+**This project is not on PyPI.** `taskflow` there is OpenStack's unrelated
+library, so do not `pip install taskflow`. To install a release without a
+checkout, name its tag:
+`pip install "taskflow[redis] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"`.
+The web console and remote submission came after 0.3.0, so they need a checkout.
 
 The installer's flags, what it puts where, and uninstall steps are documented
 in [docs/installation.md](docs/installation.md).
@@ -166,6 +171,7 @@ async def send_email(user_id: int) -> dict:
 
 async def main() -> None:
     async with managed(Scheduler()) as scheduler:   # in-memory backends, zero config
+        scheduler.register(send_email)
         handle = await scheduler.enqueue(send_email, user_id=123)
         print(await handle.result())                # {"user_id": 123, "sent": True}
 
@@ -242,7 +248,7 @@ pip install -e ".[web]"
 taskflow web serve                    # API on http://127.0.0.1:8000
 # or: python -m taskflow.webadmin
 
-cd web && npm install && npm run build
+(cd web && npm install && npm run build)
 TASKFLOW_WEBADMIN_WEB_DIST=web/dist taskflow web serve
 ```
 
@@ -260,7 +266,7 @@ Honest status of the major areas, as of `main`:
 | Core scheduler, workers, retries, limits | Shipped | 0.1.0 base, still the core |
 | Memory / SQLite / Redis / PostgreSQL backends | Shipped | Compose freely; see the [backends table](#supported-backends) |
 | Cron, interval, calendar, composite, event triggers | Shipped | Five-field cron is in-tree; six-field needs `[cron]` |
-| Workflows (DAG, parallel, conditions, saga, suspend, retry, map) | Shipped | Runtime-added steps are not supported (WF-009 partial) |
+| Workflows (DAG, parallel, conditions, saga, suspend, retry, map) | Shipped | Steps can be appended at runtime, not edited or removed (WF-009 partial) |
 | Application event log + replay | Shipped | Durable; at-least-once with optional consumer dedup |
 | Admin API, RBAC, audit log, multi-tenancy | Shipped | Authentication is the embedding app's job |
 | CLI | Shipped | `taskflow --help` is the source of truth |

@@ -88,3 +88,8 @@ class QueueStats:
     dead_letter: int = 0
     paused: bool = False
     capacity: int | None = None
+
+    @property
+    def depth(self) -> int:
+        """Messages not yet acknowledged, as counted by ``QueueBackend.depths``."""
+        return self.ready + self.delayed + self.in_flight

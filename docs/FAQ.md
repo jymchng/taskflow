@@ -40,7 +40,7 @@ query support, and the Redis integration requires Redis 6+ with Lua scripting.
 
 ## Do I need Redis or PostgreSQL to get started?
 
-No. `pip install taskflow` installs a zero-dependency core with in-memory and
+No. The [default install](installation.md) is a zero-dependency core with in-memory and
 SQLite support; `Scheduler()` defaults to memory backends. Redis, PostgreSQL,
 croniter, PyYAML, pydantic, Prometheus, OpenTelemetry, and FastAPI/uvicorn (the
 web console) are opt-in extras.

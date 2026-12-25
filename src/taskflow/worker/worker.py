@@ -462,15 +462,13 @@ class Worker:
         )
 
         outcome: ExecutionOutcome | None = None
-        slots_acquired = False
+        slots = scheduler.limits.slots(execution_id)
         soft_timeout_task: asyncio.Task[None] | None = None
         try:
             try:
-                await scheduler.limits.acquire_queue_slot(invocation.queue, execution_id)
-                await scheduler.limits.acquire_global_slot(execution_id)
-                await scheduler.limits.acquire_rate_token(definition, grouping_key=invocation.tenant)
-                await scheduler.limits.acquire_task_slot(definition, execution_id)
-                slots_acquired = True
+                await slots.acquire(
+                    definition, queue=invocation.queue, grouping_key=invocation.tenant
+                )
                 # Critical middleware: a raised exception fails the attempt.
                 if len(scheduler.middlewares):
                     await scheduler.middlewares.run_before_execution(context, definition)
@@ -504,8 +502,7 @@ class Worker:
             if soft_timeout_task is not None:
                 soft_timeout_task.cancel()
             self._heartbeat.untrack(execution_id)
-            if slots_acquired:
-                await self._release_slots(definition, invocation, execution_id)
+            await slots.release()
 
         assert outcome is not None
         try:
@@ -1154,14 +1151,6 @@ class Worker:
                 claimed.message.id,
                 exc,
             )
-
-    async def _release_slots(self, definition: Any, invocation: TaskInvocation, execution_id: str) -> None:
-        try:
-            await self._scheduler.limits.release_task_slot(definition, execution_id)
-            await self._scheduler.limits.release_queue_slot(invocation.queue, execution_id)
-            await self._scheduler.limits.release_global_slot(execution_id)
-        except Exception:
-            logger.exception("failed to release concurrency slots for %s", execution_id)
 
     def _build_context(
         self,
