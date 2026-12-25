@@ -90,6 +90,8 @@ export interface Schedule {
   stats?: ScheduleStats;
   created_at?: string | null;
   updated_at?: string | null;
+  /** Why the API can't read the stored task arguments; null when it can. */
+  arguments_error?: string | null;
 }
 
 export interface ScheduleCreate {
@@ -152,6 +154,8 @@ export interface Run {
   error?: RunError | string | null;
   queue?: string;
   attempts?: number;
+  /** Why the API can't read the stored task arguments; null when it can. */
+  arguments_error?: string | null;
 }
 
 /**

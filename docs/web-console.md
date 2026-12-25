@@ -197,7 +197,8 @@ A combination that computes a date past year 9999 returns `422` with code
 
 Schedules, runs and submissions have an `arguments_error` field. It is `null`
 unless this process cannot read the stored task arguments, for example because
-the application code is not installed next to the console.
+the application code is not installed next to the console. The detail views show
+it with what to do. Workers that can import the class still run the task.
 
 ### Typed TypeScript client
 

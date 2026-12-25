@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { useParams, Link, useNavigate } from "react-router-dom";
 
+import { ArgumentsNotice } from "@/components/common/ArgumentsNotice";
 import { ErrorState } from "@/components/common/ErrorState";
 import { PageHeader } from "@/components/layout/PageHeader";
 import {
@@ -156,6 +157,12 @@ export function ScheduleDetailPage() {
           onRetry={() => void scheduleQuery.refetch()}
         />
       )}
+
+      <ArgumentsNotice
+        reason={schedule.arguments_error}
+        record="schedule"
+        id={schedule.id}
+      />
 
       <div className="flex flex-wrap items-center gap-2">
         <ScheduleStateBadge schedule={schedule} />
