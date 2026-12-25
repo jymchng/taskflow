@@ -26,6 +26,11 @@ taskflow --config taskflow.toml task list --json
 taskflow version --json           # {"name": "taskflow", "version": ..., "python": ...}
 ```
 
+The CLI builds its scheduler from the `backend` in the config file: `memory`
+(the default) or `sqlite` (with `sqlite_path`). Any other value is an error and
+exits `1`. To use Redis or PostgreSQL, run the `Scheduler` and `Worker` from
+application code (see [guides/workers.md](guides/workers.md)).
+
 Configuration precedence is the same as the library: explicit `--config`
 file first, defaults otherwise. `--config` must precede the subcommand.
 

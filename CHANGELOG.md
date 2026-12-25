@@ -40,6 +40,9 @@ versions follow [Semantic Versioning](https://semver.org).
   `tracing` (`opentelemetry`) extras and prints the matching
   `taskflow[web]` / `taskflow[tracing]` install hints. Missing optional
   integrations remain non-fatal.
+- CLI: a config file whose `backend` is not `memory` or `sqlite` is rejected
+  with exit code `1`, including by `config validate` and `doctor`. It silently
+  ran on in-memory backends before, so `backend health` reported healthy.
 
 ### Fixed
 

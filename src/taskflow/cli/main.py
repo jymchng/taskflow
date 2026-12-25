@@ -46,6 +46,9 @@ _OPTIONAL_INTEGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("uvicorn", "web", "ASGI server for the web console"),
 )
 
+#: ``backend`` values the CLI can build a scheduler from.
+_CLI_BACKENDS = ("memory", "sqlite")
+
 _EPILOG = """\
 examples:
   taskflow version
@@ -326,6 +329,21 @@ def _load_config(args: argparse.Namespace) -> SchedulerConfig:
     return SchedulerConfig()
 
 
+def _configured_backend(scheduler_data: dict[str, Any]) -> str:
+    """The ``backend`` named by a config file (default ``memory``).
+
+    Anything the CLI cannot build is an error: falling back to memory would
+    run a worker that shares nothing with the application and reports healthy.
+    """
+    backend = scheduler_data.get("backend", "memory")
+    if backend not in _CLI_BACKENDS:
+        raise ConfigurationError(
+            f"unsupported backend {backend!r}: the CLI supports {', '.join(_CLI_BACKENDS)} "
+            "(for Redis or PostgreSQL, run the Scheduler and Worker from application code)"
+        )
+    return str(backend)
+
+
 def _import_app(app: str | None) -> Any:
     if not app:
         return None
@@ -418,7 +436,9 @@ def _collect_doctor_checks(config_path: str | None) -> dict[str, dict[str, Any]]
     if config_path:
         try:
             data = load_config_file(config_path)
-            SchedulerConfig.from_dict(data.get("scheduler", data)).validate()
+            scheduler_data = data.get("scheduler", data)
+            _configured_backend(scheduler_data)
+            SchedulerConfig.from_dict(scheduler_data).validate()
         except Exception as exc:
             checks["config"] = {
                 "status": "fail",
@@ -469,10 +489,9 @@ async def _build_scheduler(args: argparse.Namespace) -> Any:
     if args.config:
         data = _load(args.config)
         scheduler_data = data.get("scheduler", data)
-        backend = scheduler_data.get("backend", "memory")
     else:
         scheduler_data = {}
-        backend = "memory"
+    backend = _configured_backend(scheduler_data)
 
     config = SchedulerConfig.from_dict(scheduler_data) if scheduler_data else SchedulerConfig()
     config.builtin_worker = False  # CLI manages worker processes explicitly
