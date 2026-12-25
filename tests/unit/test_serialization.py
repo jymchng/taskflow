@@ -270,3 +270,9 @@ def test_a_class_tag_only_builds_a_class_of_its_kind(tag: str, content: object) 
         with pytest.raises(DeserializationError, match=f"is not a class the {tag} tag"):
             serializer.deserialize(payload)
     assert CALLS == []
+
+
+@pytest.mark.parametrize("opening", ["[", '{"a":'])
+def test_nesting_beyond_the_json_parser_is_a_deserialization_error(opening: str) -> None:
+    with pytest.raises(DeserializationError):
+        JSONSerializer().deserialize(opening.encode() * 100_000)

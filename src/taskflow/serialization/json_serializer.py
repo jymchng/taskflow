@@ -113,7 +113,7 @@ class JSONSerializer:
             raise DeserializationError(f"expected bytes payload, got {type(payload).__name__}")
         try:
             raw = json.loads(payload)
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:  # ValueError covers bad UTF-8
             raise DeserializationError(f"invalid JSON payload: {exc}") from exc
         return _decode(raw, self)
 

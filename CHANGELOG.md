@@ -186,6 +186,8 @@ versions follow [Semantic Versioning](https://semver.org).
   named, whatever `serialization_allowed_imports` said. Such a dict is now stored
   and returned as data, and a tag can only build an enum, dataclass or pydantic
   model. Versions before this one cannot read a stored dict with a `__tf` key.
+- `JSONSerializer.deserialize` raises `DeserializationError` for JSON nested deeper
+  than Python can parse, no longer `RecursionError`.
 - `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
   write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
   between the two writes left a run that stayed `scheduled` forever. Custom
