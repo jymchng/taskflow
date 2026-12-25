@@ -138,9 +138,10 @@ The console reads `TASKFLOW_WEBADMIN_*` (see
 | `TASKFLOW_WEBADMIN_API_TOKEN` | unset (open) | Bearer token for submission endpoints. |
 
 The worker/scheduler CLI is configured with `--config taskflow.toml` (or
-JSON/YAML). `TASKFLOW_*` variables map to `SchedulerConfig` fields through
-`SchedulerConfig.from_env()` when application code builds the runtime itself;
-the CLI does not merge them into a config file. A minimal worker config:
+JSON/YAML). `TASKFLOW_*` environment variables override the file, except for
+`backend` and `sqlite_path`, which are read from the file only (see
+[cli.md](../cli.md)). Application code that builds the runtime itself reads
+them with `SchedulerConfig.from_env()`. A minimal worker config:
 
 ```toml
 [taskflow]

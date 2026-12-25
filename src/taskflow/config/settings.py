@@ -31,7 +31,8 @@ __all__ = [
     "load_config_file",
 ]
 
-_ENV_PREFIX = "TASKFLOW_"
+ENV_PREFIX = "TASKFLOW_"
+WORKER_ENV_PREFIX = "TASKFLOW_WORKER_"
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,16 +204,9 @@ class SchedulerConfig:
         return cls(**filtered)
 
     @classmethod
-    def from_env(cls, prefix: str = _ENV_PREFIX) -> SchedulerConfig:
+    def from_env(cls, prefix: str = ENV_PREFIX) -> SchedulerConfig:
         """Build config from TASKFLOW_* environment variables (scalar fields)."""
-        data: dict[str, Any] = {}
-        for f in fields(cls):
-            env_name = prefix + f.name.upper()
-            raw = os.environ.get(env_name)
-            if raw is None or raw == "":
-                continue
-            data[f.name] = _coerce(f.type if isinstance(f.type, str) else str(f.type), raw, f.name)
-        return cls.from_dict(data)
+        return cls.from_dict(env_values(cls, prefix))
 
     def merged(self, **overrides: Any) -> SchedulerConfig:
         """Return a copy with explicit overrides applied (precedence top)."""
@@ -278,6 +272,11 @@ class WorkerConfig:
             filtered["queues"] = tuple(filtered["queues"])
         return cls(**filtered)
 
+    @classmethod
+    def from_env(cls, prefix: str = WORKER_ENV_PREFIX) -> WorkerConfig:
+        """Build config from TASKFLOW_WORKER_* environment variables."""
+        return cls.from_dict(env_values(cls, prefix))
+
 
 def load_config_file(path: str | Path) -> dict[str, Any]:
     """Load a TOML / JSON / (optional) YAML configuration file.
@@ -315,25 +314,79 @@ def load_config_file(path: str | Path) -> dict[str, Any]:
     return data
 
 
-def _coerce(type_string: str, raw: str, field_name: str) -> Any:
-    target = type_string
-    if "bool" in target:
-        return raw.lower() in ("1", "true", "yes", "on")
-    if "int" in target and "list" not in target:
+def env_values(cls: type[Any], prefix: str) -> dict[str, Any]:
+    """The fields of config dataclass *cls* set in the environment, parsed.
+
+    A field is read from ``<prefix><FIELD NAME>``; unset and empty variables
+    are left out, so the result can be layered over file values.
+    """
+    data: dict[str, Any] = {}
+    for f in fields(cls):
+        env_name = prefix + f.name.upper()
+        raw = os.environ.get(env_name)
+        if raw:
+            data[f.name] = _coerce(_base_type(f.type), raw, env_name)
+    return data
+
+
+def check_types(cls: type[Any], data: dict[str, Any]) -> None:
+    """Reject config file values whose type does not match the field of *cls*."""
+    for f in fields(cls):
+        value = data.get(f.name)
+        if value is None:
+            continue
+        expected = _FILE_TYPES.get(_base_type(f.type))
+        if expected is None:
+            continue
+        types, label = expected
+        # bool is an int subclass, but `concurrency = true` is a mistake.
+        if not isinstance(value, types) or (isinstance(value, bool) and bool not in types):
+            raise ConfigurationError(f"{cls.__name__}.{f.name} must be {label} (got {value!r})")
+
+
+#: Field type -> (accepted file value types, how to name them in an error).
+_FILE_TYPES: dict[str, tuple[tuple[type, ...], str]] = {
+    "bool": ((bool,), "true or false"),
+    "int": ((int,), "an integer"),
+    "float": ((int, float), "a number"),
+    "str": ((str,), "a string"),
+    "list": ((list, tuple), "a list"),
+    "tuple": ((str, list, tuple), "a list or a comma-separated string"),
+    "dict": ((dict,), "a table"),
+}
+
+
+def _base_type(annotation: Any) -> str:
+    """``"dict[str, int] | None"`` -> ``"dict"``."""
+    return str(annotation).split("[")[0].split("|")[0].strip()
+
+
+def _coerce(target: str, raw: str, env_name: str) -> Any:
+    if target == "bool":
+        lowered = raw.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+        raise ConfigurationError(f"{env_name} must be true or false (got {raw!r})")
+    if target == "int":
         try:
             return int(raw)
         except ValueError:
-            raise ConfigurationError(f"environment value for {field_name} must be an integer") from None
-    if "float" in target:
+            raise ConfigurationError(f"{env_name} must be an integer (got {raw!r})") from None
+    if target == "float":
         try:
             return float(raw)
         except ValueError:
-            raise ConfigurationError(f"environment value for {field_name} must be a number") from None
-    if "list" in target or "tuple" in target:
+            raise ConfigurationError(f"{env_name} must be a number (got {raw!r})") from None
+    if target in ("list", "tuple"):
         return [item.strip() for item in raw.split(",") if item.strip()]
-    if "dict" in target:
+    if target == "dict":
         try:
-            return json.loads(raw)
+            value = json.loads(raw)
         except ValueError:
-            raise ConfigurationError(f"environment value for {field_name} must be JSON") from None
+            value = None
+        if not isinstance(value, dict):
+            raise ConfigurationError(f"{env_name} must be a JSON object (got {raw!r})")
+        return value
     return raw

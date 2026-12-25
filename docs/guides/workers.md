@@ -29,6 +29,9 @@ sqlite_path = "app.sqlite3"
 concurrency = 10
 ```
 
+`TASKFLOW_WORKER_*` environment variables override `[taskflow.worker]`, and
+command flags override both; [cli.md](../cli.md) lists every worker setting.
+
 SIGINT/SIGTERM trigger graceful shutdown (main thread only).
 
 ## Lifecycle
