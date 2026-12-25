@@ -70,9 +70,12 @@ async def test_slots_work_on_a_backend_without_the_newer_lease_set_calls():
 
 
 async def test_fixed_window_rate_limit():
-    coordination = MemoryCoordination()
-    now = datetime.now(tz=UTC)
-    _ = now
+    # Windows start at multiples of 60 s: a real clock can enter the next one.
+    class _FixedClock(MemoryCoordination):
+        async def now(self):
+            return datetime(2026, 1, 1, 12, 0, 59, 999999, tzinfo=UTC)
+
+    coordination = _FixedClock()
     limit = LimitsEnforcer(coordination=coordination, rate_wait_timeout=0.15)
     spec = RateLimitSpec(limit=3, window=60.0, algorithm="fixed_window")
     definition = _definition(rate_limit=spec)

@@ -210,8 +210,9 @@ Pausing and resuming does not move a run that is still ahead. Runs missed while
 the schedule was paused are skipped, whatever its misfire policy; only a one-shot
 that came due in the meantime still runs (see [One-shot](#one-shot)). If `end_at`
 leaves no further run, `resume()` completes the schedule instead. `reschedule()`
-activates a paused schedule. It computes the next run anew, from now, only if the
-trigger, timezone or `start_at` changed.
+activates a paused schedule; an edit in the web console keeps it paused. The next
+run is computed anew, from now, only if the trigger, timezone or `start_at`
+changed.
 
 Persisted schedules survive restarts (durable backends): on startup the engine
 re-claims due schedules and applies misfire policies to the time it was down.
@@ -370,6 +371,9 @@ next_run = await scheduler.recalculate_schedule(sid)
 times = await scheduler.preview_schedule(sid, occurrences=10)   # no dispatch
 times = await scheduler.preview_trigger({"type": "cron", "expression": "0 9 * * *"})
 ```
+
+`recalculate_schedule` replaces the stored next run with the first one after now,
+or after a `start_at` that is still ahead.
 
 CLI: `taskflow schedule preview|clone|disable|enable|recalc`.
 

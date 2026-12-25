@@ -1,4 +1,4 @@
-"""Contract: resuming a schedule does not skip a run that is still ahead (#387).
+"""Contract: resuming or editing a schedule loses no run and no other change (#387).
 
 Schedules are due far from now and engines only move when ticked, so no result
 depends on how fast a test runs.
@@ -276,6 +276,40 @@ async def test_new_start_at_applies(start: Start) -> None:
     assert (await _record(scheduler)).next_run_at == created.next_run_at + 3 * DAY
 
 
+async def test_edit_does_not_drop_a_due_run(start: Start) -> None:
+    scheduler = await start()
+    created = await _create(scheduler, TRIGGERS["interval"]())
+    await _change(scheduler, next_run_at=datetime.now(UTC) - SECOND)
+    await scheduler.reschedule_schedule(created.id, queue="other")
+    assert await _tick(scheduler) == 1
+
+
+async def test_invalid_edit_changes_nothing(start: Start) -> None:
+    scheduler = await start()
+    created = await _create(scheduler, TRIGGERS["cron"]())
+    trigger = {"type": "cron", "expression": "not a cron"}
+    with pytest.raises(ValueError):
+        await scheduler.reschedule_schedule(created.id, queue="other", trigger=trigger)
+    assert await _record(scheduler) == created
+
+
+async def test_recalculate_waits_for_start_at(start: Start) -> None:
+    scheduler = await start()
+    created = await _create(scheduler, TRIGGERS["cron"]())
+    begin = created.next_run_at + 3 * DAY - HOUR
+    await scheduler.reschedule_schedule(created.id, start_at=begin)
+    expected = created.next_run_at + 3 * DAY
+    assert await scheduler.recalculate_schedule(created.id) == expected
+    assert (await _record(scheduler)).next_run_at == expected
+
+
+async def test_recalculate_replaces_a_run_moved_too_far(start: Start) -> None:
+    scheduler = await start()
+    created = await _create(scheduler, TRIGGERS["cron"]())
+    await _change(scheduler, next_run_at=created.next_run_at + 5 * DAY)
+    assert await scheduler.recalculate_schedule(created.id) == created.next_run_at
+
+
 async def test_declaration_changed_while_paused(start: Start) -> None:
     def declared(**options: Any) -> Any:
         @schedule(**options)
@@ -296,13 +330,13 @@ async def test_declaration_changed_while_paused(start: Start) -> None:
 # -- concurrent changes ---------------------------------------------------------------
 
 
-async def _resume_while(
+async def _while_changing(
     scheduler: Scheduler,
-    schedule_id: str,
     monkeypatch: pytest.MonkeyPatch,
     meanwhile: Callable[[], Awaitable[Any]],
+    change: Callable[[], Awaitable[Any]],
 ) -> None:
-    """Resume, with *meanwhile* running after the record was read."""
+    """Run *change*, with *meanwhile* running after it read the record."""
     persistence = scheduler.persistence
     now, pending = persistence.now, [meanwhile]
 
@@ -313,7 +347,7 @@ async def _resume_while(
 
     with monkeypatch.context() as patch:
         patch.setattr(persistence, "now", interrupted)
-        await scheduler.resume_schedule(schedule_id)
+        await change()
     assert not pending
 
 
@@ -328,7 +362,9 @@ async def test_resume_does_not_undo_a_concurrent_edit(
         record = dataclasses.replace(await _record(other), queue="edited")
         await other.persistence.save_schedule(record)
 
-    await _resume_while(scheduler, created.id, monkeypatch, edit)
+    await _while_changing(
+        scheduler, monkeypatch, edit, lambda: scheduler.resume_schedule(created.id)
+    )
     resumed = await _record(scheduler)
     assert (resumed.queue, resumed.status) == ("edited", ScheduleStatus.ACTIVE)
 
@@ -346,7 +382,9 @@ async def test_late_second_resume_does_not_repeat_a_run(
         await _change(other, next_run_at=datetime.now(UTC) - SECOND)
         assert await _tick(other) == 1
 
-    await _resume_while(scheduler, created.id, monkeypatch, resume_and_fire)
+    await _while_changing(
+        scheduler, monkeypatch, resume_and_fire, lambda: scheduler.resume_schedule(created.id)
+    )
     resumed = await _record(scheduler)
     assert resumed.run_count == 1
     assert resumed.last_run_at is not None
@@ -360,3 +398,66 @@ async def test_resuming_an_active_schedule_does_not_drop_a_due_run(start: Start)
     await _change(scheduler, next_run_at=datetime.now(UTC) - SECOND)
     await scheduler.resume_schedule(created.id)
     assert await _tick(scheduler) == 1
+
+
+@pytest.mark.parametrize("change", ["reschedule", "recalculate"])
+async def test_edit_does_not_undo_a_concurrent_edit(
+    start: Start, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    scheduler, other = await start(), await start()
+    created = await _create(scheduler, TRIGGERS["cron"]())
+
+    async def edit() -> None:
+        record = dataclasses.replace(await _record(other), queue="edited", max_runs=7)
+        await other.persistence.save_schedule(record)
+
+    async def apply() -> None:
+        if change == "reschedule":
+            await scheduler.reschedule_schedule(created.id, max_runs=5)
+        else:
+            await scheduler.recalculate_schedule(created.id)
+
+    await _while_changing(scheduler, monkeypatch, edit, apply)
+    edited = await _record(scheduler)
+    assert (edited.queue, edited.max_runs) == ("edited", 5 if change == "reschedule" else 7)
+
+
+async def test_edit_does_not_repeat_a_run(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The schedule fires after the edit read it as due."""
+    scheduler, other = await start(), await start()
+    created = await _create(scheduler, TRIGGERS["interval"]())
+    await _change(scheduler, next_run_at=datetime.now(UTC) - SECOND)
+
+    async def fire() -> None:
+        assert await _tick(other) == 1
+
+    await _while_changing(
+        scheduler,
+        monkeypatch,
+        fire,
+        lambda: scheduler.reschedule_schedule(created.id, queue="other"),
+    )
+    edited = await _record(scheduler)
+    assert (edited.queue, edited.run_count) == ("other", 1)
+    assert await _tick(scheduler) == 0
+    assert await _runs(scheduler) == 1
+
+
+async def test_edit_while_the_schedule_fires(start: Start) -> None:
+    scheduler = await start()
+    created = await _create(scheduler, TRIGGERS["interval"]())
+    await _change(scheduler, next_run_at=datetime.now(UTC) - SECOND)
+    engine = scheduler._engine
+    submit = engine._submit
+
+    async def edit_and_submit(*args: Any) -> None:
+        await scheduler.reschedule_schedule(created.id, queue="other")
+        await submit(*args)
+
+    engine._submit = edit_and_submit
+    assert await _tick(scheduler) == 1
+    engine._submit = submit
+    assert await _tick(scheduler) == 0
+    edited = await _record(scheduler)
+    assert (edited.queue, edited.run_count) == ("other", 1)
+    assert edited.next_run_at > datetime.now(UTC)
