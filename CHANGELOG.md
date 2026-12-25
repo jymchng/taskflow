@@ -67,6 +67,10 @@ versions follow [Semantic Versioning](https://semver.org).
 - Emitting a lifecycle event outside a running event loop no longer raises a
   "coroutine was never awaited" warning. An async listener is still skipped in
   that case, with a log warning, because there is no loop to run it on.
+- Process tasks: one child process dying no longer makes every later process
+  task fail until the worker restarts, nor fails the other tasks running at that
+  moment. Only the attempt in that child fails, by the normal retry rules, and
+  the next one gets a new child. See `docs/guides/tasks.md`.
 - Web console: an open dialog no longer moves keyboard focus when the page
   behind it re-renders, for example on each poll of a running submission.
 - An unknown key in `[taskflow.worker]` (`WorkerConfig.from_dict`) is a
