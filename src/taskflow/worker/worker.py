@@ -595,21 +595,23 @@ class Worker:
 
     async def _return_message(self, claimed: ClaimedMessage, *, delay: float | None = None) -> None:
         message = claimed.message
-        queue = self._scheduler.queue
         try:
-            # Backends that cannot check the claim may not take the argument.
-            fenced = getattr(queue.capabilities(), "fenced_reject", False)
-            await queue.reject(
+            await self._scheduler.queue.reject(
                 message.id,
                 queue=message.queue,
                 requeue=True,
                 delay=delay,
-                **({"claim": claimed} if fenced else {}),
+                **self._claim_argument(claimed),
             )
         except Exception as exc:
             logger.warning(
                 "could not requeue message %s: %r (lease expiry will redeliver)", message.id, exc
             )
+
+    def _claim_argument(self, claimed: ClaimedMessage) -> dict[str, ClaimedMessage]:
+        """Backends that cannot check the claim may not take the argument."""
+        fenced = getattr(self._scheduler.queue.capabilities(), "fenced_claims", False)
+        return {"claim": claimed} if fenced else {}
 
     async def _hand_back(self, claimed: ClaimedMessage, execution_id: str) -> None:
         """Stop the local attempt, release the record, then requeue the message.
@@ -1076,7 +1078,9 @@ class Worker:
 
     async def _safe_ack(self, claimed: ClaimedMessage) -> None:
         try:
-            await self._scheduler.queue.acknowledge(claimed.message.id, queue=claimed.message.queue)
+            await self._scheduler.queue.acknowledge(
+                claimed.message.id, queue=claimed.message.queue, **self._claim_argument(claimed)
+            )
         except Exception as exc:
             logger.warning(
                 "acknowledge failed for message %s: %r (lease expiry will redeliver)",

@@ -146,7 +146,7 @@ class MemoryQueue:
             queue_pause=True,
             purge=True,
             capacity_limits=True,
-            fenced_reject=True,
+            fenced_claims=True,
         )
 
     # -- produce -----------------------------------------------------------
@@ -268,21 +268,25 @@ class MemoryQueue:
         state = self._state(claimed.message.queue)
         async with self._lock:
             pair = state.in_flight.get(claimed.message.id)
-            if pair is None:
-                from taskflow.exceptions import MessageNotFoundError
-
-                raise MessageNotFoundError(f"message {claimed.message.id} is not in flight")
+            if pair is None or pair[1].token != claimed.lease.token:
+                raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
             new_expiry = utcnow() + timedelta(seconds=lease_seconds)
             # The stored lease object is the authoritative one; update it in
             # place instead of rebuilding a LeaseInfo and a new tuple.
             pair[1].expires_at = new_expiry
             return new_expiry
 
-    async def acknowledge(self, message_id: str, *, queue: str) -> None:
+    async def acknowledge(
+        self, message_id: str, *, queue: str, claim: ClaimedMessage | None = None
+    ) -> None:
         state = self._state(queue)
         async with self._lock:
-            if state.in_flight.pop(message_id, None) is None:
-                raise MessageNotFoundError(f"message {message_id} is not in flight on queue {queue!r}")
+            pair = state.in_flight.get(message_id)
+            if pair is None or (claim is not None and pair[1].token != claim.lease.token):
+                raise MessageNotFoundError(
+                    f"message {message_id} is not in flight on queue {queue!r} for this claim"
+                )
+            del state.in_flight[message_id]
 
     async def reject(
         self,

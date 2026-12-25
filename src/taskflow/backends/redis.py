@@ -98,8 +98,8 @@ return moved
 # have ready messages, kept up to date by every push. Priority 0 is always tried
 # because versions without the index push there most. Exhausted priorities stay
 # listed (cheap, and it helps those versions) until there are more than 64.
-# KEYS[4] counts deliveries per message; every claim bumps it, so it also tells
-# the current owner's claim from an earlier one (see _LUA_REJECT).
+# KEYS[4] counts deliveries per message; KEYS[5] holds the fence of each message's
+# current claim (see _LUA_OWNED_FN).
 _LUA_CLAIM = """
 local processing = KEYS[1]
 local now = tonumber(ARGV[1])
@@ -112,7 +112,11 @@ for _, priority in ipairs(priorities) do
     local fence = redis.call('INCR', processing .. ':fence')
     redis.call('ZADD', processing, now + lease, member)
     local ok, payload = pcall(cjson.decode, member)
-    local deliveries = ok and redis.call('HINCRBY', KEYS[4], payload.id, 1) or 1
+    local deliveries = 1
+    if ok then
+      deliveries = redis.call('HINCRBY', KEYS[4], payload.id, 1)
+      redis.call('HSET', KEYS[5], payload.id, string.format('%.0f', fence))
+    end
     return {member, fence, deliveries}
   end
   if #priorities > 64 then redis.call('ZREM', KEYS[3], priority) end
@@ -140,18 +144,40 @@ end
 return recovered
 """
 
-_LUA_RENEW = """
-if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
-  redis.call('ZADD', KEYS[1], 'GT', 'XX', tonumber(ARGV[2]), ARGV[1])
-  return tonumber(ARGV[2])
+# Scripts using this share KEYS: in-flight set, delivery counts, claim fences; and
+# ARGV: member, message id, then the caller's fence and delivery count ('' for a
+# caller that names no claim and means whichever is in flight).
+# The fence never repeats. The count catches claims made by versions that do not
+# record a fence and so leave the one of an earlier claim behind.
+_LUA_OWNED_FN = """
+local function owned()
+  if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return false end
+  if ARGV[3] == '' then return true end
+  if redis.call('HGET', KEYS[3], ARGV[2]) ~= ARGV[3] then return false end
+  local count = redis.call('HGET', KEYS[2], ARGV[2])
+  return not count or count == ARGV[4]
 end
-return nil
 """
 
-_LUA_ACK = """
-local n = redis.call('ZREM', KEYS[1], ARGV[1])
-return n
+_LUA_RENEW = (
+    _LUA_OWNED_FN
+    + """
+if not owned() then return 0 end
+redis.call('ZADD', KEYS[1], 'GT', 'XX', tonumber(ARGV[5]), ARGV[1])
+return 1
 """
+)
+
+_LUA_ACK = (
+    _LUA_OWNED_FN
+    + """
+if not owned() then return 0 end
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[2])
+redis.call('HDEL', KEYS[3], ARGV[2])
+return 1
+"""
+)
 
 # Reserves an idempotency key together with its invocation record, so a reserved
 # key always leads to a readable record. Returns the existing invocation id, or
@@ -167,23 +193,25 @@ return nil
 """
 
 # Moves an in-flight message to the delayed set or its ready list, or drops it.
-# ARGV[3] is the delivery the caller claimed ('' when unknown): a caller whose
-# lease was taken over by a later delivery must not touch the message.
-_LUA_REJECT = """
-local member, id, delivery, target, value = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
-if not redis.call('ZSCORE', KEYS[1], member) then return 0 end
-if delivery ~= '' and redis.call('HGET', KEYS[2], id) ~= delivery then return 0 end
+# A caller whose lease was taken over by a later delivery must not touch it.
+_LUA_REJECT = (
+    _LUA_OWNED_FN
+    + """
+if not owned() then return 0 end
+local member, id, target, value = ARGV[1], ARGV[2], ARGV[5], ARGV[6]
 if target == 'delayed' then
-  redis.call('ZADD', KEYS[3], value, member)
+  redis.call('ZADD', KEYS[4], value, member)
 elseif target == 'ready' then
-  redis.call('LPUSH', KEYS[4] .. ':' .. value, member)
-  redis.call('ZADD', KEYS[5], value, value)
+  redis.call('LPUSH', KEYS[5] .. ':' .. value, member)
+  redis.call('ZADD', KEYS[6], value, value)
 else
   redis.call('HDEL', KEYS[2], id)
 end
 redis.call('ZREM', KEYS[1], member)
+redis.call('HDEL', KEYS[3], id)
 return 1
 """
+)
 
 # Outbox scripts share KEYS: pending list, in-flight list, claims by record id.
 # Every in-flight record has a claim with an expiry, so a dispatcher that dies or
@@ -634,7 +662,7 @@ class RedisQueue(_RedisBase):
             queue_pause=True,
             purge=True,
             capacity_limits=False,
-            fenced_reject=True,
+            fenced_claims=True,
         )
 
     # -- helpers ----------------------------------------------------------
@@ -656,6 +684,12 @@ class RedisQueue(_RedisBase):
 
     def _processing_key(self, queue: str) -> str:
         return self.key("q", queue, "processing")
+
+    def _deliveries_key(self, queue: str) -> str:
+        return self.key("q", queue, "deliveries")
+
+    def _claims_key(self, queue: str) -> str:
+        return self.key("q", queue, "claims")
 
     def _paused_key(self, queue: str) -> str:
         return self.key("q", queue, "paused")
@@ -757,11 +791,12 @@ class RedisQueue(_RedisBase):
             )
             result = await self._eval(
                 _LUA_CLAIM,
-                4,
+                5,
                 self._processing_key(queue),
                 self.key("q", queue, "ready"),
                 self._priorities_key(queue),
-                self.key("q", queue, "deliveries"),
+                self._deliveries_key(queue),
+                self._claims_key(queue),
                 now.timestamp(),
                 lease_seconds,
             )
@@ -819,15 +854,11 @@ class RedisQueue(_RedisBase):
                 return
 
     async def renew_lease(self, claimed: ClaimedMessage, *, lease_seconds: float) -> datetime:
-        raw = await self._find_member(claimed.message.queue, claimed.message.id)
-        if raw is None:
-            raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
-        now = await self.now()
-        new_expiry = now + timedelta(seconds=lease_seconds)
-        result = await self._eval(
-            _LUA_RENEW, 1, self._processing_key(claimed.message.queue), raw, new_expiry.timestamp()
-        )
-        if not result:
+        new_expiry = await self.now() + timedelta(seconds=lease_seconds)
+        message = claimed.message
+        if not await self._eval_owned(
+            _LUA_RENEW, message.queue, message.id, claimed, args=(new_expiry.timestamp(),)
+        ):
             raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
         return new_expiry
 
@@ -842,18 +873,41 @@ class RedisQueue(_RedisBase):
                 continue
         return None
 
-    async def acknowledge(self, message_id: str, *, queue: str) -> None:
-        removed = await self._remove_from_processing(queue, message_id)
-        if not removed:
-            raise MessageNotFoundError(f"message {message_id} is not in flight")
-        await self.client.hdel(self.key("q", queue, "deliveries"), message_id)
+    async def acknowledge(
+        self, message_id: str, *, queue: str, claim: ClaimedMessage | None = None
+    ) -> None:
+        if not await self._eval_owned(_LUA_ACK, queue, message_id, claim):
+            raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
 
-    async def _remove_from_processing(self, queue: str, message_id: str) -> bool:
-        raw = await self._find_member(queue, message_id)
-        if raw is None:
+    async def _eval_owned(
+        self,
+        script: str,
+        queue: str,
+        message_id: str,
+        claim: ClaimedMessage | None,
+        *,
+        keys: tuple[str, ...] = (),
+        args: tuple[Any, ...] = (),
+        member: str | None = None,
+    ) -> bool:
+        """Run a script built on ``_LUA_OWNED_FN``; False when it refused."""
+        member = member or await self._find_member(queue, message_id)
+        if member is None:
             return False
-        await self.client.zrem(self._processing_key(queue), raw)
-        return True
+        done = await self._eval(
+            script,
+            3 + len(keys),
+            self._processing_key(queue),
+            self._deliveries_key(queue),
+            self._claims_key(queue),
+            *keys,
+            member,
+            message_id,
+            str(claim.lease.fence) if claim is not None else "",
+            str(claim.message.delivery_count) if claim is not None else "",
+            *args,
+        )
+        return bool(int(done or 0))
 
     async def reject(
         self,
@@ -865,7 +919,7 @@ class RedisQueue(_RedisBase):
         claim: ClaimedMessage | None = None,
     ) -> None:
         member = await self._find_member(queue, message_id)
-        rejected = 0
+        rejected = False
         if member is not None:
             target, value = "drop", ""
             if requeue and delay:
@@ -873,20 +927,18 @@ class RedisQueue(_RedisBase):
                 value = str((utcnow() + timedelta(seconds=delay)).timestamp())
             elif requeue:
                 target, value = "ready", str(self._decode_message(member).priority)
-            rejected = await self._eval(
+            rejected = await self._eval_owned(
                 _LUA_REJECT,
-                5,
-                self._processing_key(queue),
-                self.key("q", queue, "deliveries"),
-                self._delayed_key(queue),
-                self.key("q", queue, "ready"),
-                self._priorities_key(queue),
-                member,
+                queue,
                 message_id,
-                # Every claim counts a new delivery, so the count tells claims apart.
-                str(claim.message.delivery_count) if claim is not None else "",
-                target,
-                value,
+                claim,
+                keys=(
+                    self._delayed_key(queue),
+                    self.key("q", queue, "ready"),
+                    self._priorities_key(queue),
+                ),
+                args=(target, value),
+                member=member,
             )
         if not rejected:
             raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
@@ -923,7 +975,7 @@ class RedisQueue(_RedisBase):
             count += await self.client.llen(self._ready_key(queue, priority))
             await self.client.delete(self._ready_key(queue, priority))
         await self.client.delete(self._delayed_key(queue))
-        await self.client.delete(self._processing_key(queue))
+        await self.client.delete(self._processing_key(queue), self._claims_key(queue))
         return count
 
     async def pause(self, queue: str) -> None:

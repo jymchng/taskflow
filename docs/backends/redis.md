@@ -48,9 +48,11 @@ scheduler = Scheduler(
   client scans every 10 seconds. During a rolling upgrade, a priority seen only
   on an old instance can therefore wait about 11 seconds the first time;
   priority 0 and priorities already indexed are found at once.
-- Delivery counters live in `taskflow:q:{queue}:deliveries` hashes. `reject()`
-  with `claim=` uses them to refuse an owner whose message has been delivered
-  again since.
+- Delivery counters live in `taskflow:q:{queue}:deliveries` hashes, and the fence
+  of each message's current claim in `taskflow:q:{queue}:claims`. Renewing,
+  acknowledging or rejecting with an earlier claim is refused. Workers of versions
+  without the claims hash can share the queue; their claims are told apart by the
+  delivery counter, but they do not check their own.
 - `taskflow:wf:created` holds the creation time of each workflow, for listing the
   newest first. Workflows started by versions without it are listed last, ordered
   by id. `taskflow:wf:status:{status}` sets are checked against the documents

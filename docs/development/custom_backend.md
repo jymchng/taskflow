@@ -32,7 +32,7 @@ backend is first-class: implement the protocol, pass the suite, ship it.
        async def enqueue(self, message: TaskMessage) -> None: ...
        async def dequeue(self, *, queues, timeout, lease_seconds) -> ClaimedMessage | None: ...
        async def renew_lease(self, claimed, *, lease_seconds) -> datetime: ...
-       async def acknowledge(self, message_id, *, queue) -> None: ...
+       async def acknowledge(self, message_id, *, queue, claim=None) -> None: ...
        async def reject(self, message_id, *, queue, requeue=False, delay=None, claim=None) -> None: ...
        async def recover_expired(self) -> int: ...
        async def purge(self, queue) -> int: ...
@@ -94,11 +94,13 @@ backend is first-class: implement the protocol, pass the suite, ship it.
   `owner.fence`, and `start_execution` atomically marks the invocation's other
   running executions `LOST`. Without the capability workers never pass `owner`,
   log a warning, and cannot stop a stale worker from overwriting a newer claim.
-- **Fenced reject**: declare `fenced_reject=True` in `QueueCapabilities` only if
-  `reject(claim=...)` atomically refuses, with `MessageNotFoundError`, a claim
-  that is no longer the current one. Workers then pass the claim. Without the
-  capability they call `reject()` without `claim`, and a worker that lost its
-  lease can requeue a message its new owner is running.
+- **Fenced claims**: declare `fenced_claims=True` in `QueueCapabilities` only if
+  `renew_lease()`, `acknowledge(claim=...)` and `reject(claim=...)` atomically
+  refuse, with `MessageNotFoundError`, a claim that is no longer the current one.
+  Compare something unique to each claim, such as the lease token. Workers then
+  pass the claim. Without the capability they call `acknowledge()` and `reject()`
+  without `claim`, and a worker that lost its lease can remove or requeue a
+  message its new owner is running.
 - **Fencing**: monotonic per-claim counters; persisted across releases of the
   lock/message so tokens never repeat.
 
