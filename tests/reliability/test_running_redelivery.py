@@ -172,11 +172,12 @@ async def test_live_owner_is_not_robbed_by_a_duplicate(scheduler):
             assert await handle.result(timeout=5) == "owner"
 
             async def duplicate_acked():
-                return other.counts["skipped_stale"] + owner.counts["skipped_stale"] == 1
+                stale = other.counts["skipped_stale"] + owner.counts["skipped_stale"]
+                depths = await scheduler.queue.depths(["default"])
+                return stale == 1 and depths["default"] == 0
 
             await eventually(duplicate_acked)
     assert len(starts) == 1
-    assert (await scheduler.queue.depths(["default"]))["default"] == 0
 
 
 @pytest.mark.parametrize("path", ["unknown_task", "queue_wait_expired"])
@@ -208,3 +209,47 @@ async def test_early_exits_keep_the_message_of_a_running_invocation(scheduler, p
     record = await scheduler.persistence.get_invocation(handle.id)
     assert record.status is TaskState.RUNNING
     assert (await scheduler.list_dead_letters()).total == 0
+
+
+async def test_task_outliving_its_lease_runs_once(scheduler):
+    """Heartbeats keep the execution record alive, not just the message."""
+    starts = []
+
+    @task(name="redelivery.long")
+    async def body() -> str:
+        starts.append(1)
+        await asyncio.sleep(2.5)
+        return "finished"
+
+    scheduler.register(body)
+    async with running_worker(scheduler, "a", lease_seconds=1.0) as worker:
+        worker._heartbeat._interval = 0.2  # below the public 1s minimum
+        handle = await scheduler.enqueue(body)
+        assert await handle.result(timeout=8) == "finished"
+        assert worker.counts["skipped_stale"] == 0
+    assert len(starts) == 1
+    history = await scheduler.persistence.get_execution_history(handle.id)
+    assert [item.status for item in history.items] == [ExecutionStatus.SUCCEEDED]
+
+
+async def test_crash_after_renewals_is_still_recovered(scheduler):
+    starts = []
+
+    @task(name="redelivery.renewed_crash")
+    async def body() -> str:
+        starts.append(1)
+        if len(starts) == 1:
+            await asyncio.Event().wait()
+        return "recovered"
+
+    scheduler.register(body)
+    async with running_worker(scheduler, "a", lease_seconds=0.6) as dead:
+        dead._heartbeat._interval = 0.1
+        handle = await scheduler.enqueue(body)
+        await asyncio.sleep(1.3)  # two leases: only renewals keep it owned
+        record = await scheduler.persistence.get_invocation(handle.id)
+        assert (record.status, record.worker_id) == (TaskState.RUNNING, dead.id)
+        await crash(dead)
+        async with running_worker(scheduler, "b", lease_seconds=1.0):
+            assert await handle.result(timeout=6) == "recovered"
+    assert len(starts) == 2

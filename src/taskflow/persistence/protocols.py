@@ -189,6 +189,16 @@ class PersistenceBackend(Protocol):
         supplied fence does not match the current claim (stale owner)."""
         ...
 
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        """Extend the lease of a running execution, in one atomic operation.
+
+        Returns ``False``, changing nothing, when the execution is no longer
+        running or *fence* does not match: the caller has lost ownership.
+        """
+        ...
+
     async def get_execution_history(
         self, invocation_id: str, *, limit: int = 50, offset: int = 0
     ) -> Page: ...

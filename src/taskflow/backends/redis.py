@@ -163,6 +163,22 @@ end
 return 0
 """
 
+# Execution hash fields hold JSON, so a running status is stored quoted.
+_LUA_RENEW_EXECUTION = """
+if redis.call('HGET', KEYS[1], 'status') ~= '"running"' then return 0 end
+if redis.call('HGET', KEYS[1], 'fence') ~= ARGV[1] then return 0 end
+redis.call('HSET', KEYS[1], 'lease_expires', ARGV[2])
+return 1
+"""
+
+_LUA_EXPIRE_EXECUTION = """
+if redis.call('HGET', KEYS[1], 'status') ~= '"running"' then return 0 end
+local lease = tonumber(redis.call('HGET', KEYS[1], 'lease_expires') or '')
+if not lease or lease > tonumber(ARGV[1]) then return 0 end
+redis.call('HSET', KEYS[1], 'status', '"lost"', 'finished_at', ARGV[1])
+return 1
+"""
+
 # Due entries one claim script call may examine on top of its claim limit.
 _CLAIM_SCAN_BUDGET = 1000
 
@@ -1010,6 +1026,15 @@ class RedisPersistence(_RedisBase):
         )
         return True
 
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        expires = (await self.now()).timestamp() + lease_seconds
+        key = self.key("exe", execution_id)
+        return bool(
+            await self._eval(_LUA_RENEW_EXECUTION, 1, key, json.dumps(fence), json.dumps(expires))
+        )
+
     async def get_execution_history(
         self, invocation_id: str, *, limit: int = 50, offset: int = 0
     ) -> Page:
@@ -1071,10 +1096,12 @@ class RedisPersistence(_RedisBase):
                     continue
                 if float(json.loads(lease)) > to_utc(now).timestamp():
                     continue
+                # Re-checked atomically: the owner may have renewed since the read.
+                if not await self._eval(_LUA_EXPIRE_EXECUTION, 1, key, json.dumps(now.timestamp())):
+                    continue
                 record = self._to_execution(mapping)
                 record.status = ExecutionStatus.LOST
                 record.finished_at = now
-                await self.client.hset(key, mapping={"status": json.dumps("lost"), "finished_at": json.dumps(now.timestamp())})
                 await self.transition_invocation(
                     record.invocation_id,
                     to_status=TaskState.QUEUED,

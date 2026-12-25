@@ -76,6 +76,10 @@ backend is first-class: implement the protocol, pass the suite, ship it.
 - **Leases**: expiry-based recovery is what makes worker crashes safe; a
   transport without visibility timeouts must emulate them or declare the
   capability false (and lose crash-recovery guarantees — say so in docs).
+  Persistence backends must also implement
+  `renew_execution_lease(execution_id, *, fence, lease_seconds) -> bool`: one
+  atomic update that succeeds only while the execution is running under that
+  fence. Without it, tasks longer than the lease are requeued while running.
 - **Fencing**: monotonic per-claim counters; persisted across releases of the
   lock/message so tokens never repeat.
 

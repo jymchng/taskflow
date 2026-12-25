@@ -452,7 +452,9 @@ class Worker:
 
         timeout = self._effective_timeout(invocation, definition)
         context = self._build_context(updated, execution_id, started_at, timeout, definition)
-        self._heartbeat.track(claimed, context, lease_seconds=self._lease_seconds)
+        self._heartbeat.track(
+            claimed, context, lease_seconds=self._lease_seconds, execution_id=execution_id
+        )
 
         outcome: ExecutionOutcome | None = None
         slots_acquired = False

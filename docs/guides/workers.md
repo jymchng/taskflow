@@ -56,7 +56,8 @@ workers (at-least-once).
 | `poll_timeout` | 1.0 | dequeue wait per loop |
 | `drain_grace` | 30 | shutdown grace period |
 
-Lease renewal keeps long tasks claimed; renewal failure cancels the local
+Lease renewal keeps long tasks claimed, however long they run, as long as
+`heartbeat_interval` is well below `lease_seconds`; renewal failure cancels the local
 execution (the worker no longer owns the message). Global per-worker
 concurrency is the capacity gate; *task-level* (`max_concurrency`) and *queue
 level* limits are enforced separately by the limits subsystem.
