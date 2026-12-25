@@ -42,6 +42,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- Starting a workflow takes one write transaction less: its first save already
+  contains the first steps' reservations. If the process dies right after that
+  save, recovery enqueues the steps once the 60-second reservation has expired.
 - `taskflow doctor` also probes the `web` (`fastapi`, `uvicorn`) and
   `tracing` (`opentelemetry`) extras and prints the matching
   `taskflow[web]` / `taskflow[tracing]` install hints. Missing optional
@@ -61,6 +64,10 @@ versions follow [Semantic Versioning](https://semver.org).
   task no worker knows added a second one. Custom persistence backends should
   implement the `transition_effects` capability; see
   `docs/development/custom_backend.md`.
+- `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
+  write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
+  between the two writes left a run that stayed `scheduled` forever. Custom
+  backends work as before and can add `save_scheduled_invocation` for this.
 - `bulk_retry_dead_letters` no longer stops with `ConfigurationError` at a run
   that was already retried. It skips resolved dead letters, retries a run with
   several open ones once, goes on after an entry that cannot be retried, and
@@ -195,7 +202,6 @@ versions follow [Semantic Versioning](https://semver.org).
   by earlier versions are reported, never deleted: see "Copies left by earlier
   versions" in `docs/guides/scheduling.md` before upgrading. PostgreSQL
   processes starting together no longer deadlock while creating the tables.
-  versions" in `docs/guides/scheduling.md` before upgrading.
 - Changing a `@schedule()` declaration while another scheduler fires that schedule
   no longer blocks it for up to a minute and then repeats the run. A one-shot
   that came due while no scheduler ran is no longer lost when its declaration's

@@ -1,4 +1,4 @@
-"""Shared helpers for contract tests that can run against live services.
+"""Shared helpers for tests that can run against live services.
 
 The live backends are opt-in through environment variables so the default
 suite stays hermetic (memory, SQLite and fakeredis):
@@ -8,12 +8,19 @@ suite stays hermetic (memory, SQLite and fakeredis):
 * ``TASKFLOW_TEST_REDIS_URL`` - a Redis URL, e.g.
   ``redis://localhost:6379/0``.
 
+A live test skips when its URL is unset. With ``TASKFLOW_REQUIRE_LIVE_SERVICES=1``
+it fails instead, so that CI cannot lose this coverage unnoticed.
+
+CI selects live tests by their ``redis`` and ``postgres`` markers, so a test
+that asks for a service without carrying its marker always fails.
+
 Both URLs must point at disposable test instances: the helpers truncate the
 ``tf_*`` tables and remove the keys they create.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import uuid
 from collections.abc import AsyncIterator
@@ -24,35 +31,42 @@ import pytest
 
 POSTGRES_URL_ENV = "TASKFLOW_TEST_POSTGRES_URL"
 REDIS_URL_ENV = "TASKFLOW_TEST_REDIS_URL"
+REQUIRE_ENV = "TASKFLOW_REQUIRE_LIVE_SERVICES"
+
+# The test being set up or run; maintained by tests/conftest.py.
+current_test: pytest.Item | None = None
 
 
 def postgres_url() -> str | None:
-    """The PostgreSQL DSN for contract tests, or ``None`` when not configured."""
+    """The PostgreSQL DSN for live tests, or ``None`` when not configured."""
     return os.environ.get(POSTGRES_URL_ENV) or None
 
 
 def redis_url() -> str | None:
-    """The Redis URL for contract tests, or ``None`` when not configured."""
+    """The Redis URL for live tests, or ``None`` when not configured."""
     return os.environ.get(REDIS_URL_ENV) or None
+
+
+def _require(marker: str, url: str | None, url_env: str, *drivers: str) -> str:
+    if current_test is None or current_test.get_closest_marker(marker) is None:
+        pytest.fail(f"mark this test with pytest.mark.{marker}: CI selects live tests by marker")
+    missing = [name for name in drivers if importlib.util.find_spec(name) is None]
+    if url is not None and not missing:
+        return url
+    reason = f"set {url_env} to run live {marker} tests" if url is None else f"install {missing}"
+    if os.environ.get(REQUIRE_ENV) == "1":
+        pytest.fail(f"{REQUIRE_ENV}=1: {reason}", pytrace=False)
+    pytest.skip(reason)
 
 
 def require_postgres() -> str:
     """Return the PostgreSQL DSN or skip the test when it is not configured."""
-    url = postgres_url()
-    if url is None:
-        pytest.skip(f"set {POSTGRES_URL_ENV} to run PostgreSQL contract tests")
-    pytest.importorskip("psycopg")
-    pytest.importorskip("psycopg_pool")
-    return url
+    return _require("postgres", postgres_url(), POSTGRES_URL_ENV, "psycopg", "psycopg_pool")
 
 
 def require_redis() -> str:
     """Return the Redis URL or skip the test when it is not configured."""
-    url = redis_url()
-    if url is None:
-        pytest.skip(f"set {REDIS_URL_ENV} to run live Redis contract tests")
-    pytest.importorskip("redis")
-    return url
+    return _require("redis", redis_url(), REDIS_URL_ENV, "redis")
 
 
 def fake_redis_client() -> Any:

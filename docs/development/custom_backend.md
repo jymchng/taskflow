@@ -99,6 +99,11 @@ backend is first-class: implement the protocol, pass the suite, ship it.
   and writes all of them in the same atomic operation as the status, or none if
   the transition is refused. Without it a crash can leave a failed task without
   a dead letter, and a cancel during a retry can be undone.
+- **One-offs**: implement `save_scheduled_invocation(invocation, schedule)` so
+  that both records are stored or neither. It is optional: without it, or if a
+  subclass of a built-in backend overrides only `save_invocation` or
+  `save_schedule`, the scheduler makes the two saves one after the other, and a
+  process that dies in between leaves a run that never fires.
 - **Fenced claims**: declare `fenced_claims=True` in `QueueCapabilities` only if
   `renew_lease()`, `acknowledge(claim=...)` and `reject(claim=...)` atomically
   refuse, with `MessageNotFoundError`, a claim that is no longer the current one.

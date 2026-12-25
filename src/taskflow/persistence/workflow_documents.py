@@ -64,7 +64,10 @@ def load_workflow_document(stored: str | bytes | dict[str, Any]) -> dict[str, An
         try:
             value = _SERIALIZER.deserialize(tagged.encode("utf-8"))
         except Exception as exc:  # importing or building a class can raise anything
-            logger.warning("workflow %s: %s stays plain: %s", document.get("id"), path, exc)
+            # Only import errors are quoted: others may contain the stored value.
+            cause = exc.__cause__ or exc
+            reason = exc if isinstance(cause, ImportError | AttributeError) else type(cause).__name__
+            logger.warning("workflow %s: %s stays plain: %s", document.get("id"), path, reason)
             unreadable.append(entry)
             continue
         _lookup(document, path[:-1])[path[-1]] = value

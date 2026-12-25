@@ -1163,16 +1163,17 @@ class RedisPersistence(_RedisBase):
     ) -> None:
         from taskflow.dispatcher.dispatcher import message_to_json
 
-        key = self._inv_key(invocation.id)
-        mapping = self._invocation_mapping(invocation)
-        created = mapping["created_at"]
         pipe = self.client.pipeline(transaction=True)
-        pipe.hset(key, mapping=self._encode_record(mapping))
-        pipe.zadd(self.key("idx", "inv", "created"), {invocation.id: created})
-        pipe.sadd(self.key("idx", "inv", "status", invocation.status.value), invocation.id)
+        self._add_invocation(pipe, invocation)
         if dispatch is not None:
             pipe.rpush(self.key("outbox"), message_to_json(dispatch))
         await pipe.execute()
+
+    def _add_invocation(self, pipe: Any, invocation: TaskInvocation) -> None:
+        mapping = self._invocation_mapping(invocation)
+        pipe.hset(self._inv_key(invocation.id), mapping=self._encode_record(mapping))
+        pipe.zadd(self.key("idx", "inv", "created"), {invocation.id: mapping["created_at"]})
+        pipe.sadd(self.key("idx", "inv", "status", invocation.status.value), invocation.id)
 
     async def get_invocation(self, invocation_id: str) -> TaskInvocation | None:
         mapping = await self.client.hgetall(self._inv_key(invocation_id))
@@ -1534,6 +1535,16 @@ class RedisPersistence(_RedisBase):
 
     # -- schedules ------------------------------------------------------------
     async def save_schedule(self, record: ScheduleRecord) -> None:
+        await self._write_schedule(record)
+
+    async def save_scheduled_invocation(
+        self, invocation: TaskInvocation, schedule: ScheduleRecord
+    ) -> None:
+        await self._write_schedule(schedule, invocation)
+
+    async def _write_schedule(
+        self, record: ScheduleRecord, invocation: TaskInvocation | None = None
+    ) -> None:
         key = self.key("sch", record.id)
         existing = await self.client.hget(key, "revision")
         if existing is not None and record.revision == int(json.loads(existing)):
@@ -1549,6 +1560,8 @@ class RedisPersistence(_RedisBase):
         else:
             pipe.zrem(self.key("sch", "due"), record.id)
         pipe.sadd(self.key("sch", "all"), record.id)
+        if invocation is not None:
+            self._add_invocation(pipe, invocation)
         await pipe.execute()
 
     async def compare_and_save_schedule(

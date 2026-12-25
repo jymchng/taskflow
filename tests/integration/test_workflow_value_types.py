@@ -50,7 +50,7 @@ class Amount:
 
     def __post_init__(self) -> None:
         if self.value > self.limit:
-            raise ValueError("over the limit")
+            raise ValueError(f"{self.value} is over the limit")
 
 
 WHEN = datetime(2027, 3, 14, 9, 30, tzinfo=UTC)
@@ -288,12 +288,14 @@ def test_unknown_class_stays_plain_and_is_not_lost(monkeypatch) -> None:
     assert same(load_workflow_document(saved), _document(color=Color.RED, at=WHEN))
 
 
-def test_value_its_class_no_longer_accepts_stays_plain_and_is_not_lost(monkeypatch) -> None:
+def test_value_its_class_no_longer_accepts_stays_plain_and_is_not_lost(monkeypatch, caplog) -> None:
     stored = dump_workflow_document(_document(amount=Amount(50)))
     with monkeypatch.context() as stricter:
         stricter.setattr(Amount, "limit", 10)
         loaded = load_workflow_document(stored)
         assert loaded["definition"]["steps"][0]["args"] == [{"amount": "Amount(value=50)"}]
+        assert "stays plain: ValueError" in caplog.text
+        assert "50" not in caplog.text  # the log never shows stored values
         saved = dump_workflow_document(loaded)
     assert same(load_workflow_document(saved), _document(amount=Amount(50)))
 

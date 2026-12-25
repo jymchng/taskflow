@@ -178,32 +178,23 @@ async def test_skip_still_drops_a_run_past_the_grace_window(build: Build) -> Non
 async def test_run_at_that_passes_while_saving_is_not_lost(
     build: Build, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The clock passes ``run_at`` between saving the run and its schedule.
+    """The clock passes ``run_at`` between building the run and its schedule.
 
     It starts behind the real one, because SQLite and PostgreSQL claim by the
     clock of the database.
     """
     scheduler = await build()
     persistence = scheduler.persistence
-    save, clock = persistence.save_invocation, persistence.now
     run_at = datetime.now(UTC) - 2 * SECOND
+    reads = iter([run_at - SECOND])
 
-    async def early() -> datetime:
-        return run_at - SECOND
+    async def now() -> datetime:
+        return next(reads, run_at + SECOND)
 
-    async def slow_save(*args: Any, **kwargs: Any) -> None:
-        await save(*args, **kwargs)
-
-        async def later() -> datetime:
-            return run_at + SECOND
-
-        monkeypatch.setattr(persistence, "now", later)
-
-    monkeypatch.setattr(persistence, "now", early)
-    monkeypatch.setattr(persistence, "save_invocation", slow_save)
-    handle = await scheduler.schedule_once("noop", run_at=run_at)
-    monkeypatch.setattr(persistence, "save_invocation", save)
-    monkeypatch.setattr(persistence, "now", clock)
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "now", now)
+        handle = await scheduler.schedule_once("noop", run_at=run_at)
+    assert next(reads, None) is None
 
     assert await _tick(scheduler) == 1
     await _assert_ran_once(scheduler, handle.id)

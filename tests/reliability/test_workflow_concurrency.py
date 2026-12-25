@@ -513,3 +513,49 @@ async def test_recovery_does_not_enqueue_for_a_cancelled_workflow(pair, monkeypa
     monkeypatch.setattr(runtime, "_DISPATCH_LEASE_SECONDS", 0.0)
     await second._workflows.recover()
     assert await _enqueued(second) == {}
+
+
+# -- the start -------------------------------------------------------------------
+async def test_start_takes_two_write_transactions(pair) -> None:
+    """One for the workflow with its reservation, one for the invocation."""
+    first, _ = pair
+    db = first.persistence._db
+    statements: list[str] = []
+    db._conn.set_trace_callback(statements.append)
+    await first.run_workflow(Workflow(steps=[Step(task="a"), Step(task="b")]))
+    db._conn.set_trace_callback(None)
+    assert sum(s.startswith("BEGIN") for s in statements) == 2
+
+
+async def test_first_visible_state_holds_the_reservations(pair, monkeypatch) -> None:
+    """Nobody can find a started workflow whose first steps look unclaimed."""
+    first, second = pair
+    save = first.persistence.save_workflow_state
+
+    async def save_and_race(workflow_id: str, *args: Any, **kwargs: Any) -> bool:
+        saved = await save(workflow_id, *args, **kwargs)
+        document = await second.persistence.get_workflow_state(workflow_id)
+        step = document["state"]["steps"]["a"]
+        assert step["status"] == "running" and step["invocation_id"] and step["reserved_at"]
+        await second._workflows.advance(workflow_id)  # a recovery pass elsewhere
+        return saved
+
+    monkeypatch.setattr(first.persistence, "save_workflow_state", save_and_race)
+    await first.run_workflow(Workflow(steps=[Step(task="a", name="a")]))
+    assert await _enqueued(first) == {"a": 1}
+
+
+async def test_cancel_between_the_first_save_and_the_enqueue(pair, monkeypatch) -> None:
+    first, second = pair
+    save = first.persistence.save_workflow_state
+
+    async def save_then_cancel(workflow_id: str, *args: Any, **kwargs: Any) -> bool:
+        saved = await save(workflow_id, *args, **kwargs)
+        await second._workflows.cancel(workflow_id)
+        return saved
+
+    monkeypatch.setattr(first.persistence, "save_workflow_state", save_then_cancel)
+    handle = await first.run_workflow(Workflow(steps=[Step(task="a")]))
+    assert (await handle.status())["status"] == "cancelled"
+    page = await first.persistence.list_invocations(InvocationFilter(), limit=10)
+    assert [i.status for i in page.items] == [TaskState.CANCELLED]
