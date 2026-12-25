@@ -134,6 +134,16 @@ can start the task immediately. Async code that suppresses cancellation for
 longer, and thread or process code (which cannot be terminated), may still be
 running when the task starts elsewhere.
 
+An attempt that has already ended is not cancelled at `drain_grace`: the worker
+gives it up to 5 more seconds to store its result and acknowledge the message.
+If the stores take longer than that, the outcome is the same as after a crash at
+that point.
+
+`Worker.stop()` returns only once the worker has stopped claiming. It waits for
+the poll in progress (`poll_timeout`) and returns a message that this poll still
+claims. A poll that lasts more than 5 seconds after draining is cancelled; a
+message it claims at that moment becomes available again when its lease expires.
+
 `Scheduler.stop(grace=...)` gives attempts that are still running the same
 `grace` plus 5 seconds, then closes the backends without them. It does not wait
 again for an attempt that the worker has already given up.
