@@ -171,6 +171,23 @@ workflows). Out-of-range or non-numeric values return the standard error
 envelope with code `validation_error`. The remaining endpoints (`/api/tasks`,
 `/api/stats`, single-resource routes) keep their existing shapes.
 
+### Input bounds
+
+Values outside these ranges, including `NaN` and infinities, return `422` with
+code `validation_error`. The numeric bounds are also in the OpenAPI document.
+
+| Input | Range | Limit it comes from |
+|---|---|---|
+| `offset` | `0` to `2^63 - 1` | 64-bit SQL `OFFSET` |
+| `priority` | `-2^31` to `2^31 - 1` | PostgreSQL `INTEGER` column |
+| `max_runs` | `1` to `2^31 - 1` | PostgreSQL `INTEGER` column |
+| `delay` (seconds) | `0` to `250000000000` | dates end in year 9999 |
+| interval `seconds` | `0.000001` to `250000000000` | microsecond resolution; year 9999 |
+| `run_at` | years 1 to 9999 in UTC | Python `datetime` range |
+
+A combination that computes a date past year 9999 returns `422` with code
+`invalid_trigger`.
+
 ### Typed TypeScript client
 
 The OpenAPI document is the single source of truth for the web console's API

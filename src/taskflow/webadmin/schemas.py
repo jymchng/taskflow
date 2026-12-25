@@ -15,6 +15,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from taskflow._utils import to_utc
+
 __all__ = [
     "CronTriggerIn",
     "EngineCounters",
@@ -57,6 +59,20 @@ __all__ = [
 MisfirePolicy = Literal["skip", "fire_once", "fire_latest", "fire_all"]
 OverlapPolicy = Literal["allow", "forbid", "replace", "queue", "coalesce"]
 
+# Input bounds, taken from the tightest storage or runtime limit so a request
+# is either valid on every backend or rejected with a 422.
+#: SQL ``OFFSET`` is a signed 64-bit integer on SQLite and PostgreSQL.
+MAX_OFFSET = 2**63 - 1
+#: ``priority`` and ``max_runs`` are PostgreSQL ``INTEGER`` (32-bit) columns.
+INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
+#: ``datetime`` resolves microseconds; a shorter interval cannot advance it.
+MIN_INTERVAL_SECONDS = 0.000001
+#: ``now + duration`` must stay within ``datetime``'s year 9999. This is about
+#: 7922 years, rounded down so the bound holds until 2077.
+MAX_DURATION_SECONDS = 250_000_000_000
+
+MaxRuns = Annotated[int, Field(gt=0, le=INT32_MAX)]
+
 
 class _StrictModel(BaseModel):
     """Reject unknown fields so typos surface as validation errors."""
@@ -83,7 +99,11 @@ class CronTriggerIn(_StrictModel):
 
 class IntervalTriggerIn(_StrictModel):
     kind: Literal["interval"]
-    seconds: float = Field(gt=0, description="Seconds between fires.")
+    seconds: float = Field(
+        ge=MIN_INTERVAL_SECONDS,
+        le=MAX_DURATION_SECONDS,
+        description="Seconds between fires.",
+    )
     fixed_rate: bool = Field(
         default=True,
         description="True keeps a fixed grid; false measures from the previous fire.",
@@ -92,7 +112,21 @@ class IntervalTriggerIn(_StrictModel):
 
 class OnceTriggerIn(_StrictModel):
     kind: Literal["once"]
-    run_at: datetime = Field(description="ISO-8601 instant; naive values are treated as UTC.")
+    run_at: datetime = Field(
+        description=(
+            "ISO-8601 instant; naive values are treated as UTC. "
+            "Must fall in the years 1 to 9999 once converted to UTC."
+        )
+    )
+
+    @field_validator("run_at")
+    @classmethod
+    def _representable_in_utc(cls, value: datetime) -> datetime:
+        try:
+            to_utc(value)
+        except OverflowError as exc:
+            raise ValueError("must fall in the years 1 to 9999 in UTC") from exc
+        return value
 
 
 TriggerIn = Annotated[
@@ -111,7 +145,7 @@ class ScheduleCreate(_StrictModel):
     kwargs: dict[str, Any] = Field(default_factory=dict)
     queue: str | None = None
     description: str | None = None
-    max_runs: int | None = Field(default=None, gt=0)
+    max_runs: MaxRuns | None = None
     misfire_policy: MisfirePolicy | None = None
     overlap_policy: OverlapPolicy | None = None
 
@@ -128,7 +162,7 @@ class SchedulePatch(_StrictModel):
     trigger: TriggerIn | None = None
     queue: str | None = None
     description: str | None = None
-    max_runs: int | None = Field(default=None, gt=0)
+    max_runs: MaxRuns | None = None
     misfire_policy: MisfirePolicy | None = None
     enabled: bool | None = None
 
@@ -146,8 +180,8 @@ class SubmissionCreate(_StrictModel):
     args: list[Any] = Field(default_factory=list)
     kwargs: dict[str, Any] = Field(default_factory=dict)
     queue: str | None = None
-    priority: int | None = None
-    delay: float | None = Field(default=None, ge=0)
+    priority: int | None = Field(default=None, ge=INT32_MIN, le=INT32_MAX)
+    delay: float | None = Field(default=None, ge=0, le=MAX_DURATION_SECONDS)
     idempotency_key: str | None = Field(default=None, min_length=1)
 
     @field_validator("task_name")

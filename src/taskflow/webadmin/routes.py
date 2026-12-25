@@ -9,6 +9,7 @@ from fastapi import status as http_status
 
 from taskflow.webadmin.auth import require_api_token
 from taskflow.webadmin.schemas import (
+    MAX_OFFSET,
     ErrorResponse,
     HealthInfo,
     NextRunsInfo,
@@ -47,7 +48,11 @@ LimitParam = Annotated[
 ]
 OffsetParam = Annotated[
     int,
-    Query(ge=0, description="Number of items to skip before the page starts."),
+    Query(
+        ge=0,
+        le=MAX_OFFSET,
+        description="Number of items to skip before the page starts.",
+    ),
 ]
 
 # Documented error contract. FastAPI's automatic 422 is replaced by the same
@@ -256,7 +261,7 @@ async def list_submissions(
     status: str | None = None,
     task: str | None = None,
     limit: int = Query(default=50, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=MAX_OFFSET),
 ) -> list[SubmissionInfo]:
     """Recent submissions, newest first, filterable by status and task name.
 

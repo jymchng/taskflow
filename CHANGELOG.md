@@ -54,6 +54,11 @@ versions follow [Semantic Versioning](https://semver.org).
   for example) no longer makes `GET /api/submissions` and
   `GET /api/submissions/{id}` return 500. The result is returned in its stored
   tagged form; see `docs/remote-submission.md`.
+- Web console API: out-of-range `offset`, `priority`, `delay`, `max_runs`,
+  interval `seconds` and `run_at` values, and timezone names such as
+  `Europe`, return 422 instead of 500. The bounds are in the OpenAPI document
+  and `docs/web-console.md`; `priority` and `max_runs` are limited to 32 bits,
+  which PostgreSQL requires.
 
 ### Performance
 

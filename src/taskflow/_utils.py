@@ -57,7 +57,8 @@ def ensure_timezone(name: str) -> tzinfo:
     """Resolve an IANA timezone name, raising ``ValueError`` when unknown."""
     try:
         return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        # OSError: the name is a zoneinfo directory ("Europe") or too long.
         raise ValueError(f"unknown timezone: {name!r}") from exc
 
 
