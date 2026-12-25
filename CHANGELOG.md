@@ -142,6 +142,9 @@ versions follow [Semantic Versioning](https://semver.org).
   executed. `deploy/k8s/taskflow.yaml` runs the scheduler and worker in one pod
   on a persistent volume instead of a separate in-memory store per pod. Redis
   gets a valid `noeviction` policy.
+- `schedule_interval()` accepts `jitter=` and `align_to=`, as the scheduling
+  guide showed and `@schedule()` already did. Every Python example in that guide
+  now runs as written and is executed by a test.
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.

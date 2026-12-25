@@ -41,7 +41,8 @@ handle = await scheduler.enqueue(task, *args, delay=None, idempotency_key=None,
                                  timeout=None, retries=None, **call_kwargs)
 handle = await scheduler.enqueue_at(task, at=dt | datetime=dt, **call_kwargs)
 handle = await scheduler.schedule_once(task, run_at=dt, misfire_policy="fire_once", ...)
-schedule = await scheduler.schedule_interval(task, every=60.0, fixed_rate=True, ...)
+schedule = await scheduler.schedule_interval(task, every=60.0, fixed_rate=True, jitter=None,
+                                             align_to=None, ...)
 schedule = await scheduler.schedule_cron(task, cron="0 3 * * *", timezone="UTC", ...)
 schedule = await scheduler.schedule_calendar(task, rule=CalendarRule(...), ...)
 

@@ -667,6 +667,8 @@ class Scheduler:
         *,
         every: float,
         fixed_rate: bool = True,
+        jitter: float | None = None,
+        align_to: int | None = None,
         args: Sequence[Any] = (),
         kwargs: Mapping[str, Any] | None = None,
         timezone: str | None = None,
@@ -681,9 +683,19 @@ class Scheduler:
         tags: Sequence[str] = (),
         description: str | None = None,
     ) -> Schedule:
-        """Recurring execution every *every* seconds (fixed rate or delay)."""
+        """Recurring execution every *every* seconds (fixed rate or delay).
+
+        *jitter* shifts each fire by a random part of that many seconds;
+        *align_to* anchors a fixed-rate grid to multiples of that many seconds
+        of wall-clock time.
+        """
+        trigger: dict[str, Any] = {"type": "interval", "every": every, "fixed_rate": fixed_rate}
+        if jitter is not None:
+            trigger["jitter"] = jitter
+        if align_to is not None:
+            trigger["align_to"] = align_to
         spec = ScheduleSpec(
-            trigger={"type": "interval", "every": every, "fixed_rate": fixed_rate},
+            trigger=trigger,
             timezone=timezone,
             queue=queue,
             misfire_policy=misfire_policy,
