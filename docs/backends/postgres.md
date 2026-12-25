@@ -61,6 +61,12 @@ instance before production use.
 - Use a dedicated schema/database; tables use the `tf_` prefix.
 - `autovacuum` handles the high-churn message/invocation tables; monitor
   bloat on `tf_messages`.
+- Starting an instance on an up-to-date database locks no table. An upgrade adds
+  what is missing one statement at a time, each in its own transaction. Such a
+  statement waits up to 30 seconds for transactions that use its table, and
+  everybody else who needs the table waits behind it. After that the start fails
+  with `BackendUnavailableError`; the next start goes on from there. Do not
+  upgrade during a backup.
 - Pool sizes: keep `pool_size` ≥ worker concurrency per process.
 - Claims use `now()` (server clock) — worker host clock drift is tolerated.
 - Checkpoint and event payloads are stored as JSON text (`TEXT`), so every value

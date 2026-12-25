@@ -107,6 +107,10 @@ versions follow [Semantic Versioning](https://semver.org).
   shutdown while waiting, kept the slots it already had. Enough of these stopped
   the queue until a restart (up to 5 minutes per slot on SQLite, Redis and
   PostgreSQL), and its tasks stayed `claimed`.
+- PostgreSQL: starting an instance no longer deadlocks with instances that are at
+  work, which failed the start or one of their operations with `deadlock
+  detected`. On an up-to-date database it takes no table locks at all, so it does
+  not wait for a running backup either.
 - `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
   write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
   between the two writes left a run that stayed `scheduled` forever. Custom
