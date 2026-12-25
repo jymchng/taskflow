@@ -541,6 +541,20 @@ class MemoryPersistence:
             record.finished_at = finished_at or utcnow()
             return True
 
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        async with self._lock:
+            record = self._executions.get(execution_id)
+            if (
+                record is None
+                or record.fence != fence
+                or record.status is not ExecutionStatus.RUNNING
+            ):
+                return False
+            record.lease_expires_at = utcnow() + timedelta(seconds=lease_seconds)
+            return True
+
     async def get_execution_history(
         self, invocation_id: str, *, limit: int = 50, offset: int = 0
     ) -> Page:

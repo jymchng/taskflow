@@ -383,3 +383,77 @@ async def test_coordination_lease_sets(stack):
     assert await coordination.lease_set_has("conc", "e1", now=now)
     await coordination.lease_set_remove("conc", "e1")
     assert await coordination.lease_set_count("conc", now=now) == 1
+
+
+async def _running_execution(persistence, *, expires_in: float, fence: int = 7) -> None:
+    now = datetime.now(tz=UTC)
+    await persistence.save_invocation(
+        TaskInvocation(
+            id="inv-lease", task_name="t", queue="q", status=TaskState.RUNNING, created_at=now
+        )
+    )
+    await persistence.start_execution(
+        ExecutionRecord(
+            id="exe-lease",
+            invocation_id="inv-lease",
+            attempt=1,
+            worker_id="w",
+            started_at=now,
+            fence=fence,
+            lease_expires_at=now + timedelta(seconds=expires_in),
+        )
+    )
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_renewed_execution_lease_survives_recovery(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=-5)
+
+    assert await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)
+
+    assert await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0) == []
+    record = await persistence.get_invocation("inv-lease")
+    assert record.status is TaskState.RUNNING
+    execution = (await persistence.get_execution_history("inv-lease")).items[0]
+    remaining = (execution.lease_expires_at - datetime.now(tz=UTC)).total_seconds()
+    assert 30 < remaining < 90
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_execution_lease_renewal_is_refused_without_ownership(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=-5)
+
+    assert not await persistence.renew_execution_lease("missing", fence=7, lease_seconds=60)
+    assert not await persistence.renew_execution_lease("exe-lease", fence=6, lease_seconds=60)
+    # Neither refusal extended the lease: recovery still takes the claim.
+    lost = await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0)
+    assert [item.id for item in lost] == ["exe-lease"]
+    # Once lost, the right fence no longer helps.
+    assert not await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)
+    execution = (await persistence.get_execution_history("inv-lease")).items[0]
+    assert execution.status is ExecutionStatus.LOST
+
+
+async def test_redis_recovery_does_not_expire_a_lease_renewed_meanwhile(monkeypatch):
+    """Recovery reads, then marks: a renewal in between must win."""
+    from taskflow.backends.redis import RedisPersistence
+
+    client = fake_redis_client()
+    persistence = RedisPersistence(client=client)
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=-5)
+    read = client.hgetall
+
+    async def renewed_after_read(key):
+        mapping = await read(key)
+        assert await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)
+        return mapping
+
+    monkeypatch.setattr(client, "hgetall", renewed_after_read)
+    assert await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0) == []
+    monkeypatch.undo()
+    assert (await persistence.get_invocation("inv-lease")).status is TaskState.RUNNING

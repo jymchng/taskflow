@@ -928,6 +928,17 @@ class PostgresPersistence(_PGBase):
         )
         return _update_count(status_msg) > 0
 
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        status = await self._execute(
+            """UPDATE tf_executions
+               SET lease_expires=(SELECT EXTRACT(EPOCH FROM now())) + %s
+               WHERE id=%s AND fence=%s AND status='running'""",
+            (lease_seconds, execution_id, fence),
+        )
+        return _update_count(status) > 0
+
     async def get_execution_history(
         self, invocation_id: str, *, limit: int = 50, offset: int = 0
     ) -> Page:

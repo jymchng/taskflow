@@ -43,6 +43,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Tasks that run longer than `lease_seconds` (default 300 s) are no longer
+  marked lost and re-executed while healthy. Heartbeats now renew the lease on
+  the execution record as well as the message, through the new
+  `PersistenceBackend.renew_execution_lease()`, which custom backends should
+  implement. See `docs/architecture/guarantees.md`.
 - Tasks running when their worker crashed, or that outlived `drain_grace`, are
   no longer lost. A redelivered message whose invocation is still `RUNNING` is
   deferred instead of acked (new `deferred` worker counter), and a draining
