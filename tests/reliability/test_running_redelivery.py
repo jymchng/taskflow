@@ -441,3 +441,76 @@ async def test_worker_death_after_a_final_failure_is_recovered(scheduler, monkey
         return (await persistence.get_invocation(handle.id)).status is TaskState.QUEUED
 
     await eventually(requeued)
+
+
+@contextlib.asynccontextmanager
+async def paused_before_the_retry(scheduler):
+    """A failed attempt whose owner is still in its on_retry hook.
+
+    Yields the handle, a duplicate of its message, the owner and its attempt's
+    execution. The owner continues when the block ends.
+    """
+    paused, resume = asyncio.Event(), asyncio.Event()
+    starts = []
+
+    @task(name="redelivery.slow_hook", retries=3, retry_delay=0.01)
+    async def body() -> str:
+        starts.append(1)
+        if len(starts) == 1:
+            raise ValueError("boom")
+        return f"start {len(starts)}"
+
+    @middleware()
+    class SlowHook:
+        async def on_retry(self, context, definition, exception, delay):
+            paused.set()
+            await resume.wait()
+
+    scheduler.register(body)
+    scheduler.middlewares.add_global(SlowHook())
+    handle = await scheduler.enqueue(body)
+    claimed = await scheduler.queue.dequeue(queues=["default"], timeout=2.0, lease_seconds=3600)
+    owner = Worker(scheduler=scheduler, name="owner", lease_seconds=3600)
+    attempt = asyncio.create_task(owner._process(claimed))
+    await asyncio.wait_for(paused.wait(), 30)
+    assert await handle.status() is TaskState.RETRYING
+    [execution] = (await scheduler.persistence.get_execution_history(handle.id)).items
+    await scheduler.queue.enqueue(duplicate_of(handle.id, "redelivery.slow_hook"))
+    try:
+        yield handle, owner, execution
+    finally:
+        resume.set()
+        await asyncio.wait_for(attempt, 30)
+
+
+async def test_message_of_a_retrying_invocation_waits_for_its_owner(scheduler):
+    async with paused_before_the_retry(scheduler) as (handle, owner, _execution):
+        duplicate = await scheduler.queue.dequeue(queues=["default"], timeout=2.0, lease_seconds=60)
+        other = Worker(scheduler=scheduler, name="other")
+        await other._process(duplicate)
+        assert other.counts["deferred"] == 1  # neither acked nor used to start the task
+        assert await handle.status() is TaskState.RETRYING
+    assert owner.counts["retried"] == 1
+    history = (await scheduler.persistence.get_execution_history(handle.id)).items
+    assert [item.status for item in history] == [ExecutionStatus.FAILED]
+    async with running_worker(scheduler, "b"):
+        assert await handle.result(timeout=30) == "start 2"
+
+
+async def test_owner_that_lost_its_lease_does_not_submit_the_retry(scheduler):
+    """Its record belongs to the worker that took over, and may be finished."""
+    async with paused_before_the_retry(scheduler) as (handle, owner, execution):
+        assert await scheduler.persistence.renew_execution_lease(
+            execution.id, fence=execution.fence, lease_seconds=0.01
+        )
+
+        async def lost():
+            history = await scheduler.persistence.get_execution_history(handle.id)
+            return history.items[0].status is ExecutionStatus.LOST
+
+        await eventually(lost, timeout=30)
+        async with running_worker(scheduler, "b"):
+            assert await handle.result(timeout=30) == "start 2"
+    assert owner.counts["retried"] == 0
+    assert owner.counts["skipped_stale"] == 1
+    assert await handle.status() is TaskState.SUCCEEDED

@@ -63,6 +63,12 @@ versions follow [Semantic Versioning](https://semver.org).
   take a claimed task from a live worker. Together these could run a task twice
   or leave it waiting for its lease. Custom persistence backends should
   implement `claim_invocation`; see `docs/development/custom_backend.md`.
+- A retry is no longer lost when the worker dies between recording the failure
+  and requeueing the task, or when another worker receives the retry message in
+  that moment. The task stayed `RETRYING`, or `QUEUED` without a message,
+  forever. A message that finds its task `RETRYING` or `RUNNING` without any
+  running attempt now restarts it, which also frees tasks stranded earlier if
+  their message still exists. See `docs/architecture/guarantees.md`.
 - Redis: recovery of a task whose worker died now marks the attempt lost and
   requeues the task in one atomic step. A recovery interrupted between the two
   left the task `RUNNING` forever.

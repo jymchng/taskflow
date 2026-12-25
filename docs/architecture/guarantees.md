@@ -111,6 +111,16 @@ its own task. After a crash the task therefore restarts within about the
 remaining lease plus one recovery interval plus one deferral delay. Verified on
 memory and SQLite by `tests/reliability/test_running_redelivery.py`.
 
+An invocation is also not finished while it is `RETRYING`: its worker has
+recorded the failure and is about to submit the retry. Its messages are deferred
+in the same way. If no attempt of a `RETRYING` or `RUNNING` invocation is running
+any more, because its worker died and recovery declared the attempt lost, the
+message puts the invocation back to `QUEUED` and starts it. Verified on memory,
+SQLite and Redis by `tests/reliability/test_finalize_crash_points.py`, which
+kills the worker before each backend call it makes after a failed attempt.
+Workers of versions before this rule still ack such messages, so a retry can be
+lost until all workers are upgraded.
+
 ## Draining
 
 An attempt that outlives `drain_grace` is cancelled, and the worker waits up to
@@ -145,7 +155,12 @@ Retry decisions are pure functions of `(exception, attempt)`:
 attempt budget. Delays: fixed, linear, exponential, ±25% jitter, custom
 strategy; clamped to `max_delay`. Retries re-enqueue the serialized payload
 with `attempt+1` — no uncontrolled duplicate executions: the RETRYING CAS
-happens before the original message is acked.
+happens before the original message is acked. The failed attempt is finished only
+after its retry was submitted. A worker that dies in between leaves it to be
+declared lost, and the same attempt runs again; if the retry message was already
+submitted, it may start the task without waiting for the retry delay. A worker
+that lost its lease meanwhile, for example in a slow `on_retry` hook, does not
+submit the retry.
 
 ## Timeouts and termination
 

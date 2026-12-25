@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -1119,14 +1119,25 @@ class Scheduler:
         await self._dispatch_or_outbox(invocation, message)
         self.metrics.incr("taskflow_tasks_enqueued")
 
-    async def _submit_retry(self, invocation: TaskInvocation, message: TaskMessage) -> None:
-        """Requeue a retrying invocation (worker path)."""
+    async def _submit_retry(
+        self,
+        invocation: TaskInvocation,
+        message: TaskMessage,
+        *,
+        on_submitted: Callable[[], Awaitable[None]],
+    ) -> None:
+        """Requeue a retrying invocation (worker path).
+
+        Awaits *on_submitted* once the message is safe, before anyone can claim
+        the invocation.
+        """
         await self._ensure_started()
         if self._uses_outbox_dispatch():
             await self.persistence.save_invocation(invocation, dispatch=message)
         else:
             await self.persistence.save_invocation(invocation)
             await self.dispatcher.enqueue_message(message)
+        await on_submitted()
         await self.persistence.transition_invocation(
             invocation.id,
             to_status=TaskState.QUEUED,
