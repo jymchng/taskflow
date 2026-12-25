@@ -44,7 +44,8 @@ handle = await scheduler.retry_dead_letter(record.id)   # resolve + re-enqueue
 ```
 
 Manual retry of any failed task: `await scheduler.retry_task(task_id)` (also
-available in the CLI: `taskflow task retry <id>`).
+available in the CLI: `taskflow task retry <id>`). It also accepts a queued task
+whose [message is lost](../cli.md#queued-tasks-without-a-message).
 
 ## Idempotency
 

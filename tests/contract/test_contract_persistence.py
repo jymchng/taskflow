@@ -1488,3 +1488,59 @@ async def test_transition_writes_its_effects_atomically(stack, owned):
     # Repeating it, as after a crash, is refused and adds nothing.
     assert await move(TaskState.CLAIMED, name="again") is None
     assert (await persistence.list_dead_letters(archived=None)).total == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_find_undispatched(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    if getattr(persistence, "find_undispatched", None) is None:
+        pytest.skip("backend cannot find undispatched invocations")
+    now = datetime.now(tz=UTC)
+    for age, invocation_id in enumerate(["new", "sent", "old"]):
+        invocation = dataclasses.replace(
+            make_invocation(invocation_id), created_at=now - timedelta(minutes=age), attempts=age
+        )
+        await persistence.save_invocation(invocation)
+    message = TaskMessage(id="m1", invocation_id="sent", task_name="demo.task", queue="q")
+    await persistence.save_invocation(
+        dataclasses.replace(make_invocation("sent"), created_at=now - timedelta(minutes=1)),
+        dispatch=message,
+    )
+    await persistence.save_invocation(make_invocation("running", TaskState.RUNNING))
+
+    async def find(created_before=now, limit=10, **only):
+        found = await persistence.find_undispatched(
+            created_before=created_before, limit=limit, **only
+        )
+        return [invocation.id for invocation in found]
+
+    assert await find() == ["old", "new"]
+    assert await find(limit=1) == ["old"]
+    assert await find(created_before=now - timedelta(seconds=30)) == ["old"]
+    assert await find(invocation_ids=["new", "sent", "running", "unknown"]) == ["new"]
+    assert await find(invocation_ids=[]) == []
+    (old, _new) = await persistence.find_undispatched(created_before=now, limit=10)
+    assert (old.task_name, old.queue, old.attempts) == ("demo.task", "q", 2)
+    assert old.created_at == now - timedelta(minutes=2)
+
+    # Relayed: from here on the queue must have it.
+    record = (await persistence.consume_outbox(claimed_by="relay", lease_seconds=30))[0]
+    assert await find() == ["old", "new"]
+    await persistence.mark_outbox_sent([record.id])
+    assert await find() == ["old", "sent", "new"]
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_a_lock_used_for_the_first_time_has_one_owner(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    for round_ in range(5):
+        now = await coordination.now()
+        tokens = await asyncio.gather(
+            *(
+                coordination.acquire_lock(f"new-{round_}", owner=f"o{i}", ttl=60, now=now)
+                for i in range(4)
+            )
+        )
+        assert sum(token is not None for token in tokens) == 1

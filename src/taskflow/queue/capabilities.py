@@ -39,6 +39,9 @@ class QueueCapabilities:
     # ``renew_lease``, ``acknowledge(claim=...)`` and ``reject(claim=...)`` atomically
     # refuse a claim that is no longer current.
     fenced_claims: bool = False
+    # ``find_messages(queue, invocation_ids) -> set[str]`` returns those of the
+    # given invocations that have a message in the queue: ready, delayed or in flight.
+    message_lookup: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

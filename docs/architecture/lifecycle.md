@@ -37,6 +37,7 @@ Mapping to code:
 | RUNNING→FAILED / TIMED_OUT | worker on exhausted retries | owned CAS + dead letter |
 | QUEUED→FAILED / TIMED_OUT | worker: unknown task / queue-wait deadline | CAS + dead letter |
 | FAILED→QUEUED | `scheduler.retry_task` | CAS + result deleted |
+| QUEUED, message lost | `scheduler.retry_task` | no transition: new message, under a lock |
 
 An *owned* CAS also requires the worker's own execution to be running (see
 [guarantees](guarantees.md#stale-worker-ownership-and-fencing)).

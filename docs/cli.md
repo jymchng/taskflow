@@ -161,7 +161,7 @@ can then submit work with `taskflow remote` (see below).
 | `task list [--status S] [--name N] [--queue Q] [--limit N]` | List invocations. |
 | `task inspect TASK_ID` | Show one invocation and its execution count. |
 | `task cancel TASK_ID` | Cancel an invocation. |
-| `task retry TASK_ID` | Re-enqueue a failed invocation. |
+| `task retry TASK_ID` | Re-enqueue a failed invocation, or a queued one whose [message is lost](#queued-tasks-without-a-message). |
 | `task history TASK_ID [--limit N]` | Show attempts. |
 
 ```bash
@@ -213,12 +213,42 @@ taskflow dead-letter export --json
 ### `diagnose`
 
 Read-only report of stalled tasks, expired leases, unpublished outbox
-records, unhealthy workers and queue backlogs.
+records, queued tasks without a message, unhealthy workers and queue backlogs.
 
 ```bash
 taskflow diagnose
 taskflow diagnose --json
 ```
+
+#### Queued tasks without a message
+
+Workers learn of a task from its message. A task that is `queued` but has no
+message, neither in the queue nor in the outbox, never runs. This happens after
+`queue purge`, or when the queue was in the memory of a process that is gone.
+`diagnose` lists such tasks under `queued_without_message`:
+
+| Field | Meaning |
+|---|---|
+| `status` | `checked`; `partly checked` if there is more than one run looks at or lists; `cannot check`, with the reason in `detail`. |
+| `detail`, `queues` | What was looked up, and in which queues. |
+| `tasks` | The tasks without a message, oldest first, at most 200. |
+
+Delayed messages, messages in flight and tasks waiting in the outbox are not
+listed. Tasks created in the last 30 seconds are left out, and a suspect is
+listed only if a second look two seconds later finds no message either. One run
+looks at the 10,000 oldest queued tasks.
+
+Nothing is requeued automatically, because the work may be out of date. Decide
+for each task:
+
+```bash
+taskflow task retry TASK_ID    # give it a new message
+taskflow task cancel TASK_ID   # or drop it
+```
+
+`task retry` checks again and refuses a queued task that still has a message.
+The task keeps the attempts it has used. It starts as soon as a worker is free:
+the delay of a task enqueued with `delay=` was stored only in the lost message.
 
 ### `audit`, `events`
 

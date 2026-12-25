@@ -38,6 +38,7 @@ from taskflow.persistence.models import (
     ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
+    QueuedInvocation,
     ScheduleRecord,
     WorkerRecord,
 )
@@ -492,6 +493,7 @@ class PostgresQueue(_PGBase):
             purge=True,
             capacity_limits=False,
             fenced_claims=True,
+            message_lookup=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -669,6 +671,14 @@ class PostgresQueue(_PGBase):
             in_flight=counts.get("in_flight", 0),
             paused=queue in self._paused,
         )
+
+    async def find_messages(self, queue: str, invocation_ids: Sequence[str]) -> set[str]:
+        rows = await self._fetchall(
+            """SELECT DISTINCT invocation_id FROM tf_messages
+               WHERE queue=%s AND invocation_id = ANY(%s)""",
+            (queue, list(invocation_ids)),
+        )
+        return {row["invocation_id"] for row in rows}
 
     async def depths(self, queues: list[str] | tuple[str, ...]) -> dict[str, int]:
         rows = await self._fetchall(
@@ -1652,6 +1662,35 @@ class PostgresPersistence(_PGBase):
         row = await self._fetchone("SELECT COUNT(*) AS n FROM tf_outbox WHERE sent_at IS NULL")
         return int(row["n"]) if row else 0
 
+    async def find_undispatched(
+        self,
+        *,
+        created_before: datetime,
+        limit: int,
+        invocation_ids: Sequence[str] | None = None,
+    ) -> list[QueuedInvocation]:
+        only = "" if invocation_ids is None else "AND id = ANY(%s)"
+        params: list[Any] = [to_utc(created_before).timestamp()]
+        if invocation_ids is not None:
+            params.append(list(invocation_ids))
+        rows = await self._fetchall(
+            f"""SELECT id, task_name, queue, attempts, created_at FROM tf_invocations
+                WHERE status='queued' AND (created_at IS NULL OR created_at <= %s) {only}
+                AND id NOT IN (SELECT invocation_id FROM tf_outbox WHERE sent_at IS NULL)
+                ORDER BY created_at NULLS FIRST, id LIMIT %s""",
+            (*params, limit),
+        )
+        return [
+            QueuedInvocation(
+                row["id"],
+                row["task_name"],
+                row["queue"],
+                int(row["attempts"]),
+                from_epoch(row["created_at"]) if row["created_at"] is not None else None,
+            )
+            for row in rows
+        ]
+
     # -- maintenance -----------------------------------------------------------------
     async def cleanup(self, *, now: datetime) -> dict[str, int]:
         keys = await self._fetchall("SELECT key FROM tf_idempotency WHERE expires_at <= %s", (to_utc(now).timestamp(),))
@@ -1763,23 +1802,21 @@ class PostgresCoordination(_PGBase):
         self, key: str, *, owner: str, ttl: float, now: datetime
     ) -> Any | None:
         async def txn(cursor: Any) -> Any | None:
-            await cursor.execute("SELECT fence, owner, expires FROM tf_locks WHERE key=%s FOR UPDATE", (key,))
-            row = await cursor.fetchone()
-            if row is not None:
-                data = _describe(cursor, row)
-                now_ts = to_utc(now).timestamp()
-                if data["owner"] is not None and data["expires"] is not None and float(data["expires"]) > now_ts:
-                    return None
-                new_fence = int(data["fence"]) + 1
-            else:
-                new_fence = 1
-            expires = to_utc(now).timestamp() + ttl
+            now_ts = to_utc(now).timestamp()
+            expires = now_ts + ttl
+            # One statement, so that a key without a row yet has one winner too.
             await cursor.execute(
-                """INSERT INTO tf_locks (key, owner, fence, expires) VALUES (%s,%s,%s,%s)
+                """INSERT INTO tf_locks AS held (key, owner, fence, expires) VALUES (%s,%s,1,%s)
                    ON CONFLICT (key) DO UPDATE SET owner=EXCLUDED.owner,
-                   fence=EXCLUDED.fence, expires=EXCLUDED.expires""",
-                (key, owner, new_fence, expires),
+                   fence=held.fence + 1, expires=EXCLUDED.expires
+                   WHERE held.owner IS NULL OR held.expires IS NULL OR held.expires <= %s
+                   RETURNING fence""",
+                (key, owner, expires, now_ts),
             )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            new_fence = int(_describe(cursor, row)["fence"])
             from taskflow.backends.base import FenceToken
 
             return FenceToken(key=key, owner=owner, fence=new_fence, expires_at=from_epoch(expires))

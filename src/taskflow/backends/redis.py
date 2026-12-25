@@ -43,6 +43,7 @@ from taskflow.persistence.models import (
     ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
+    QueuedInvocation,
     ScheduleRecord,
     WorkerRecord,
 )
@@ -271,6 +272,9 @@ return 1
 
 # Lease of outbox records consumed without an explicit one, in seconds.
 _OUTBOX_LEASE_SECONDS = 30.0
+
+# How many messages or records one read fetches when looking for lost messages.
+_LOOKUP_BATCH = 500
 
 _LUA_CAS = """
 local key = KEYS[1]
@@ -657,6 +661,17 @@ class _RedisBase:
 # ====================================================================== #
 # Queue
 # ====================================================================== #
+def _invocation_ids(raws: Sequence[str]) -> set[str]:
+    """The invocations that raw queue members or outbox records belong to."""
+    found: set[str] = set()
+    for raw in raws:
+        try:
+            found.add(json.loads(raw)["invocation_id"])
+        except (ValueError, TypeError, KeyError):
+            continue
+    return found
+
+
 class RedisQueue(_RedisBase):
     """Distributed queue with priorities, delays, leases and Lua-atomic claims."""
 
@@ -692,6 +707,7 @@ class RedisQueue(_RedisBase):
             purge=True,
             capacity_limits=False,
             fenced_claims=True,
+            message_lookup=True,
         )
 
     # -- helpers ----------------------------------------------------------
@@ -1026,6 +1042,37 @@ class RedisQueue(_RedisBase):
             in_flight=in_flight,
             paused=bool(await self.client.get(self._paused_key(queue))),
         )
+
+    async def find_messages(self, queue: str, invocation_ids: Sequence[str]) -> set[str]:
+        missing = set(invocation_ids)
+        wanted = frozenset(missing)
+
+        async def scan_sorted(key: str) -> None:
+            cursor = 0
+            while missing:
+                cursor, pairs = await self.client.zscan(key, cursor=cursor, count=_LOOKUP_BATCH)
+                missing.difference_update(_invocation_ids([raw for raw, _score in pairs]))
+                if int(cursor) == 0:
+                    return
+
+        # Messages move delayed -> ready -> processing, so this order meets them.
+        # The first look at processing is for those being handed back meanwhile.
+        await scan_sorted(self._processing_key(queue))
+        await scan_sorted(self._delayed_key(queue))
+        for priority in await self._priorities(queue):
+            # Pushed on the left and popped on the right: while this walks from
+            # the left, a message can be seen twice but not be skipped.
+            start = 0
+            while missing:
+                raws = await self.client.lrange(
+                    self._ready_key(queue, priority), start, start + _LOOKUP_BATCH - 1
+                )
+                missing.difference_update(_invocation_ids(raws))
+                start += _LOOKUP_BATCH
+                if len(raws) < _LOOKUP_BATCH:
+                    break
+        await scan_sorted(self._processing_key(queue))
+        return set(wanted - missing)
 
     async def depths(self, queues: list[str] | tuple[str, ...]) -> dict[str, int]:
         out: dict[str, int] = {}
@@ -2335,6 +2382,66 @@ class RedisPersistence(_RedisBase):
         pending = await self.client.llen(self.key("outbox"))
         processing = await self.client.llen(self.key("outbox", "processing"))
         return int(pending) + int(processing)
+
+    async def find_undispatched(
+        self,
+        *,
+        created_before: datetime,
+        limit: int,
+        invocation_ids: Sequence[str] | None = None,
+    ) -> list[QueuedInvocation]:
+        if invocation_ids is None:
+            invocation_ids = list(
+                await self.client.smembers(self.key("idx", "inv", "status", "queued"))
+            )
+        if not invocation_ids:
+            return []
+        created = await self.client.zmscore(self.key("idx", "inv", "created"), invocation_ids)
+        cutoff = to_utc(created_before).timestamp()
+        unsent = await self._unsent_invocation_ids()
+        candidates = sorted(
+            (score or 0.0, invocation_id)
+            for invocation_id, score in zip(invocation_ids, created, strict=True)
+            if (score or 0.0) <= cutoff and invocation_id not in unsent
+        )
+        found: list[QueuedInvocation] = []
+        for start in range(0, len(candidates), _LOOKUP_BATCH):
+            batch = candidates[start : start + _LOOKUP_BATCH]
+            pipe = self.client.pipeline(transaction=False)
+            for _score, invocation_id in batch:
+                pipe.hmget(
+                    self._inv_key(invocation_id), "status", "task_name", "queue", "attempts"
+                )
+            for (score, invocation_id), row in zip(batch, await pipe.execute(), strict=True):
+                status, task_name, queue, attempts = (_loads(value) for value in row)
+                if status != TaskState.QUEUED.value:
+                    continue
+                found.append(
+                    QueuedInvocation(
+                        invocation_id,
+                        str(task_name),
+                        str(queue),
+                        int(attempts or 0),
+                        from_epoch(score) if score else None,
+                    )
+                )
+                if len(found) >= limit:
+                    return found
+        return found
+
+    async def _unsent_invocation_ids(self) -> set[str]:
+        found: set[str] = set()
+        # Records move from the outbox to processing, so read them in that order,
+        # and from the right: relays take from the left, which shifts the rest.
+        for key in (self.key("outbox"), self.key("outbox", "processing")):
+            end = -1
+            while True:
+                raws = await self.client.lrange(key, end - _LOOKUP_BATCH + 1, end)
+                found |= _invocation_ids(raws)
+                end -= _LOOKUP_BATCH
+                if len(raws) < _LOOKUP_BATCH:
+                    break
+        return found
 
     # -- maintenance --------------------------------------------------------------------
     async def cleanup(self, *, now: datetime) -> dict[str, int]:

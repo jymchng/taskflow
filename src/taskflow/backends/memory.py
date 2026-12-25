@@ -37,6 +37,7 @@ from taskflow.persistence.models import (
     ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
+    QueuedInvocation,
     ScheduleRecord,
     WorkerRecord,
     WorkflowRecord,
@@ -147,6 +148,7 @@ class MemoryQueue:
             purge=True,
             capacity_limits=True,
             fenced_claims=True,
+            message_lookup=True,
         )
 
     # -- produce -----------------------------------------------------------
@@ -358,6 +360,14 @@ class MemoryQueue:
     async def depths(self, queues: list[str] | tuple[str, ...]) -> dict[str, int]:
         async with self._lock:
             return {q: self._depth(self._state(q)) for q in queues}
+
+    async def find_messages(self, queue: str, invocation_ids: Sequence[str]) -> set[str]:
+        state = self._state(queue)
+        wanted = set(invocation_ids)
+        async with self._lock:
+            messages = [entry[2] for entry in (*state.ready, *state.delayed)]
+            messages += [message for message, _lease in state.in_flight.values()]
+        return {m.invocation_id for m in messages if m.invocation_id in wanted}
 
     async def health(self) -> dict[str, Any]:
         return {"healthy": True, "backend": "memory"}
@@ -1103,6 +1113,28 @@ class MemoryPersistence:
     async def count_unsent_outbox(self) -> int:
         async with self._lock:
             return sum(1 for record in self._outbox.values() if record.sent_at is None)
+
+    async def find_undispatched(
+        self,
+        *,
+        created_before: datetime,
+        limit: int,
+        invocation_ids: Sequence[str] | None = None,
+    ) -> list[QueuedInvocation]:
+        cutoff = to_utc(created_before)
+        wanted = None if invocation_ids is None else set(invocation_ids)
+        async with self._lock:
+            unsent = {r.invocation_id for r in self._outbox.values() if r.sent_at is None}
+            found = [
+                QueuedInvocation(inv.id, inv.task_name, inv.queue, inv.attempts, inv.created_at)
+                for inv in self._invocations.values()
+                if inv.status is TaskState.QUEUED
+                and inv.id not in unsent
+                and (wanted is None or inv.id in wanted)
+                and (inv.created_at is None or inv.created_at <= cutoff)
+            ]
+        found.sort(key=lambda inv: (inv.created_at is not None, inv.created_at, inv.id))
+        return found[:limit]
 
     # -- maintenance ------------------------------------------------------------
     async def cleanup(self, *, now: datetime) -> dict[str, int]:

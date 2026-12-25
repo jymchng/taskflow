@@ -8,6 +8,13 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- `scheduler.diagnostics()` and `taskflow diagnose` list queued tasks whose
+  message is lost, so that no worker would ever run them, under
+  `queued_without_message`. `scheduler.retry_task()` and `taskflow task retry`
+  accept such a task and give it a new message; nothing is requeued
+  automatically. Queue backends opt in with the new `message_lookup` capability
+  and `find_messages()`; without it the report says that it cannot check. See
+  `docs/cli.md`.
 - Web console: run, schedule and submission details show why stored task
   arguments can't be read (`arguments_error`) and what to do about it.
 - Web console: `/workflows` lists workflow executions with a status filter and
@@ -57,6 +64,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- PostgreSQL: a coordination lock that is used for the first time goes to one caller.
+  Two that asked at the same moment both got it, for example two schedulers that
+  became leader together on a new database.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.

@@ -60,7 +60,7 @@ await scheduler.list_tasks(status=..., task_name=..., queue=..., worker_id=...,
                            until=..., limit=..., offset=...) -> Page
 await scheduler.get_task(task_id) -> TaskInvocation
 await scheduler.get_execution_history(task_id, limit=..., offset=...) -> Page
-await scheduler.retry_task(task_id) -> TaskHandle
+await scheduler.retry_task(task_id) -> TaskHandle  # failed, or queued with its message lost
 await scheduler.list_workers() -> Page[WorkerRecord]
 await scheduler.get_worker(worker_id)
 await scheduler.list_queues() -> list[str]

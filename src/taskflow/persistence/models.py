@@ -17,6 +17,7 @@ __all__ = [
     "ExecutionClaim",
     "ExecutionRecord",
     "OutboxRecord",
+    "QueuedInvocation",
     "ScheduleRecord",
     "WorkerRecord",
     "WorkflowRecord",
@@ -142,6 +143,17 @@ class DeadLetterRecord:
     archived: bool = False
     archived_at: datetime | None = None
     tenant: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedInvocation:
+    """What finding lost messages needs to know of a ``QUEUED`` invocation."""
+
+    id: str
+    task_name: str
+    queue: str
+    attempts: int = 0
+    created_at: datetime | None = None
 
 
 @dataclass(slots=True)

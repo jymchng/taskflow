@@ -194,8 +194,8 @@ authz = DefaultAuthorizer(custom_roles={"sre": frozenset({Permission.DIAGNOSE, P
 
 ```python
 report = await scheduler.diagnostics()
-# stalled_invocations, outbox_unpublished, unhealthy_workers,
-# queue_backlogs, open_circuit_breakers
+# stalled_invocations, outbox_unpublished, queued_without_message,
+# unhealthy_workers, queue_backlogs, open_circuit_breakers
 
 snapshot = await scheduler.autoscaling_snapshot()
 # queue depths, oldest-message age, invocation counts, worker capacity,
@@ -203,3 +203,21 @@ snapshot = await scheduler.autoscaling_snapshot()
 ```
 
 CLI: `taskflow diagnose`.
+
+`queued_without_message` lists tasks that would never run because their message
+is lost; `await scheduler.retry_task(task_id)` gives one a new message. It works
+on every built-in backend, with the same rules as
+[in the CLI](../cli.md#queued-tasks-without-a-message). It reports `cannot check`
+for a queue backend without the `message_lookup` capability, and for a
+`MemoryQueue` next to persistence that other processes can share, since their
+messages cannot be seen.
+
+If several people may requeue the same task, pass a shared `coordination` backend
+to the `Scheduler`: its lock lets the second one see that the task already has a
+message. With the default, process-local one, both can enqueue a message, which
+is an ordinary [duplicate delivery](../architecture/guarantees.md#duplicate-delivery).
+
+The check reads little. For 10,000 queued tasks that all have a message,
+SQLite and PostgreSQL need one query for the tasks and one per queue. Redis needs
+about 60 round trips: tasks and messages are read 500 at a time. If tasks without a
+message are found, a second look adds as much again at most.

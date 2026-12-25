@@ -25,6 +25,7 @@ from taskflow.persistence.models import (
     ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
+    QueuedInvocation,
     ScheduleRecord,
     WorkerRecord,
 )
@@ -463,6 +464,21 @@ class PersistenceBackend(Protocol):
 
     async def count_unsent_outbox(self) -> int:
         """Backlog gauge for observability (PRD 14.3)."""
+        ...
+
+    async def find_undispatched(
+        self,
+        *,
+        created_before: datetime,
+        limit: int,
+        invocation_ids: Sequence[str] | None = None,
+    ) -> list[QueuedInvocation]:
+        """``QUEUED`` invocations without an unsent outbox record, oldest first.
+
+        Their message should be in the queue. With *invocation_ids* only those
+        invocations are considered. Optional: without it, lost messages cannot
+        be found.
+        """
         ...
 
     # -- maintenance -----------------------------------------------------

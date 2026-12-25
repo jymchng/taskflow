@@ -502,3 +502,23 @@ async def test_redis_forgets_the_claims_of_settled_messages(queue):
             )
         assert await queue.client.exists(queue.key("q", "q", "claims")) == 0
         await queue.purge("q")
+
+
+@pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
+async def test_find_messages_in_every_state(queue):
+    if not queue.capabilities().message_lookup:
+        pytest.skip("backend cannot look up messages")
+    await queue.enqueue(make_message("in-flight"))
+    claimed = await queue.dequeue(queues=["q"], timeout=PATIENCE)
+    assert claimed is not None
+    await queue.enqueue(make_message("ready"))
+    await queue.enqueue(make_message("delayed", delay=NOT_DUE))
+    await queue.enqueue(make_message("elsewhere", queue="other"))
+
+    asked = ["inv-in-flight", "inv-ready", "inv-delayed", "inv-elsewhere", "inv-none"]
+    assert await queue.find_messages("q", asked) == {"inv-in-flight", "inv-ready", "inv-delayed"}
+    assert await queue.find_messages("q", ["inv-ready"]) == {"inv-ready"}
+    assert await queue.find_messages("q", []) == set()
+
+    await queue.acknowledge(claimed.message.id, queue="q")
+    assert await queue.find_messages("q", asked) == {"inv-ready", "inv-delayed"}

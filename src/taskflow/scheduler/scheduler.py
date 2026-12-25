@@ -76,6 +76,11 @@ from taskflow.scheduler.declarations import (
     plan_declarations,
 )
 from taskflow.scheduler.engine import SchedulerEngine
+from taskflow.scheduler.lost_messages import (
+    MIN_AGE_SECONDS,
+    SECOND_LOOK_SECONDS,
+    find_lost_messages,
+)
 from taskflow.scheduler.schedules import Schedule, ScheduleSpec
 from taskflow.scheduler.triggers import OnceTrigger, build_trigger, trigger_to_spec
 from taskflow.serialization.registry import SerializerRegistry
@@ -98,6 +103,8 @@ __all__ = ["BulkRetryResult", "Scheduler"]
 
 #: Dead letters read per call by ``bulk_retry_dead_letters``.
 _DEAD_LETTER_PAGE = 10_000
+# Longer than checking one task for a lost message and enqueueing a new one takes.
+_REQUEUE_LOCK_SECONDS = 60.0
 
 
 class BulkRetryResult(list[str]):
@@ -1724,8 +1731,61 @@ class Scheduler:
         return await self.persistence.get_execution_history(task_id, limit=limit, offset=offset)
 
     async def retry_task(self, task_id: str, *, actor: str = "api") -> TaskHandle:
-        """Manual retry: reset a FAILED/TIMED_OUT invocation to QUEUED (audited)."""
+        """Manual retry: reset a FAILED/TIMED_OUT invocation to QUEUED (audited).
+
+        A ``QUEUED`` invocation is accepted only if its message is lost: it gets
+        a new one. See ``queued_without_message`` in :meth:`diagnostics`.
+        """
         await self._ensure_started()
+        if (await self.get_task(task_id)).status is TaskState.QUEUED:
+            return await self._requeue_lost_message(task_id, actor=actor)
+        return await self._retry_finished(task_id, actor=actor)
+
+    async def _requeue_lost_message(self, task_id: str, *, actor: str) -> TaskHandle:
+        """Enqueue a new message for a queued invocation that has none.
+
+        The lock makes the second of two callers see the message of the first.
+        If it cannot (locks of one process only, or an old message that turns up
+        after all), the extra message is an ordinary duplicate delivery: workers
+        claim an invocation once, whichever message they got.
+        """
+        lock_key = f"requeue:{task_id}"
+        owner = new_id("requeue")
+        lock = await self.coordination.acquire_lock(
+            lock_key, owner=owner, ttl=_REQUEUE_LOCK_SECONDS, now=utcnow()
+        )
+        if lock is None:
+            raise ConfigurationError(f"task {task_id} is being requeued by someone else")
+        try:
+            lost = await find_lost_messages(
+                self.persistence, self.queue, invocation_ids=[task_id]
+            )
+            invocation = await self.get_task(task_id)
+            if not lost.invocations or invocation.status is not TaskState.QUEUED:
+                raise ConfigurationError(
+                    f"task {task_id} is in state {invocation.status.value} and its message is not "
+                    "lost (or the task is too new to tell); only failed/timed-out tasks and queued "
+                    "tasks without a message can be retried"
+                )
+            message = self._build_message(invocation, None)
+            # Keep the attempts it already used, but leave it at least one.
+            message.attempt = max(0, min(invocation.attempts, invocation.max_attempts - 1))
+            message.ready_at = invocation.next_retry_at
+            self._encode_payload(invocation, message)  # accepted earlier: no size check
+            await self.dispatcher.enqueue_message(message)
+        finally:
+            await self.coordination.release_lock(lock_key, owner=owner, fence=lock.fence)
+        await self._audit(
+            "task.retry",
+            "invocation",
+            task_id,
+            actor=actor,
+            tenant=invocation.tenant,
+            details={"reason": "message lost"},
+        )
+        return TaskHandle(id=task_id, _ops=self)
+
+    async def _retry_finished(self, task_id: str, *, actor: str) -> TaskHandle:
         invocation = await self.get_task(task_id)
         if invocation.status not in (TaskState.FAILED, TaskState.TIMED_OUT):
             raise ConfigurationError(
@@ -1835,7 +1895,8 @@ class Scheduler:
                 if size is not None and size > (accepted or 0):
                     self._check_payload_size(invocation.task_name, size)
                 await self.persistence.save_invocation(invocation.copy_with(kwargs=merged))
-        handle = await self.retry_task(target.invocation_id, actor=actor)
+        await self._ensure_started()
+        handle = await self._retry_finished(target.invocation_id, actor=actor)
         await self.persistence.resolve_dead_letter(dead_letter_id, now=utcnow())
         await self._audit(
             "deadletter.retry",
@@ -1997,7 +2058,8 @@ class Scheduler:
 
     async def diagnostics(self) -> dict[str, Any]:
         """Find stalled tasks, expired leases, unpublished outbox records,
-        unhealthy workers and queue backlogs (PRD 14.5).
+        queued tasks without a message, unhealthy workers and queue backlogs
+        (PRD 14.5).
 
         Read-only: diagnostics never mutate state; use the recovery helpers
         for repair.
@@ -2030,6 +2092,7 @@ class Scheduler:
 
         counter = getattr(self.persistence, "count_unsent_outbox", None)
         report["outbox_unpublished"] = await counter() if counter else None
+        report["queued_without_message"] = await self._report_lost_messages()
 
         unhealthy = await self.persistence.find_lost_workers(
             heartbeat_timeout=self.config.worker_heartbeat_timeout, now=now
@@ -2053,6 +2116,32 @@ class Scheduler:
         open_breakers = [name for name, info in breaker_snapshot.items() if info["state"] == "open"]
         report["open_circuit_breakers"] = open_breakers
         return report
+
+    async def _report_lost_messages(self) -> dict[str, Any]:
+        try:
+            lost = await find_lost_messages(self.persistence, self.queue)
+        except Exception as exc:
+            return {"status": "cannot check", "detail": str(exc) or repr(exc), "tasks": []}
+        return {
+            "status": "partly checked" if lost.truncated else "checked",
+            "detail": (
+                f"looked up {lost.checked} queued tasks older than {MIN_AGE_SECONDS:g}s in the "
+                f"outbox and in {type(self.queue).__name__}; tasks without a message were looked "
+                f"up again {SECOND_LOOK_SECONDS:g}s later"
+            ),
+            "queues": lost.queues,
+            "tasks": [
+                {
+                    "invocation_id": invocation.id,
+                    "task_name": invocation.task_name,
+                    "queue": invocation.queue,
+                    "created_at": (
+                        invocation.created_at.isoformat() if invocation.created_at else None
+                    ),
+                }
+                for invocation in lost.invocations
+            ],
+        }
 
     async def get_engine_stats(self) -> dict[str, Any] | None:
         """Scheduler engine counters, skip reasons and tick timing (None if off)."""

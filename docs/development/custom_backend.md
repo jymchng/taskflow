@@ -112,6 +112,14 @@ backend is first-class: implement the protocol, pass the suite, ship it.
   pass the claim. Without the capability they call `acknowledge()` and `reject()`
   without `claim`, and a worker that lost its lease can remove or requeue a
   message its new owner is running.
+- **Message lookup**: declare `message_lookup=True` in `QueueCapabilities` and
+  implement `find_messages(queue, invocation_ids) -> set[str]`, which returns
+  those of the given invocations that have a message in the queue: ready, delayed
+  or in flight. It gets up to 10,000 ids, so read the queue in bulk, not once per
+  id. The persistence side is `find_undispatched()` (see
+  `persistence/protocols.py`). Both are optional: without them, `diagnostics()`
+  reports that it cannot check for lost messages and `retry_task()` refuses
+  queued tasks.
 - **Fencing**: monotonic per-claim counters; persisted across releases of the
   lock/message so tokens never repeat.
 

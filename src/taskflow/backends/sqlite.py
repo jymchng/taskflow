@@ -41,6 +41,7 @@ from taskflow.persistence.models import (
     ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
+    QueuedInvocation,
     ScheduleRecord,
     WorkerRecord,
 )
@@ -466,6 +467,7 @@ class SQLiteQueue:
             purge=True,
             capacity_limits=False,
             fenced_claims=True,
+            message_lookup=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -701,6 +703,19 @@ class SQLiteQueue:
                 in_flight=counts.get("in_flight", 0),
                 paused=queue in self._paused,
             )
+
+        return await self._db.run(_read)
+
+    async def find_messages(self, queue: str, invocation_ids: Sequence[str]) -> set[str]:
+        wanted = json.dumps(list(invocation_ids))
+
+        def _read() -> set[str]:
+            rows = self._db.query(
+                """SELECT DISTINCT invocation_id FROM messages WHERE queue=?
+                   AND invocation_id IN (SELECT value FROM json_each(?))""",
+                (queue, wanted),
+            )
+            return {row["invocation_id"] for row in rows}
 
         return await self._db.run(_read)
 
@@ -1868,6 +1883,39 @@ class SQLitePersistence:
         def _read() -> int:
             rows = self._db.query("SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL")
             return int(rows[0]["n"]) if rows else 0
+
+        return await self._db.run(_read)
+
+    async def find_undispatched(
+        self,
+        *,
+        created_before: datetime,
+        limit: int,
+        invocation_ids: Sequence[str] | None = None,
+    ) -> list[QueuedInvocation]:
+        only = "" if invocation_ids is None else "AND id IN (SELECT value FROM json_each(?))"
+        params: list[Any] = [to_utc(created_before).timestamp()]
+        if invocation_ids is not None:
+            params.append(json.dumps(list(invocation_ids)))
+
+        def _read() -> list[QueuedInvocation]:
+            rows = self._db.query(
+                f"""SELECT id, task_name, queue, attempts, created_at FROM invocations
+                    WHERE status='queued' AND (created_at IS NULL OR created_at <= ?) {only}
+                    AND id NOT IN (SELECT invocation_id FROM outbox WHERE sent_at IS NULL)
+                    ORDER BY created_at, id LIMIT ?""",
+                (*params, limit),
+            )
+            return [
+                QueuedInvocation(
+                    row["id"],
+                    row["task_name"],
+                    row["queue"],
+                    int(row["attempts"]),
+                    from_epoch(row["created_at"]) if row["created_at"] is not None else None,
+                )
+                for row in rows
+            ]
 
         return await self._db.run(_read)
 
