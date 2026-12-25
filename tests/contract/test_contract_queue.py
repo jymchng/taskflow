@@ -21,6 +21,7 @@ from tests.contract.services import (
 )
 
 from taskflow.core.messages import TaskMessage
+from taskflow.exceptions import MessageNotFoundError
 
 QUEUE_BACKENDS = [
     "memory",
@@ -333,3 +334,53 @@ async def test_redis_purge_drops_messages_of_older_versions(queue):
     await _push_like_older_version(queue, make_message("old", priority=6))
     assert await queue.purge("q") == 2
     assert await queue.client.exists(queue.key("q", "q", "ready", "6")) == 0
+
+
+async def _claim_twice(queue):
+    """Two claims of one message: the lease of the first expired."""
+    await queue.enqueue(make_message("m"))
+    stale = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=0.05)
+    await asyncio.sleep(0.1)
+    await queue.recover_expired()
+    current = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=60)
+    assert stale is not None and current is not None
+    return stale, current
+
+
+STALE_REJECTS = [{"requeue": True}, {"requeue": True, "delay": 5.0}, {"requeue": False}]
+
+
+@pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
+async def test_stale_reject_changes_nothing(queue):
+    assert queue.capabilities().fenced_reject
+    stale, current = await _claim_twice(queue)
+    for kwargs in STALE_REJECTS * 2:  # retrying does not help either
+        with pytest.raises(MessageNotFoundError):
+            await queue.reject("m", queue="q", claim=stale, **kwargs)
+        stats = await queue.stats("q")
+        assert (stats.in_flight, stats.ready, stats.delayed) == (1, 0, 0)
+    await queue.renew_lease(current, lease_seconds=60)
+    await queue.acknowledge("m", queue="q")
+
+
+@pytest.mark.parametrize("kwargs", STALE_REJECTS, ids=["requeue", "delay", "drop"])
+@pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
+async def test_current_owner_reject_is_never_refused(queue, kwargs):
+    """Also when the same queue object made both claims."""
+    _stale, current = await _claim_twice(queue)
+    await queue.reject("m", queue="q", claim=current, **kwargs)
+    stats = await queue.stats("q")
+    expected = (0, int(kwargs["requeue"] and "delay" not in kwargs), int("delay" in kwargs))
+    assert (stats.in_flight, stats.ready, stats.delayed) == expected
+    # Settled: the same claim cannot be used again.
+    with pytest.raises(MessageNotFoundError):
+        await queue.reject("m", queue="q", claim=current, **kwargs)
+
+
+@pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
+async def test_reject_without_a_claim_settles_the_message_in_flight(queue):
+    await _claim_twice(queue)
+    await queue.reject("m", queue="q", requeue=True)
+    assert (await queue.stats("q")).ready == 1
+    with pytest.raises(MessageNotFoundError):
+        await queue.reject("m", queue="q", requeue=True)

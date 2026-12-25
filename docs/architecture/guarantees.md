@@ -63,6 +63,8 @@ What fencing does not cover:
 - **Backends without the `fenced_transitions` capability.** The worker logs a
   warning when it is created and compares only the status, so a stale owner can
   still overwrite the new owner's outcome. All built-in backends declare it.
+  Queues have the same split: without `fenced_reject`, a stale owner can requeue
+  the new owner's message.
 - **Rolling upgrades from a version without fencing.** Stored records keep
   their format and need no migration, and claims made by the previous version
   finish or are recovered normally. Workers of the previous version are not

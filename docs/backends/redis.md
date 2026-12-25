@@ -49,9 +49,8 @@ scheduler = Scheduler(
   on an old instance can therefore wait about 11 seconds the first time;
   priority 0 and priorities already indexed are found at once.
 - Delivery counters live in `taskflow:q:{queue}:deliveries` hashes. `reject()`
-  uses them to refuse an owner whose message has been delivered again since. If
-  one `RedisQueue` object claims a message again after losing its lease, its
-  first `reject()` is refused too; the message returns when the lease expires.
+  with `claim=` uses them to refuse an owner whose message has been delivered
+  again since.
 - `taskflow:wf:created` holds the creation time of each workflow, for listing the
   newest first. Workflows started by versions without it are listed last, ordered
   by id. `taskflow:wf:status:{status}` sets are checked against the documents

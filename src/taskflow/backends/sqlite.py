@@ -465,6 +465,7 @@ class SQLiteQueue:
             queue_pause=True,
             purge=True,
             capacity_limits=False,
+            fenced_reject=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -620,7 +621,13 @@ class SQLiteQueue:
         await self._db.run(_write)
 
     async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
     ) -> None:
         def _write() -> None:
             def txn(conn: sqlite3.Connection) -> None:
@@ -629,8 +636,8 @@ class SQLiteQueue:
                     "SELECT * FROM messages WHERE id=? AND queue=? AND state='in_flight'",
                     (message_id, queue),
                 ).fetchone()
-                if row is None:
-                    raise MessageNotFoundError(f"message {message_id} is not in flight")
+                if row is None or (claim is not None and row["lease_token"] != claim.lease.token):
+                    raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
                 if not requeue:
                     conn.execute("DELETE FROM messages WHERE id=?", (message_id,))
                     return

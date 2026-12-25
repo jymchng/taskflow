@@ -491,6 +491,7 @@ class PostgresQueue(_PGBase):
             queue_pause=True,
             purge=True,
             capacity_limits=False,
+            fenced_reject=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -609,27 +610,35 @@ class PostgresQueue(_PGBase):
             raise MessageNotFoundError(f"message {message_id} is not in flight")
 
     async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
     ) -> None:
+        owned = "WHERE id=%s AND queue=%s AND state='in_flight'"
+        owner: tuple[Any, ...] = (message_id, queue)
+        if claim is not None:
+            owned += " AND lease_token=%s"
+            owner = (*owner, claim.lease.token)
         if not requeue:
-            await self._execute(
-                "DELETE FROM tf_messages WHERE id=%s AND queue=%s AND state='in_flight'",
-                (message_id, queue),
-            )
-            return
-        if delay:
-            await self._execute(
-                """UPDATE tf_messages SET state='delayed',
-                   ready_at=(SELECT EXTRACT(EPOCH FROM now())) + %s, lease_token=NULL, lease_expires=NULL
-                   WHERE id=%s AND queue=%s AND state='in_flight'""",
-                (delay, message_id, queue),
+            status = await self._execute(f"DELETE FROM tf_messages {owned}", owner)
+        elif delay:
+            status = await self._execute(
+                f"""UPDATE tf_messages SET state='delayed',
+                    ready_at=(SELECT EXTRACT(EPOCH FROM now())) + %s, lease_token=NULL, lease_expires=NULL
+                    {owned}""",
+                (delay, *owner),
             )
         else:
-            await self._execute(
-                """UPDATE tf_messages SET state='ready', lease_token=NULL, lease_expires=NULL
-                   WHERE id=%s AND queue=%s AND state='in_flight'""",
-                (message_id, queue),
+            status = await self._execute(
+                f"UPDATE tf_messages SET state='ready', lease_token=NULL, lease_expires=NULL {owned}",
+                owner,
             )
+        if _update_count(status) == 0:
+            raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
 
     async def recover_expired(self) -> int:
         status = await self._execute(

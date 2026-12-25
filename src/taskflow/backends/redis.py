@@ -560,9 +560,6 @@ class RedisQueue(_RedisBase):
         self._serializer = JSONSerializer(allow_all=True)
         self._recover_limit = 200
         self._next_priority_scan = 0.0
-        # Deliveries claimed through this object and not yet settled, by message.
-        # 0 marks a refused reject: it matches no delivery, so retries fail too.
-        self._claims: dict[tuple[str, str], list[int]] = {}
 
     def capabilities(self) -> QueueCapabilities:
         return QueueCapabilities(
@@ -580,6 +577,7 @@ class RedisQueue(_RedisBase):
             queue_pause=True,
             purge=True,
             capacity_limits=False,
+            fenced_reject=True,
         )
 
     # -- helpers ----------------------------------------------------------
@@ -715,8 +713,6 @@ class RedisQueue(_RedisBase):
                 # Recovery requeues the same payload, so the counter hash is
                 # authoritative for the delivery count.
                 message.delivery_count = int(result[2])
-                earlier = [d for d in self._claims.get((queue, message.id), ()) if d]
-                self._claims[queue, message.id] = [*earlier, message.delivery_count]
                 lease = LeaseInfo(
                     token=new_token(),
                     expires_at=now + timedelta(seconds=lease_seconds),
@@ -793,7 +789,6 @@ class RedisQueue(_RedisBase):
         removed = await self._remove_from_processing(queue, message_id)
         if not removed:
             raise MessageNotFoundError(f"message {message_id} is not in flight")
-        self._claims.pop((queue, message_id), None)
         await self.client.hdel(self.key("q", queue, "deliveries"), message_id)
 
     async def _remove_from_processing(self, queue: str, message_id: str) -> bool:
@@ -804,15 +799,14 @@ class RedisQueue(_RedisBase):
         return True
 
     async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
     ) -> None:
-        claims = self._claims.get((queue, message_id), [])
-        if len(claims) > 1:
-            # This object lost the lease and later claimed the message again; the
-            # id alone does not say which claim is settled here. Refusing is safe
-            # either way: the lease expires at the latest and redelivers.
-            del claims[0]
-            raise MessageNotFoundError(f"message {message_id} was claimed again; not rejected")
         member = await self._find_member(queue, message_id)
         rejected = 0
         if member is not None:
@@ -832,15 +826,13 @@ class RedisQueue(_RedisBase):
                 self._priorities_key(queue),
                 member,
                 message_id,
-                str(claims[0]) if claims else "",
+                # Every claim counts a new delivery, so the count tells claims apart.
+                str(claim.message.delivery_count) if claim is not None else "",
                 target,
                 value,
             )
-        if rejected:
-            self._claims.pop((queue, message_id), None)
-        else:
-            self._claims[queue, message_id] = [0]
-            raise MessageNotFoundError(f"message {message_id} is not in flight for this owner")
+        if not rejected:
+            raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
 
     async def recover_expired(self) -> int:
         """Recover expired leases on every queue seen by this deployment."""
