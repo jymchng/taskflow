@@ -214,9 +214,16 @@ A run that fails again after a manual retry gets another one. Two exceptions:
   The same holds for a one-off run (`schedule_once`) cancelled as it fires.
   Workers of earlier versions, and backends without the `transition_effects`
   capability, can still undo a cancel at that moment.
-- Running: cooperative — the executor cancels the asyncio task (async kinds)
-  or signals the context (thread/process kinds).
-- Workflows: cancel cancels running steps and marks pending ones cancelled.
+- Running: cooperative, and only in the process that runs the attempt. Its
+  executor cancels the asyncio task (async kinds) or signals the context
+  (thread/process kinds). `cancel()` returns `True` once the attempt was asked
+  to stop; a task that ignores the request can still succeed.
+- Running in another process, or just finishing: not cancelled. `cancel()`
+  returns `False` and changes nothing. There is no message between processes
+  that asks a remote attempt to stop. `taskflow task cancel` always runs in a
+  process of its own, so it cannot stop a running task.
+- Workflows: cancel marks pending steps cancelled. Running steps are cancelled
+  as above, so one that runs in another process runs to its end.
 
 ## Transactional dispatch (outbox)
 

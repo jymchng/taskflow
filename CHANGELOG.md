@@ -73,6 +73,11 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis: queue counts (`taskflow queue inspect`, `queue_depth` in the console) are
   read as one snapshot. A message on its way back from an expired lease could be in
   none of them, so a queue that held work looked empty, for example to an autoscaler.
+- Cancelling a running task reports what happened. `cancel()`, `taskflow task
+  cancel` and `DELETE /api/submissions/{id}` reported success for a task that
+  runs in another process or was just finishing, although nothing stopped it.
+  They now report that it was not cancelled, and why. `cancel()` also reaches a
+  running task on its sixth or later attempt.
 - Resuming a schedule no longer skips its next run: each pause and resume of a
   daily 09:00 schedule moved it one more day ahead. The same happened on
   `reschedule()`, where a new trigger also started only after the next run of the

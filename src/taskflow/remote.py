@@ -221,7 +221,12 @@ class RemoteClient:
         ]
 
     def cancel(self, submission_id: str) -> Submission:
-        """Cancel a pending submission; returns its updated state."""
+        """Cancel a pending submission; returns its updated state.
+
+        A submission running in the service's own process is only asked to stop,
+        so it may still be ``running`` in the returned state. One that runs in
+        another worker process is refused with ``not_cancellable``.
+        """
         data = self._request("DELETE", f"/submissions/{submission_id}")
         return Submission.from_dict(data if isinstance(data, Mapping) else {})
 

@@ -148,8 +148,10 @@ serializer leaves no such form, `result` is `null` and `error` is
 ### `DELETE /api/submissions/{id}`
 
 Cancels a submission that has not started (`pending`/`scheduled`/`queued`/
-`retrying`). Returns the updated object with `status: "cancelled"`. Once the
-invocation is running it is a cooperative cancel; terminal invocations return
+`retrying`). Returns the updated object with `status: "cancelled"`. A submission
+running in the service's own process is asked to stop, and the returned status
+may still be `running`: poll it to see how it ends. One that runs in another
+worker process cannot be stopped from here. It and finished submissions return
 `409 not_cancellable`.
 
 ### `GET /api/submissions?status=&task=&limit=&offset=`
@@ -220,10 +222,10 @@ taskflow remote cancel inv_123 --url http://127.0.0.1:8000
 
 `--url` and `--token` default to `TASKFLOW_REMOTE_URL` and
 `TASKFLOW_REMOTE_TOKEN`. The global `--json` flag prints machine-readable
-output for every remote command. `remote cancel` prints the updated submission. A
-running submission is cancelled cooperatively, so its status may still be
-`running`. A finished one is not cancellable: the command exits `1` with the
-service hint. Usage errors exit `2`.
+output for every remote command. `remote cancel` prints the updated submission,
+whose status may still be `running` when it was only asked to stop. It exits `1`
+with the service hint when the submission is no longer cancellable (finished, or
+running in another process than the service). Usage errors exit `2`.
 
 ## Topologies
 
