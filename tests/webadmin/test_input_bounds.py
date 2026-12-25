@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -131,14 +132,34 @@ def test_run_at_out_of_range(client: TestClient, run_at: str) -> None:
 @pytest.mark.parametrize("fixed_rate", [True, False])
 def test_interval_after_a_far_future_fire_is_rejected(client: TestClient, fixed_rate: bool) -> None:
     """Both values are in range, but the next fire would be past year 9999."""
-    created = _create(client, '{"kind": "once", "run_at": "9999-12-31T00:00:00Z"}')
+    created = _create(client, _interval())
     assert created.status_code == 201, created.text
-    path = f"/api/schedules/{created.json()['id']}"
+    schedule_id = created.json()["id"]
+    persistence = client.app.state.service.scheduler.persistence
+
+    async def start_far_ahead() -> None:
+        record = await persistence.get_schedule(schedule_id)
+        record.start_at = datetime(9999, 1, 1, tzinfo=UTC)
+        await persistence.save_schedule(record)
+
+    client.portal.call(start_far_ahead)
+    path = f"/api/schedules/{schedule_id}"
     trigger = _interval(str(MAX_DURATION), fixed_rate=fixed_rate)
     response = _send(client, "PATCH", path, f'{{"trigger": {trigger}}}')
     assert response.status_code == 422, response.text
     assert response.json()["error"]["code"] == "invalid_trigger"
-    assert client.get(path).json()["trigger"]["kind"] == "once"
+    assert client.get(path).json()["trigger"]["seconds"] == 3600
+
+
+@pytest.mark.parametrize("fixed_rate", [True, False])
+def test_interval_replaces_a_far_future_one_off(client: TestClient, fixed_rate: bool) -> None:
+    """The interval counts from now, not from the run it replaces."""
+    created = _create(client, '{"kind": "once", "run_at": "9999-12-31T00:00:00Z"}')
+    path = f"/api/schedules/{created.json()['id']}"
+    trigger = _interval(str(MAX_DURATION), fixed_rate=fixed_rate)
+    response = _send(client, "PATCH", path, f'{{"trigger": {trigger}}}')
+    assert response.status_code == 200, response.text
+    assert response.json()["next_fire_at"] < "9999"
 
 
 @pytest.mark.parametrize("timezone", ["Europe", "a" * 5000, "Not/AZone"])
