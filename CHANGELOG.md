@@ -185,6 +185,10 @@ versions follow [Semantic Versioning](https://semver.org).
   `web/docs/focus.md`). Browser Back and Forward ask before they discard
   unsaved edits. A submission cancelled before it started reads "Never
   started", not "Not finished".
+- Web console: when the API refuses to create or edit a schedule or to submit a
+  task, the error scrolls into view and gets keyboard focus. It appeared above
+  the form, often off screen. Its "Open Settings" link is readable in the light
+  theme.
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the
