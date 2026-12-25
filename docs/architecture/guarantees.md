@@ -19,6 +19,7 @@ Crash windows and their consequences:
 | Crash between | Consequence | Recovery |
 |---|---|---|
 | claim and record-CAS | message stays in-flight | queue lease expiry → redelivery |
+| start and finish of the task body | record stays RUNNING, message in-flight | message is redelivered but deferred until recovery returns the record to QUEUED, then claimed and executed again |
 | record-CAS and result persist | result missing, record terminal | redelivery claim finds terminal record → acked without executing |
 | result persist and ack | result persisted, message redelivered | same as above; no re-execution |
 
@@ -63,6 +64,25 @@ B's result is authoritative.
 Redelivery of a message whose invocation is already terminal is detected by
 the claim CAS (status no longer in `{QUEUED, CLAIMED}`) and acked without
 executing. Verified by `test_duplicate_delivery_is_executed_once`.
+
+A message whose invocation is still `RUNNING` is **never acked and never used
+to take the invocation over**. The worker cannot tell a crashed owner from a
+live one, so it returns the message to the queue with a delay (half its
+`lease_seconds`, at most 5 seconds) and counts it as `deferred`. Two things
+move a record from `RUNNING` back to `QUEUED`, each atomically: recovery, once
+the attempt's recorded lease has expired, and a draining worker handing back
+its own task. After a crash the task therefore restarts within about the
+remaining lease plus one recovery interval plus one deferral delay. Verified on
+memory and SQLite by `tests/reliability/test_running_redelivery.py`.
+
+## Draining
+
+An attempt that outlives `drain_grace` is cancelled, and the worker waits up to
+5 seconds for it to unwind. It then returns the record to `QUEUED`, marks the
+attempt `ABANDONED` and requeues the message, in that order, so another worker
+can start the task immediately. Async code that suppresses cancellation for
+longer, and thread or process code (which cannot be terminated), may still be
+running when the task starts elsewhere.
 
 ## Concurrent scheduling
 

@@ -492,6 +492,7 @@ class SchedulerEngine:
             policy=policy,
             catchup_limit=self._catchup_limit,
             anchor=anchor_utc,
+            first_due=schedule.next_run_at,
         )
         claimed_revision = schedule.revision
 
@@ -534,6 +535,13 @@ class SchedulerEngine:
         pre_created_id = (schedule.options or {}).get("invocation_id")
         if pre_created_id:
             existing_invocation = await self._persistence.get_invocation(pre_created_id)
+            if existing_invocation is not None and existing_invocation.status not in (
+                TaskState.SCHEDULED,
+                TaskState.QUEUED,
+            ):
+                # Already picked up or cancelled (e.g. the engine crashed after
+                # dispatching and the schedule was re-claimed): never restart it.
+                fires = []
         for fire_time in fires:
             invocation, message = await self._build_fire(schedule, fire_time, existing_invocation)
             await self._submit(invocation, message)
@@ -590,6 +598,16 @@ class SchedulerEngine:
             self._due_advance(
                 schedule.id, next_run, completed=status is ScheduleStatus.COMPLETED
             )
+            if (
+                status is ScheduleStatus.COMPLETED
+                and not fires
+                and existing_invocation is not None
+                and existing_invocation.status is TaskState.SCHEDULED
+                and self._cancel is not None
+            ):
+                # The misfire policy dropped the only fire: settle the
+                # pre-created invocation so its handle does not wait forever.
+                await self._cancel(existing_invocation.id)
         if decision.skipped_count:
             self.misfires += decision.skipped_count
             self.skipped_by_reason[f"misfire:{policy.value}"] += decision.skipped_count

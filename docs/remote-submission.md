@@ -134,9 +134,15 @@ Response `201` (or `200` on an idempotent replay):
 Returns the same object enriched as the invocation progresses. `status` is
 taskflow's invocation state (`pending`, `scheduled`, `queued`, `claimed`,
 `running`, `retrying`, `succeeded`, `failed`, `cancelled`, `timed_out`).
-`result` is the decoded return value for successful runs (JSON-serializable
-values only); for failures `result` is `null` and `error` carries the
-exception message. `started_at` / `finished_at` are filled in by the worker.
+`result` is the decoded return value for successful runs; for failures
+`result` is `null` and `error` carries the exception message. `started_at` /
+`finished_at` are filled in by the worker.
+
+A return value that JSON cannot represent, such as bytes that are not valid
+UTF-8, is returned whole in the tagged form taskflow stores it in: `b"\xff\x00"`
+becomes `{"__tf": "bytes", "v": "/wA="}` (base64). If a custom result
+serializer leaves no such form, `result` is `null` and `error` is
+`result cannot be represented as JSON`, while `status` stays `succeeded`.
 
 ### `DELETE /api/submissions/{id}`
 

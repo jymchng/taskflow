@@ -8,11 +8,18 @@ export type IntervalUnit = "seconds" | "minutes" | "hours";
 /**
  * Editor-local trigger state. Unlike `Trigger` it keeps the interval amount as
  * the string the user typed (so an empty field stays empty) and a once time as
- * a `datetime-local` value in the browser's timezone.
+ * a `datetime-local` value in the browser's timezone. `fixedRate` has no control
+ * in the editor; it carries an existing schedule's mode through an edit, because
+ * the API reads a missing `fixed_rate` as true.
  */
 export type TriggerDraft =
   | { kind: "cron"; expr: string; timezone: string }
-  | { kind: "interval"; amount: string; unit: IntervalUnit }
+  | {
+      kind: "interval";
+      amount: string;
+      unit: IntervalUnit;
+      fixedRate?: boolean;
+    }
   | { kind: "once"; runAt: string };
 
 export interface TriggerErrors {
@@ -307,14 +314,29 @@ export function draftFromTrigger(trigger?: Trigger | null): TriggerDraft {
     };
   }
   if (trigger.kind === "interval") {
-    const seconds = trigger.seconds;
+    const { seconds, fixed_rate: fixedRate } = trigger;
     if (seconds % 3600 === 0) {
-      return { kind: "interval", amount: String(seconds / 3600), unit: "hours" };
+      return {
+        kind: "interval",
+        amount: String(seconds / 3600),
+        unit: "hours",
+        fixedRate,
+      };
     }
     if (seconds % 60 === 0) {
-      return { kind: "interval", amount: String(seconds / 60), unit: "minutes" };
+      return {
+        kind: "interval",
+        amount: String(seconds / 60),
+        unit: "minutes",
+        fixedRate,
+      };
     }
-    return { kind: "interval", amount: String(seconds), unit: "seconds" };
+    return {
+      kind: "interval",
+      amount: String(seconds),
+      unit: "seconds",
+      fixedRate,
+    };
   }
   if (trigger.kind === "once") {
     return { kind: "once", runAt: toDateTimeLocal(trigger.run_at) };
@@ -346,7 +368,9 @@ export function draftToTrigger(draft: TriggerDraft): TriggerResult {
       return { errors: { interval: "Enter a duration greater than zero." } };
     }
     const seconds = Math.round(amount * UNIT_SECONDS[draft.unit] * 1000) / 1000;
-    return { trigger: { kind: "interval", seconds }, errors: {} };
+    const trigger: Trigger = { kind: "interval", seconds };
+    if (draft.fixedRate !== undefined) trigger.fixed_rate = draft.fixedRate;
+    return { trigger, errors: {} };
   }
 
   if (!draft.runAt) {

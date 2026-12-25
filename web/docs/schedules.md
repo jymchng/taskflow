@@ -43,7 +43,9 @@ web/src/features/schedules/
 - `POST /api/schedules/{id}/pause|resume|run-now`
 - `GET /api/tasks`, `GET /api/runs?schedule_id=&limit=`, `GET /api/stats`
 - Trigger shapes: `{kind:"cron", expr, timezone}`,
-  `{kind:"interval", seconds}`, `{kind:"once", run_at}`
+  `{kind:"interval", seconds, fixed_rate?}`, `{kind:"once", run_at}`. The API
+  reads a missing `fixed_rate` as `true`, so an edit sends back the schedule's
+  own value.
 - Errors: `{"error": {"code", "message", "hint"?}}` (normalized by
   `lib/api.ts`).
 
@@ -127,6 +129,8 @@ There is no local test runner for this slice. `npm run typecheck` and
 
 ## Known gaps
 
+- The trigger builder shows no control for an interval's `fixed_rate`: new
+  schedules use the API default (fixed rate) and edits keep the current mode.
 - `PATCH /api/schedules/{id}` accepts trigger, queue, description and enabled
   only - task, args and kwargs are fixed at creation. The detail editor does
   not offer them.

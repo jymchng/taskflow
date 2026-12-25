@@ -43,6 +43,22 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Web console: an open dialog no longer moves keyboard focus when the page
+  behind it re-renders, for example on each poll of a running submission.
+- CLI with `backend = "sqlite"`: worker retries, `task retry`,
+  `dead-letter retry` and schedule fires are dispatched to the configured
+  database. They went to a discarded in-memory queue, which left invocations
+  `queued` forever. `queue_limits`, `global_concurrency` and
+  `rate_wait_timeout` from the config file now also apply there.
+- Redis persistence: paused, disabled, completed or leased schedules no longer
+  starve due ones. The due set now holds active schedules only and each claim
+  call examines a bounded number of entries; sets filled by earlier versions
+  drain by themselves.
+- Tasks running when their worker crashed, or that outlived `drain_grace`, are
+  no longer lost. A redelivered message whose invocation is still `RUNNING` is
+  deferred instead of acked (new `deferred` worker counter), and a draining
+  worker cancels the attempt and returns the invocation to `QUEUED` before
+  requeueing its message. See `docs/architecture/guarantees.md`.
 - PostgreSQL backend parity found by running the contract suites against a
   live server: rows are now mapped to dictionaries consistently, delayed
   messages become claimable when due, the transactional outbox insert matches
@@ -50,6 +66,23 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
+- Web console: editing the interval of a fixed-delay schedule
+  (`fixed_rate: false`) keeps it fixed-delay instead of silently switching it
+  to fixed rate.
+- Scheduler: the first fire of a schedule is no longer lost when the engine
+  reaches it late (after a restart or a slow tick). It now follows the
+  schedule's misfire policy for one-shot, cron, calendar and interval
+  schedules. A one-shot dropped by `skip` has its invocation cancelled, and a
+  one-shot whose invocation was already started or cancelled is not
+  dispatched again.
+- Web console API: a task result that JSON cannot represent (non-UTF-8 bytes,
+  for example) no longer makes `GET /api/submissions` and
+  `GET /api/submissions/{id}` return 500. The result is returned in its stored
+  tagged form; see `docs/remote-submission.md`.
+- SQLite and PostgreSQL sliding-window rate limits are isolated per key: a short
+  window on one task no longer erases the history of others, and cleanup keeps
+  events that are still inside a window longer than an hour. SQLite databases
+  migrate to schema version 3 on connect (additive).
 
 ### Performance
 
