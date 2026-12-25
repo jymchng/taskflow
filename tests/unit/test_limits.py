@@ -40,10 +40,42 @@ async def test_local_task_slot_concurrency():
     await limiter.release_task_slot(definition, "e3")
 
 
+async def test_slots_work_on_a_backend_without_the_newer_lease_set_calls():
+    class Older:
+        def __init__(self):
+            self._backend = MemoryCoordination()
+
+        def __getattr__(self, name):
+            if name in ("lease_set_try_add", "lease_set_renew"):
+                raise AttributeError(name)
+            return getattr(self._backend, name)
+
+    limits = LimitsEnforcer(
+        coordination=Older(), distributed=True, global_limit=2, poll_interval=0.01
+    )
+    running = peak = 0
+
+    async def attempt(execution_id):
+        nonlocal running, peak
+        await limits.acquire_global_slot(execution_id)
+        running += 1
+        peak = max(peak, running)
+        await limits.renew_slots()
+        await asyncio.sleep(0.01)
+        running -= 1
+        await limits.release_global_slot(execution_id)
+
+    await asyncio.wait_for(asyncio.gather(*(attempt(f"e{i}") for i in range(6))), timeout=30)
+    assert 1 <= peak <= 2
+
+
 async def test_fixed_window_rate_limit():
-    coordination = MemoryCoordination()
-    now = datetime.now(tz=UTC)
-    _ = now
+    # Windows start at multiples of 60 s: a real clock can enter the next one.
+    class _FixedClock(MemoryCoordination):
+        async def now(self):
+            return datetime(2026, 1, 1, 12, 0, 59, 999999, tzinfo=UTC)
+
+    coordination = _FixedClock()
     limit = LimitsEnforcer(coordination=coordination, rate_wait_timeout=0.15)
     spec = RateLimitSpec(limit=3, window=60.0, algorithm="fixed_window")
     definition = _definition(rate_limit=spec)

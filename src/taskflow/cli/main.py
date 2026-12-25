@@ -34,10 +34,14 @@ from taskflow.exceptions import (
     BackendUnavailableError,
     ConfigurationError,
     NotFoundError,
+    TaskNotFoundError,
     UnsupportedCapabilityError,
 )
 
 __all__ = ["main"]
+
+# The program ended while task code was still running.
+EXIT_CUT_OFF = 3
 
 #: Minimum interpreter supported by the package (see ``requires-python``).
 _REQUIRED_PYTHON = (3, 12)
@@ -108,7 +112,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", "-c", help="path to taskflow.toml/json config", default=None)
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
+    # SUPPRESS keeps the value of the global option when it is not repeated here.
+    common.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="emit machine-readable JSON output",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # worker
@@ -131,14 +141,14 @@ def _build_parser() -> argparse.ArgumentParser:
     web_serve = web_sub.add_parser("serve", help="serve the web console (requires the web extra)")
     web_serve.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="bind host (default: 127.0.0.1; TASKFLOW_WEBADMIN_HOST configures the app)",
+        default=None,
+        help="bind host (default: TASKFLOW_WEBADMIN_HOST, then 127.0.0.1)",
     )
     web_serve.add_argument(
         "--port",
         type=int,
-        default=8000,
-        help="bind port (default: 8000; TASKFLOW_WEBADMIN_PORT configures the app)",
+        default=None,
+        help="bind port (default: TASKFLOW_WEBADMIN_PORT, then 8000)",
     )
     # SUPPRESS keeps the global --config value when this local alias is not used.
     web_serve.add_argument(
@@ -210,6 +220,7 @@ def _build_parser() -> argparse.ArgumentParser:
     workflow_cancel.add_argument("workflow_id")
     workflow_retry = workflow_sub.add_parser("retry", help="retry failed workflow nodes")
     workflow_retry.add_argument("workflow_id")
+    workflow_retry.add_argument("--app", help="module that defines the workflow's tasks", default=None)
 
     # dead-letter
     dlq_parser = sub.add_parser("dead-letter", help="dead letter operations")
@@ -230,10 +241,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # diagnose / audit / events / config
     sub.add_parser("diagnose", help="find stalled tasks, expired leases, unpublished outbox, backlogs", parents=[common])
-    sub.add_parser(
+    doctor_parser = sub.add_parser(
         "doctor",
         help="check the local install: Python, taskflow, optional integrations and config",
         parents=[common],
+    )
+    doctor_parser.add_argument(
+        "--config", default=argparse.SUPPRESS, help="path to taskflow.toml/json config"
     )
     audit_parser = sub.add_parser("audit", help="audit log operations")
     audit_sub = audit_parser.add_subparsers(dest="action", required=True)
@@ -249,6 +263,7 @@ def _build_parser() -> argparse.ArgumentParser:
     events_replay = events_sub.add_parser("replay", help="replay persisted events", parents=[common])
     events_replay.add_argument("--type", default=None)
     events_replay.add_argument("--dry-run", action="store_true")
+    events_replay.add_argument("--app", help="module with the event handlers to call", default=None)
     notify_parser = sub.add_parser("notify", help="notification operations")
     notify_sub = notify_parser.add_subparsers(dest="action", required=True)
     notify_test = notify_sub.add_parser(
@@ -598,6 +613,41 @@ async def _build_scheduler(loaded: _CliConfig) -> Any:
     )
 
 
+async def _finish_process(args: argparse.Namespace, scheduler: Any) -> int:
+    """Exit code after *scheduler* has stopped; may end the process at once.
+
+    Python cannot stop a thread, and waits for it at exit. Task code that is
+    still running would therefore keep the drained process alive. The process
+    is ended only when it is the ``taskflow`` program itself.
+    """
+    if not getattr(args, "own_process", False):
+        return 0
+    import asyncio
+    import logging
+    import threading
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # "did not finish joining"
+        await asyncio.get_running_loop().shutdown_default_executor(  # type: ignore[call-arg]
+            timeout=1.0
+        )
+    # Idle threads of the loop's pool have ended by now.
+    busy = sum(thread.name.startswith("asyncio_") for thread in threading.enumerate())
+    running = busy + scheduler.executor.active_count
+    if not running:
+        return 0
+    print(
+        f"warning: stopped, but the code of {running} task(s) was still running and was cut off; "
+        "unfinished tasks were requeued",
+        file=sys.stderr,
+    )
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(EXIT_CUT_OFF)
+
+
 async def _run_command(args: argparse.Namespace) -> int:
     if args.command == "version":
         if getattr(args, "json", False):
@@ -645,7 +695,7 @@ async def _run_command(args: argparse.Namespace) -> int:
             await worker.run()
         finally:
             await scheduler.stop()
-        return 0
+        return await _finish_process(args, scheduler)
 
     if args.command == "scheduler" and args.action == "start":
         loaded = _load_config(args.config)
@@ -663,7 +713,7 @@ async def _run_command(args: argparse.Namespace) -> int:
         print(f"scheduler {scheduler.scheduler_id} running; press Ctrl+C to stop")
         await stop.wait()
         await scheduler.stop(grace=10.0)
-        return 0
+        return await _finish_process(args, scheduler)
 
     scheduler = await _build_scheduler(_load_config(args.config))
     app = _import_app(getattr(args, "app", None))
@@ -737,16 +787,22 @@ def _run_web(args: argparse.Namespace) -> int:
         import uvicorn
 
         import taskflow.webadmin  # noqa: F401  (fail early when fastapi is missing)
+        from taskflow.webadmin.settings import Settings
     except ImportError:
         return _fail(
             "the web console requires the 'web' extra",
             hint="pip install 'aiotaskflow[web]'",
         )
+    from taskflow.webadmin.auth import warn_if_open
+
+    settings = Settings.from_env()
+    host = settings.host if args.host is None else args.host
+    warn_if_open(host, settings.api_token)
     uvicorn.run(
         "taskflow.webadmin:create_app",
         factory=True,
-        host=args.host,
-        port=args.port,
+        host=host,
+        port=settings.port if args.port is None else args.port,
     )
     return 0
 
@@ -989,7 +1045,13 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
             _emit(args, {"workflow": args.workflow_id, "cancelled": ok})
             return 0 if ok else 1
         if args.action == "retry":
-            ok = await scheduler.retry_workflow(args.workflow_id)
+            try:
+                ok = await scheduler.retry_workflow(args.workflow_id)
+            except TaskNotFoundError as exc:
+                return _fail(
+                    f"{exc}; the workflow was not changed",
+                    hint="name the module that defines its tasks with --app",
+                )
             _emit(args, {"workflow": args.workflow_id, "retried": ok})
             return 0 if ok else 1
 
@@ -1161,12 +1223,18 @@ def _print_workflow_graph(graph: dict[str, Any]) -> None:
             print(f"      ^-- depends on {dep}")
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point."""
+def console_main() -> None:
+    """The ``taskflow`` program. Unlike :func:`main`, it owns the process."""
+    sys.exit(main(own_process=True))
+
+
+def main(argv: list[str] | None = None, *, own_process: bool = False) -> int:
+    """Run one CLI command and return its exit code."""
     import asyncio
 
     parser = _build_parser()
     args = parser.parse_args(argv)
+    args.own_process = own_process
     try:
         if args.command == "web":
             return _run_web(args)  # uvicorn runs its own event loop
@@ -1183,4 +1251,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover
-    sys.exit(main())
+    console_main()

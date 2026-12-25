@@ -24,6 +24,7 @@ import { SubmissionStatusBadge } from "@/features/submissions/SubmissionStatusBa
 import { useSubmitTask } from "@/features/submissions/useSubmissionMutations";
 import { normalizeError } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
+import { useKeepDraft, useKeptDraft } from "@/lib/kept-draft";
 import { useTasks } from "@/lib/queries";
 import type { Submission, SubmissionCreate } from "@/types/api";
 
@@ -41,6 +42,16 @@ export interface SubmissionFormProps {
   onView?: (id: string) => void;
 }
 
+const EMPTY_FORM = {
+  taskName: "",
+  argsText: "[]",
+  kwargsText: "{}",
+  queue: "",
+  priority: "",
+  delay: "",
+  idempotencyKey: "",
+};
+
 /**
  * Submit form for remote task execution. The task picker comes from
  * `GET /api/tasks`; args/kwargs are validated as JSON before the request so a
@@ -50,13 +61,23 @@ export function SubmissionForm({ onView }: SubmissionFormProps) {
   const tasksQuery = useTasks();
   const tasks = tasksQuery.data ?? [];
 
-  const [taskName, setTaskName] = useState("");
-  const [argsText, setArgsText] = useState("[]");
-  const [kwargsText, setKwargsText] = useState("{}");
-  const [queue, setQueue] = useState("");
-  const [priority, setPriority] = useState("");
-  const [delay, setDelay] = useState("");
-  const [idempotencyKey, setIdempotencyKey] = useState("");
+  const start = useKeptDraft<typeof EMPTY_FORM>("submission") ?? EMPTY_FORM;
+  const [taskName, setTaskName] = useState(start.taskName);
+  const [argsText, setArgsText] = useState(start.argsText);
+  const [kwargsText, setKwargsText] = useState(start.kwargsText);
+  const [queue, setQueue] = useState(start.queue);
+  const [priority, setPriority] = useState(start.priority);
+  const [delay, setDelay] = useState(start.delay);
+  const [idempotencyKey, setIdempotencyKey] = useState(start.idempotencyKey);
+  useKeepDraft("submission", {
+    taskName,
+    argsText,
+    kwargsText,
+    queue,
+    priority,
+    delay,
+    idempotencyKey,
+  });
   const [errors, setErrors] = useState<FormErrors>({});
   const [created, setCreated] = useState<Submission | null>(null);
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import importlib
 import json
@@ -37,6 +38,44 @@ def test_version_command_json(capsys):
     assert payload["name"] == "taskflow"
     assert payload["version"] == __version__
     assert "python" in payload
+
+
+def _leaf_commands(parser, path=()):
+    """Every complete command of the CLI with the arguments it requires."""
+    groups = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    if not groups:
+        required = []
+        for action in parser._actions:
+            if action.required:
+                required += [*action.option_strings[:1], (action.choices or ["x"])[0]]
+        yield [*path, *required]
+    for group in groups:
+        for name, sub in group.choices.items():
+            yield from _leaf_commands(sub, (*path, name))
+
+
+@pytest.mark.parametrize("command", list(_leaf_commands(cli_module._build_parser())), ids=" ".join)
+def test_json_and_config_before_the_subcommand_reach_it(command):
+    args = cli_module._build_parser().parse_args(["--json", "--config", "a.toml", *command])
+    assert args.json is True
+    assert args.config == "a.toml"
+    args = cli_module._build_parser().parse_args(command)
+    assert args.json is False
+    assert args.config is None
+
+
+def test_json_before_the_subcommand_prints_json(capsys):
+    code, out, _ = _run(capsys, "--json", "version")
+    assert code == 0
+    assert json.loads(out)["version"] == __version__
+
+
+def test_doctor_accepts_config_after_the_subcommand(capsys, tmp_path):
+    config = tmp_path / "taskflow.toml"
+    config.write_text("[taskflow]\nno_such_key = 1\n", encoding="utf-8")
+    code, out, _ = _run(capsys, "doctor", "--config", str(config), "--json")
+    assert code == 1
+    assert "no_such_key" in json.dumps(json.loads(out)["checks"]["config"])
 
 
 def test_version_flag(capsys):
@@ -178,8 +217,8 @@ def test_web_serve_parser_wiring():
     args = parser.parse_args(["web", "serve"])
     assert args.command == "web"
     assert args.action == "serve"
-    assert args.host == "127.0.0.1"
-    assert args.port == 8000
+    assert args.host is None  # decided by the environment, then the defaults
+    assert args.port is None
     assert args.config is None
 
 
@@ -296,3 +335,41 @@ def test_shipped_configs_are_accepted(capsys, path):
     code, out, _ = _run(capsys, "--config", str(config), "doctor", "--json")
     assert code == 0
     assert json.loads(out)["checks"]["config"]["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("env", "argv", "expected"),
+    [
+        ({}, [], ("127.0.0.1", 8000)),
+        ({"HOST": "0.0.0.0", "PORT": "9100"}, [], ("0.0.0.0", 9100)),
+        ({"HOST": "0.0.0.0", "PORT": "9100"}, ["--port", "9200"], ("0.0.0.0", 9200)),
+        ({"HOST": "0.0.0.0", "PORT": "9100"}, ["--host", "::1", "--port", "0"], ("::1", 0)),
+    ],
+)
+def test_web_serve_address_is_flag_then_environment_then_default(
+    capsys, monkeypatch, env, argv, expected
+):
+    import uvicorn
+
+    calls = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.update(kwargs))
+    for name in ("HOST", "PORT"):
+        monkeypatch.delenv(f"TASKFLOW_WEBADMIN_{name}", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(f"TASKFLOW_WEBADMIN_{name}", value)
+
+    code, _, err = _run(capsys, "web", "serve", *argv)
+
+    assert (code, err) == (0, "")
+    assert (calls["host"], calls["port"]) == expected
+
+
+def test_web_serve_reports_an_invalid_port_variable(capsys, monkeypatch):
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: None)
+    monkeypatch.setenv("TASKFLOW_WEBADMIN_PORT", "http")
+    code, _, err = _run(capsys, "web", "serve")
+    assert code == 1
+    assert err.startswith("error:")
+    assert "TASKFLOW_WEBADMIN_PORT" in err

@@ -14,6 +14,8 @@ import { RunErrorCard } from "@/features/runs/components/RunErrorCard";
 import { Timestamp } from "@/features/runs/components/Timestamp";
 import { useNow } from "@/features/runs/hooks/use-now";
 import {
+  cancelledBeforeStart,
+  finishedFallback,
   isSubmissionActive,
   isSubmissionCancellable,
   submissionDurationLabel,
@@ -172,7 +174,7 @@ export function SubmissionDetailDialog({
               <Timestamp
                 value={submission.finished_at}
                 now={now}
-                fallback={active ? "In progress" : "Not finished"}
+                fallback={active ? "In progress" : finishedFallback(submission)}
               />
             </Meta>
             <Meta label="Duration">
@@ -209,8 +211,11 @@ export function SubmissionDetailDialog({
             !submission.error &&
             !active && (
               <p className="text-sm text-muted">
-                No result was recorded · finished{" "}
-                {formatDateTime(submission.finished_at)}.
+                {cancelledBeforeStart(submission)
+                  ? "Cancelled before it started, so there is no result."
+                  : submission.finished_at
+                    ? `No result was recorded · finished ${formatDateTime(submission.finished_at)}.`
+                    : "No result was recorded."}
               </p>
             )
           )}

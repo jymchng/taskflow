@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import sqlite3
 import sys
 import time
@@ -17,6 +18,7 @@ import pytest
 from taskflow.backends import sqlite as sqlite_backend
 from taskflow.config.settings import SchedulerConfig
 from taskflow.scheduler.scheduler import Scheduler
+from taskflow.workflow import Step, Workflow
 
 # Import the modules themselves: ``taskflow.cli`` and ``taskflow.worker`` re-export functions.
 cli_module = importlib.import_module("taskflow.cli.main")
@@ -25,8 +27,14 @@ shutdown_module = importlib.import_module("taskflow.worker.shutdown")
 APP_MODULE = "cli_sqlite_dispatch_app"
 APP_SOURCE = """
 from taskflow import task
+from taskflow.app_events import event_handler
 
 calls = []
+
+
+@event_handler("order.placed")
+async def on_order(event):
+    calls.append(event.payload)
 
 
 @task(name="flaky", retries=2, retry_delay=0.01)
@@ -69,6 +77,14 @@ class CliEnv:
         with closing(sqlite3.connect(self.database)) as conn:
             row = conn.execute(sql).fetchone()
         return row[0] if row else None
+
+    def workflow(self, workflow_id: str) -> dict[str, Any]:
+        with closing(sqlite3.connect(self.database)) as conn:
+            row = conn.execute(
+                "SELECT document_json FROM workflows WHERE id = ?", (workflow_id,)
+            ).fetchone()
+        document: dict[str, Any] = json.loads(row[0])
+        return document
 
     async def run_until(self, condition: Callable[[], bool], *argv: str) -> bool:
         """Run a long-lived command until *condition* holds, then stop it gracefully."""
@@ -153,6 +169,66 @@ async def test_manual_retry_is_executed_by_a_later_worker(
     assert cli_env.scalar("SELECT count(*) FROM messages") == 1
 
     assert await cli_env.run_worker_until_status("succeeded")
+
+
+async def _fail_a_workflow(cli_env: CliEnv) -> str:
+    """Run a one-step workflow whose task fails the first time; return its id."""
+
+    async def start(scheduler: Scheduler) -> str:
+        return (await scheduler.run_workflow(Workflow(steps=[Step(task="fails_once")]))).id
+
+    workflow_id = await cli_env.with_library_scheduler(start)
+    assert await cli_env.run_until(
+        lambda: cli_env.workflow(workflow_id)["status"] == "failed",
+        "worker",
+        "start",
+        "--app",
+        APP_MODULE,
+    )
+    return workflow_id
+
+
+async def test_workflow_retry_with_app_is_executed_by_a_later_worker(cli_env: CliEnv) -> None:
+    workflow_id = await _fail_a_workflow(cli_env)
+
+    assert await cli_env.run("workflow", "retry", workflow_id, "--app", APP_MODULE) == 0
+    assert cli_env.scalar("SELECT count(*) FROM invocations WHERE status = 'queued'") == 1
+
+    assert await cli_env.run_until(
+        lambda: cli_env.workflow(workflow_id)["status"] == "completed",
+        "worker",
+        "start",
+        "--app",
+        APP_MODULE,
+    )
+
+
+async def test_workflow_retry_without_its_tasks_changes_nothing(
+    cli_env: CliEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workflow_id = await _fail_a_workflow(cli_env)
+    before = cli_env.workflow(workflow_id)
+    capsys.readouterr()
+
+    assert await cli_env.run("workflow", "retry", workflow_id) == 1
+
+    assert cli_env.workflow(workflow_id) == before
+    err = capsys.readouterr().err
+    assert "'fails_once' is not registered" in err
+    assert "--app" in err
+
+
+async def test_events_replay_reaches_the_handlers_of_the_app(
+    cli_env: CliEnv, capsys: pytest.CaptureFixture[str]
+) -> None:
+    await cli_env.with_library_scheduler(lambda s: s.emit_event("order.placed", {"id": 7}))
+    sys.modules[APP_MODULE].calls.clear()
+    capsys.readouterr()
+
+    assert await cli_env.run("events", "replay", "--app", APP_MODULE, "--json") == 0
+
+    assert json.loads(capsys.readouterr().out)["delivered"] == 1
+    assert sys.modules[APP_MODULE].calls == [{"id": 7}]
 
 
 async def test_scheduler_start_fires_into_the_sqlite_queue(cli_env: CliEnv) -> None:

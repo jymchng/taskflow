@@ -9,6 +9,7 @@ operations instead of duplicating feature logic.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
@@ -81,6 +82,26 @@ class CoordinationBackend(Protocol):
         ...
 
     async def lease_set_remove(self, key: str, member: str) -> bool: ...
+
+    async def lease_set_try_add(
+        self, key: str, member: str, *, limit: int, ttl: float, now: datetime
+    ) -> bool:
+        """Add a member with a lease if the set has fewer than *limit*. Atomic.
+
+        Returns ``False`` when it is full or the member is already present.
+        """
+        ...
+
+    async def lease_set_renew(
+        self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
+    ) -> None:
+        """Extend the lease of each ``(key, member)`` that is still present.
+
+        Must not add a missing one: it may just have been released. Workers call
+        this with every heartbeat, so use one round trip for all of them.
+        Without this method a slot is lost when its first lease ends.
+        """
+        ...
 
     async def lease_set_count(self, key: str, *, now: datetime) -> int:
         """Prune expired members, then count."""

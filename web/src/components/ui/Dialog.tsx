@@ -10,6 +10,7 @@ import {
 import { createPortal } from "react-dom";
 
 import { cn } from "@/lib/cn";
+import { focusPageHeading } from "@/lib/page-focus";
 
 export interface DialogProps {
   open: boolean;
@@ -102,7 +103,10 @@ export function Dialog({
       window.cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKeyDown);
       document.body.style.overflow = originalOverflow;
-      previouslyFocused?.focus();
+      if (!previouslyFocused || previouslyFocused === document.body) return;
+      previouslyFocused.focus();
+      // The opener can be gone or disabled by what the dialog confirmed.
+      if (document.activeElement === document.body) focusPageHeading();
     };
   }, [open, initialFocusRef]);
 

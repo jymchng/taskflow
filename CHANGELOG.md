@@ -35,7 +35,9 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
 
 - Web console (`taskflow web serve`, extra `web`): dashboard, schedules with an
   editor, runs with live status, submissions, workflows with their step graph, and
-  the JSON API behind them with an OpenAPI document. See `docs/web-console.md`.
+  the JSON API behind them with an OpenAPI document. With
+  `TASKFLOW_WEBADMIN_API_TOKEN` set, every change needs the token; viewing schedules,
+  runs and workflows does not. See `docs/web-console.md`.
 - Remote submission: `RemoteClient` and `taskflow remote` submit tasks to a running
   console over HTTP, follow them and cancel pending ones. See
   `docs/remote-submission.md`.
@@ -118,6 +120,15 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   own polls counted as events. Limits with different windows no longer erase each
   other's history on SQLite and PostgreSQL, and concurrent tasks can no longer exceed
   one on PostgreSQL.
+- `max_concurrency`, `queue_limits` and `global_concurrency` hold for tasks that run
+  longer than 5 minutes; on SQLite, Redis and PostgreSQL more tasks than allowed ran.
+  Many waiting tasks no longer keep each other from getting a free slot.
+- Stopping no longer waits without a limit. `worker start` and `scheduler start` end
+  with exit code `3` if a synchronous task still runs after draining, once their tasks
+  are requeued; systemd units should set `SuccessExitStatus=3`. `Scheduler.stop()`
+  returns although an async task suppresses cancellation.
+- SQLite: blocking synchronous tasks no longer hold up the store. When they filled the
+  thread pool they shared with it, leases were not renewed.
 - A child process that dies no longer makes every later process task fail, nor the
   others running at that moment. See `docs/guides/tasks.md`.
 - A manual retry whose enqueue fails puts the run back to `failed` or `timed_out`
@@ -150,8 +161,9 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
 - `misfire_policy="fire_all"` runs the whole backlog also when the latest missed fire is
   within the grace window. Catch-up stops at `end_at`, and no policy runs more than
   `max_runs`.
-- Resuming or rescheduling no longer skips the next run, overwrites a concurrent change
-  or repeats a run.
+- Editing, resuming or rescheduling a schedule no longer skips the next run, overwrites
+  a concurrent change or repeats a run, and an edit that is refused changes nothing.
+  `taskflow schedule recalc` waits for a `start_at` that is still ahead.
 - A schedule no longer runs once after its `end_at`.
 - Daylight saving time: when clocks go back, periodic expressions such as
   `*/15 * * * *` run through both passes of the repeated hour. When clocks go forward,
@@ -189,6 +201,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   task no longer loses it.
 - Paused, disabled, completed or leased schedules no longer starve due ones.
 - A workflow is listed only under its current status.
+- A timeout or missing permission while connecting is reported as such, not as "Lua
+  scripting is not available".
 
 #### PostgreSQL
 
@@ -197,7 +211,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
 - Checkpoints that are not a JSON object load again, and NaN, infinity and `"\u0000"`
   can be saved. The checkpoint and event JSON columns become `TEXT` on the first
   connect; see `docs/backends/postgres.md` before upgrading a large event log.
-- Processes that start together no longer fail with `deadlock detected`.
+- Starting an instance no longer fails with `deadlock detected`, or makes others fail,
+  while they start or work. On an up-to-date database it takes no table locks.
 
 #### Configuration and command line
 
@@ -212,6 +227,10 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   `[taskflow.worker]`, are errors. The first silently ran in memory.
 - `worker start` without `--queues` consumes the configured worker queues, else
   `default_queue`, not always `default`. Its concurrency is no longer capped at 10.
+- `workflow retry` and `events replay` take `--app`, the module with the tasks and
+  handlers; without it they had nothing to run. `workflow retry` now fails and leaves
+  the workflow unchanged when a task is not registered, like `Scheduler.retry_workflow`.
+- `--json` before the subcommand works for every command that prints data.
 - `SchedulerConfig.from_env()` reads dict fields such as `TASKFLOW_QUEUE_LIMITS` as JSON
   and rejects booleans it does not recognise, which it read as `false`.
 
@@ -236,7 +255,8 @@ optional, and without it a backend keeps the gaps of 0.3.0. See
 - Queue: the capability `fenced_claims`, with `claim=` on `acknowledge()` and
   `reject()`. The PostgreSQL queue raises `MessageNotFoundError` when it rejects a
   message that is not in flight, like the others.
-- Coordination: honour `limit_hint` in `record_and_count()`.
+- Coordination: honour `limit_hint` in `record_and_count()`, and add `lease_set_renew()`
+  and `lease_set_try_add()`.
 
 ### Performance
 
@@ -245,6 +265,8 @@ optional, and without it a backend keeps the gaps of 0.3.0. See
   `SchedulerConfig.due_index_refresh_interval` (default `5.0` s).
 - Redis: an idle claim no longer scans the keyspace: 163 ms -> 0.2 ms with 100,000 other
   keys.
+- Redis: recovery of crashed workers looks up unfinished tasks only. It read every stored
+  execution every 5 seconds.
 - Starting a workflow takes one write transaction less.
 
 ## [0.3.0] - 2026-12-21

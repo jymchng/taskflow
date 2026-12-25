@@ -35,24 +35,31 @@ export class ApiClientError extends Error {
   readonly code: string;
   readonly hint?: string;
   readonly status: number;
+  /** Refused for its credentials: a (valid) API token is needed. */
+  readonly needsToken: boolean;
 
   constructor(init: {
     code: string;
     message: string;
     hint?: string;
     status?: number;
+    needsToken?: boolean;
   }) {
     super(init.message);
     this.name = "ApiClientError";
     this.code = init.code;
     this.hint = init.hint;
     this.status = init.status ?? 0;
+    this.needsToken = init.needsToken ?? false;
   }
 
   toShape(): ApiErrorShape {
-    return this.hint
-      ? { code: this.code, message: this.message, hint: this.hint }
-      : { code: this.code, message: this.message };
+    return {
+      code: this.code,
+      message: this.message,
+      ...(this.hint ? { hint: this.hint } : {}),
+      ...(this.needsToken ? { needsToken: true } : {}),
+    };
   }
 }
 
@@ -99,6 +106,21 @@ async function toApiError(response: Response): Promise<ApiClientError> {
   }
 
   const normalized = body?.error;
+  // 401 always means credentials are needed; the backend answers 403 with
+  // `invalid_token` when a token is present but wrong. Its own message is
+  // written for scripts, so say what to do in the console instead.
+  const wrong = normalized?.code === "invalid_token";
+  if (response.status === 401 || wrong) {
+    return new ApiClientError({
+      code: normalized?.code ?? "unauthorized",
+      message: wrong
+        ? "Refused: the API token is invalid. Replace it in Settings."
+        : "Refused: an API token is needed. Add it in Settings.",
+      status: response.status,
+      needsToken: true,
+    });
+  }
+
   if (normalized && typeof normalized === "object") {
     return new ApiClientError({
       code: normalized.code ?? "request_failed",
@@ -141,8 +163,19 @@ function buildQuery(query?: Record<string, QueryValue>): string {
   return serialized ? `?${serialized}` : "";
 }
 
-/** First path segment of the last request rejected for its credentials. */
-let rejectedResource: string | undefined;
+/** What the last request rejected for its credentials was; see below. */
+let rejectedCheck: string | undefined;
+
+/**
+ * Which check of the credentials a request goes through. The backend checks
+ * the token for every change and for all of /submissions, so one success there
+ * proves the token good for all of them. Other reads prove nothing about it
+ * and only count for themselves (a proxy in front may guard them).
+ */
+function credentialCheck(path: string, method = "GET"): string {
+  const resource = path.split(/[/?]/)[1] ?? "";
+  return method !== "GET" || resource === "submissions" ? "token" : resource;
+}
 
 async function request<T>(
   path: string,
@@ -151,6 +184,7 @@ async function request<T>(
   const url = `${API_BASE_URL}${path}${buildQuery(query)}`;
   // Read the token per request so saving or clearing it applies immediately.
   const token = getApiToken();
+  const check = credentialCheck(path, init.method);
 
   let response: Response;
   try {
@@ -174,18 +208,16 @@ async function request<T>(
 
   if (!response.ok) {
     const error = await toApiError(response);
-    // 401 always means credentials are needed; the backend answers 403 with
-    // `invalid_token` when a token is present but wrong.
-    if (response.status === 401 || error.code === "invalid_token") {
-      rejectedResource = path.split(/[/?]/)[1];
+    if (error.needsToken) {
+      rejectedCheck = check;
       markAuthRequired();
     }
     throw error;
   }
 
-  // Only some endpoints check the token, so a success elsewhere (the health
-  // poll) says nothing about it: wait for the resource that was rejected.
-  if (path.split(/[/?]/)[1] === rejectedResource) {
+  // A success elsewhere (the health poll, or reading the schedules after a
+  // change to one was refused) says nothing about the token.
+  if (check === "token" || check === rejectedCheck) {
     markAuthRequired(false);
   }
 

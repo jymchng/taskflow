@@ -23,6 +23,7 @@ import json
 import sqlite3
 import threading
 from collections.abc import AsyncIterator, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -379,6 +380,12 @@ class _DB:
             if str(parent) not in ("", "."):
                 parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path_str, check_same_thread=False, isolation_level=None, timeout=30.0)
+        # Not the event loop's shared pool: synchronous tasks run there, and
+        # enough of them would block every call, lease renewals included. One
+        # thread is enough because the lock admits one call at a time.
+        self._threads: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="taskflow-sqlite"
+        )
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         with self._lock:
@@ -388,7 +395,7 @@ class _DB:
             self._conn.execute("PRAGMA busy_timeout=30000")
             _ensure_schema(self._conn)
 
-    # -- sync primitives (called via to_thread) ---------------------------
+    # -- sync primitives (called in the thread of run()) ---------------------------
     def query(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
         with self._lock:
             return self._conn.execute(sql, params).fetchall()
@@ -410,11 +417,16 @@ class _DB:
                 raise
 
     async def run(self, fn: Callable[[], Any]) -> Any:
-        return await asyncio.to_thread(fn)
+        if self._threads is None:
+            return await asyncio.to_thread(fn)  # closed: let sqlite3 report it
+        return await asyncio.get_running_loop().run_in_executor(self._threads, fn)
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+        if self._threads is not None:
+            self._threads.shutdown(wait=False)
+            self._threads = None
 
 
 def _db_now(conn: sqlite3.Connection | None = None) -> float:
@@ -2156,6 +2168,40 @@ class SQLiteCoordination:
             )
 
         return await self._db.run(_write)
+
+    async def lease_set_try_add(
+        self, key: str, member: str, *, limit: int, ttl: float, now: datetime
+    ) -> bool:
+        def _write() -> bool:
+            def txn(conn: sqlite3.Connection) -> bool:
+                now_ts = _db_now(conn)
+                conn.execute("DELETE FROM lease_sets WHERE expires <= ?", (now_ts,))
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO lease_sets (key, member, expires)
+                       SELECT ?, ?, ?
+                       WHERE (SELECT COUNT(*) FROM lease_sets WHERE key=?) < ?""",
+                    (key, member, now_ts + ttl, key, limit),
+                )
+                return cursor.rowcount > 0
+
+            return bool(self._db.transaction(txn))
+
+        return bool(await self._db.run(_write))
+
+    async def lease_set_renew(
+        self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
+    ) -> None:
+        def _write() -> None:
+            def txn(conn: sqlite3.Connection) -> None:
+                expires = _db_now(conn) + ttl
+                conn.executemany(
+                    "UPDATE lease_sets SET expires=? WHERE key=? AND member=?",
+                    [(expires, key, member) for key, member in leases],
+                )
+
+            self._db.transaction(txn)
+
+        await self._db.run(_write)
 
     async def lease_set_count(self, key: str, *, now: datetime) -> int:
         def _read() -> int:

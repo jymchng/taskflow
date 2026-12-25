@@ -68,7 +68,8 @@ _SERVER: dict[int | str, dict[str, object]] = {
 }
 
 router = APIRouter(prefix="/api")
-# Remote submission routes share one auth dependency; when no API token is
+# Changes need the API token through `auth.TokenForChanges`. Submissions need it
+# for reading too, hence this dependency; when no API token is
 # configured `require_api_token` is a no-op (open localhost default).
 submissions_router = APIRouter(
     prefix="/submissions",

@@ -20,6 +20,7 @@ Environment=TASKFLOW_DEFAULT_QUEUE=default
 ExecStart=/srv/myapp/.venv/bin/taskflow --config /etc/myapp/taskflow.toml worker start --app myapp.tasks --queues default,reports --concurrency 10
 KillSignal=SIGTERM
 TimeoutStopSec=45
+SuccessExitStatus=3
 Restart=on-failure
 RestartSec=5
 # Hardening
@@ -46,8 +47,11 @@ sudo systemctl edit taskflow-worker@1        # override TimeoutStopSec etc.
   hosts, run `Scheduler` and `Worker` from your own application code on Redis or
   PostgreSQL.
 - **Graceful shutdown**: `TimeoutStopSec` must exceed `drain_grace`; systemd
-  sends SIGTERM, workers drain and exit 0. Tasks still running at SIGKILL are
-  recovered by lease expiry (at-least-once).
+  sends SIGTERM, workers drain and exit 0. If a synchronous task outlives
+  `drain_grace`, the worker requeues it, cuts its code off and exits 3, which
+  `SuccessExitStatus=3` marks as a normal stop. Leave at least 10 seconds more
+  than `drain_grace`. Tasks still running at SIGKILL are recovered by lease
+  expiry (at-least-once).
 - **Log management**: units log to journald; ship with
   `journalctl -u taskflow-worker@1 -f` or vector/fluentd. For JSON logs:
   `configure_logging(structured=True)` in the app, or set

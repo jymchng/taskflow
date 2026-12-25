@@ -9,7 +9,8 @@
 #     provisioned (with health checks) for applications that compose those
 #     backends through the Python API - the `taskflow` CLI currently composes
 #     the SQLite backend only;
-#   * the API is open unless TASKFLOW_WEBADMIN_API_TOKEN is set.
+#   * anyone can change things unless TASKFLOW_WEBADMIN_API_TOKEN is set, and
+#     anyone can view them even then.
 # See docs/deployment/docker.md for the production checklist.
 
 name: taskflow

@@ -168,6 +168,12 @@ Tasks and workers:
   types such as `datetime`, `tuple` and `bytes`. Code that converted the strings
   itself must accept the real types.
 
+- `worker start` and `scheduler start` end with exit code `3` when they had to leave a
+  synchronous task running. Set `SuccessExitStatus=3` in your own systemd units; the
+  ones in `deploy/systemd/` have it.
+- Concurrency limits now also hold for tasks that run longer than 5 minutes, so a queue
+  of such tasks can drain more slowly than before.
+
 Workflows and events:
 
 - A task without declared arguments that follows a `map_over` or `wait_for_event`
@@ -177,6 +183,8 @@ Workflows and events:
   0.4.0 first sees it.
 - A step with both a task and `wait_for_event` runs the task after the event.
 - `run_workflow` cancels the workflow if it raises.
+- `taskflow workflow retry` needs `--app`, the module that defines the tasks. Without it
+  the command fails; it left the workflow `running` with nothing queued.
 - Datetimes, `Decimal`, `UUID` and bytes in workflow inputs and event payloads keep
   their type. They arrived as strings.
 - Two `@event_handler(..., dedup=True)` handlers for the same event type without a
@@ -212,6 +220,7 @@ Everything else is optional; without it the backend keeps the gaps of 0.3.0:
 | persistence | `iter_workflows()` | events missing some suspended workflows |
 | queue | `fenced_claims` and `claim=` | a stale worker acknowledging a message it lost |
 | coordination | `limit_hint` in `record_and_count()` | waiting tasks using up a sliding-window limit |
+| coordination | `lease_set_renew()`, `lease_set_try_add()` | tasks over 5 minutes exceeding a concurrency limit |
 
 Declare a capability only if the backend does the whole of it atomically. See
 [custom backends](development/custom_backend.md) for the contracts and the test
@@ -245,6 +254,10 @@ from a development version:
 - With several schedulers on SQLite or PostgreSQL, stop all processes for this
   upgrade too.
 - PostgreSQL: the [conversion](#postgresql) applies to you.
+- With `TASKFLOW_WEBADMIN_API_TOKEN` set, every request that changes something needs the
+  token, not only submissions. Scripts that create, edit, delete, pause, resume or run
+  schedules without it get `401`: send `Authorization: Bearer <token>`. In the browser,
+  save the token once under Settings. See [API token](web-console.md#api-token).
 - The console API returns 422 for invalid queue names and for numbers and dates out
   of range. Submissions report a bad queue name as `validation_error`, no longer as
   `invalid_submission`.

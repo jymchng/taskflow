@@ -64,6 +64,7 @@ web/
     lib/
       api.ts                 typed fetch client + error normalization
       api-token.ts           API token storage + "auth required" signal
+      kept-draft.ts          keeps form input while a token is added in Settings
       queries.ts             query keys and read hooks (TanStack Query)
       format.ts              dates, durations, trigger labels
       status.ts              status -> badge tone mapping

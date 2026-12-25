@@ -13,7 +13,9 @@ acks a message only after:
    atomic compare-and-set, **and**
 2. the result record is durably persisted, **and**
 3. the execution record is finalized (fence-checked). It stays running until
-   then, so an attempt that dies earlier is still found by recovery.
+   then, so an attempt that dies earlier is still found by recovery (on Redis,
+   [some passes later](../backends/redis.md#operational-notes) if its invocation
+   had already finished).
 
 Crash windows and their consequences:
 
@@ -131,6 +133,16 @@ attempt `ABANDONED` and requeues the message, in that order, so another worker
 can start the task immediately. Async code that suppresses cancellation for
 longer, and thread or process code (which cannot be terminated), may still be
 running when the task starts elsewhere.
+
+`Scheduler.stop(grace=...)` gives attempts that are still running the same
+`grace` plus 5 seconds, then closes the backends without them. It does not wait
+again for an attempt that the worker has already given up.
+
+Python waits for running threads before a process exits. The `taskflow` program
+therefore ends itself once it has requeued its tasks and closed its stores: task
+code that is still running is cut off, and the exit code is `3`. `atexit` hooks
+do not run then. In your own program, `Worker` and `Scheduler` never end the
+process, so it lives until the code returns.
 
 ## Concurrent scheduling
 
@@ -275,6 +287,7 @@ so duplicates remain possible until every scheduler and worker is upgraded.
   execution engines (ADR 0006).
 - Hard termination of running threads/processes on shutdown — after the
   grace period, tasks are cancelled cooperatively; blocking code that ignores
-  the cancellation flag keeps its worker busy until the process exits.
+  the cancellation flag runs until it returns or the process ends. The
+  `taskflow` program ends right after draining, see [Draining](#draining).
 - FIFO ordering across priorities (priority first, FIFO within a priority —
   on backends that declare `priority` capability).
