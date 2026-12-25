@@ -70,6 +70,8 @@ versions follow [Semantic Versioning](https://semver.org).
   `wait_for_event` runs its task after the event, with the payload as argument;
   an event for another wait step is no longer lost while the workflow is
   suspended. This also applies to workflows that are already suspended.
+- A workflow step that is being enqueued while the workflow is cancelled or
+  fails is now cancelled too, instead of running in a finished workflow.
 
 ### Performance
 

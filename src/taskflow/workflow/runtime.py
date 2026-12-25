@@ -77,6 +77,8 @@ _STEP_ADDABLE_STATUSES = frozenset({"running", "suspended"})
 # The process that made it stops dispatching at half the lease, so the two
 # never overlap unless a single enqueue call stalls for the other half.
 _DISPATCH_LEASE_SECONDS = 60.0
+# While enqueuing a batch, look for a concurrent cancellation at most this often.
+_CANCEL_CHECK_SECONDS = 0.1
 # Every lost compare-and-set means another process made progress, so running
 # out of attempts means the backend is broken, not busy.
 _MAX_SAVE_ATTEMPTS = 100
@@ -186,17 +188,25 @@ class WorkflowRuntime:
         for event in effects.events:
             self._emit(event)
         for invocation_id in effects.cancels:
-            try:
-                await self._scheduler.handle_cancel(invocation_id)
-            except Exception:
-                logger.debug("could not cancel %s of %s", invocation_id, workflow_id, exc_info=True)
+            await self._cancel_invocation(workflow_id, invocation_id)
         first_error: Exception | None = None
         replaced: list[tuple[_Dispatch, str, str]] = []
-        for dispatch in effects.dispatches:
+        enqueued: list[tuple[_Dispatch, str]] = []
+        revoked: set[str] = set()
+        checked_at = time.monotonic()
+        for index, dispatch in enumerate(effects.dispatches):
             if time.monotonic() > deadline:
                 logger.warning("workflow %s: dispatch is slow; recovery will finish it", workflow_id)
                 break
             reserved = dispatch.slot(document)["invocation_id"]
+            if time.monotonic() - checked_at >= _CANCEL_CHECK_SECONDS:
+                waiting = [
+                    (d, d.slot(document)["invocation_id"]) for d in effects.dispatches[index:]
+                ]
+                revoked = await self._revoked(workflow_id, waiting)
+                checked_at = time.monotonic()
+            if reserved in revoked:
+                continue
             try:
                 actual = await self._dispatch(workflow_id, document, dispatch)
             except Exception as exc:
@@ -208,10 +218,43 @@ class WorkflowRuntime:
                 continue
             if actual != reserved:
                 replaced.append((dispatch, reserved, actual))
+            else:
+                enqueued.append((dispatch, reserved))
+        # A cancellation that ran before the enqueue found no invocation to
+        # cancel. One that runs after this check finds it, so none is missed.
+        for invocation_id in await self._revoked(workflow_id, enqueued):
+            await self._cancel_invocation(workflow_id, invocation_id)
         if replaced:
             await self._adopt(workflow_id, replaced)
         if first_error is not None:
             raise first_error
+
+    async def _cancel_invocation(self, workflow_id: str, invocation_id: str) -> None:
+        try:
+            await self._scheduler.handle_cancel(invocation_id)
+        except Exception:
+            logger.debug("could not cancel %s of %s", invocation_id, workflow_id, exc_info=True)
+
+    async def _revoked(
+        self, workflow_id: str, reservations: list[tuple[_Dispatch, str]]
+    ) -> set[str]:
+        """The step and member reservations cancelled since they were saved."""
+        reservations = [r for r in reservations if r[0].kind != "compensation"]
+        if not reservations:
+            return set()
+        try:
+            document = await self._scheduler.persistence.get_workflow_state(workflow_id)
+        except Exception:
+            logger.warning("workflow %s: could not check for a cancellation", workflow_id)
+            return set()
+        if document is None:
+            return set()
+        revoked = set()
+        for dispatch, invocation_id in reservations:
+            slot = dispatch.slot(document)
+            if slot.get("invocation_id") != invocation_id or slot["status"] == "cancelled":
+                revoked.add(invocation_id)
+        return revoked
 
     async def _adopt(self, workflow_id: str, replaced: list[tuple[_Dispatch, str, str]]) -> None:
         """Follow the invocations an ``idempotency_key`` resolved to instead."""
