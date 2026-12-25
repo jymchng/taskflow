@@ -429,6 +429,34 @@ async def test_workflow_documents(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_list_returns_documents(stack):
+    """Listed items are the plain documents ``get_workflow_state`` returns."""
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    documents = {
+        workflow_id: {
+            "id": workflow_id,
+            "definition": {"name": "flow", "version": 1, "steps": []},
+            "state": {"steps": {"a": {"status": "succeeded"}}},
+            "status": status,
+        }
+        for workflow_id, status in (("wf1", "running"), ("wf2", "completed"))
+    }
+    for workflow_id, document in documents.items():
+        await persistence.save_workflow_state(workflow_id, document)
+
+    page = await persistence.list_workflows()
+    assert page.total == 2
+    assert [type(item) for item in page.items] == [dict, dict]
+    assert {item["id"]: item for item in page.items} == documents
+    for item in page.items:
+        assert item == await persistence.get_workflow_state(item["id"])
+
+    filtered = await persistence.list_workflows(status="completed")
+    assert (filtered.total, list(filtered.items)) == (1, [documents["wf2"]])
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_result_store(stack):
     _persistence, results, _coord = stack
     await results.connect()

@@ -83,6 +83,10 @@ versions follow [Semantic Versioning](https://semver.org).
   window on one task no longer erases the history of others, and cleanup keeps
   events that are still inside a window longer than an hour. SQLite databases
   migrate to schema version 3 on connect (additive).
+- Memory backend parity: `list_workflows` returns workflow documents (dicts),
+  newest first, instead of `WorkflowRecord` objects, which made
+  `GET /api/workflows` return 500. The protocol documents the item type and
+  the contract suite checks it on every backend.
 
 ### Performance
 
