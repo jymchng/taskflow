@@ -95,6 +95,68 @@ page = await scheduler.list_schedules(status="active")
 Persisted schedules survive restarts (durable backends): on startup the engine
 re-claims due schedules and applies misfire policies to the paused window.
 
+## Declaring schedules in code
+
+```python
+@schedule(cron="0 3 * * *", key="nightly")
+@schedule(every=3600.0)
+@task(name="reports.build")
+async def build(): ...
+```
+
+`scheduler.start()` gives every `@schedule()` declaration of a registered task
+one stored schedule. Restarts and several schedulers starting together do not
+add more: the write is atomic in the memory, SQLite, Redis and PostgreSQL
+backends. Processes with `engine_enabled=False` do not apply declarations.
+
+**What identifies a declaration.** The task name plus `key=`. Without a key, a
+declaration is recognised by its content, so reordering is safe, and otherwise
+by its position among the task's keyless declarations. If you edit, add and
+remove several keyless declarations of one task in the same release, a new one
+may take over the state of an old one, or the old one may be left behind; use
+`key=` where that matters. Renaming the task starts from scratch.
+
+**Two identical declarations** on one task share one schedule, and a warning is
+logged. Give them different keys to keep both.
+
+| On start | Effect on the stored schedule |
+|---|---|
+| Declaration unchanged | Nothing is written: pause, run count, next fire and console edits stay. |
+| Declaration changed | Only the changed fields are updated. The next fire is recomputed only if the trigger, timezone or `start_at` changed. A paused, disabled or cancelled schedule stays so; one that ended by itself (`max_runs`, `end_at`, one-shot fired) resumes if the change allows more runs. |
+| Edited in the console or API | The edit stays until the code changes that same field; then the code wins. |
+| Deleted in the console or API | It is created again. Pause it, or remove the declaration. |
+| Declaration removed | The schedule stays and **keeps firing**; a warning names it on every start. Delete it if you no longer need it. Declaring the same thing again picks it up. |
+
+During a rolling deployment, a restarted scheduler with the old code puts the
+old values back. The scheduler that started last wins.
+
+### Copies left by earlier versions
+
+Earlier versions added another copy of every declaration on each start, and all
+copies fire. They look exactly like schedules created with
+`schedule_interval()` or `schedule_cron()`, so taskflow never deletes them:
+
+- If one stored schedule equals the declaration, it is adopted, with its pause,
+  run count and next fire.
+- If there are several, or the only one with the same trigger differs in
+  another setting, the declaration is **not applied**. Nothing is added, the
+  stored schedules go on as before, and a warning lists their ids.
+
+To upgrade: stop all schedulers running the old version, back up the store, and
+start the new version **without changing the declarations in the same release**
+(changed ones cannot be matched, so a new schedule would be added). For each
+warning, keep one schedule, preferably the one with the state you want, and
+delete the others:
+
+```bash
+taskflow schedule list --json
+taskflow schedule delete <schedule-id>
+```
+
+The console and `scheduler.delete_schedule(id)` do the same, also for Redis and
+PostgreSQL. Then restart one scheduler: it adopts the schedule that is left and
+the warning is gone.
+
 ## Advanced triggers and policies
 
 ### Jitter and aligned intervals

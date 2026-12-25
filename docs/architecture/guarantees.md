@@ -101,6 +101,9 @@ evaluating the same due schedule produce exactly one dispatch per fire —
 verified by `test_two_schedulers_do_not_double_fire` (two schedulers, one
 SQLite file).
 
+A `@schedule()` declaration has one stored schedule however many schedulers
+start, and however often: see [scheduling](../guides/scheduling.md#declaring-schedules-in-code).
+
 ## Clock drift
 
 Claim and misfire predicates compare against the **backend clock** where the

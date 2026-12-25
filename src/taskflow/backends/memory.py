@@ -608,6 +608,21 @@ class MemoryPersistence:
             record.updated_at = utcnow()
             self._schedules[record.id] = record
 
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        async with self._lock:
+            existing = self._schedules.get(record.id)
+            if (existing.revision if existing is not None else None) != expected_revision:
+                return False
+            if existing is not None:
+                record.revision = existing.revision + 1
+                record.locked_by = existing.locked_by
+                record.lease_expires_at = existing.lease_expires_at
+            record.updated_at = utcnow()
+            self._schedules[record.id] = record
+            return True
+
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         async with self._lock:
             return self._schedules.get(schedule_id)

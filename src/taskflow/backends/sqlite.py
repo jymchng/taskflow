@@ -1147,6 +1147,33 @@ class SQLitePersistence:
 
         await self._db.run(_write)
 
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        def _write() -> bool:
+            def txn(conn: sqlite3.Connection) -> bool:
+                row = _schedule_to_row(record, self._serializer)
+                if expected_revision is None:
+                    marks = ", ".join(f":{c}" for c in row)
+                    cursor = conn.execute(
+                        f"INSERT OR IGNORE INTO schedules ({', '.join(row)}) VALUES ({marks})", row
+                    )
+                    return cursor.rowcount > 0
+                row["revision"] = expected_revision + 1
+                assigns = ", ".join(f"{c}=:{c}" for c in row if c not in _SCHEDULE_CLAIM_COLUMNS)
+                cursor = conn.execute(
+                    f"UPDATE schedules SET {assigns} WHERE id=:id AND revision=:expected_revision",
+                    {**row, "expected_revision": expected_revision},
+                )
+                return cursor.rowcount > 0
+
+            return bool(self._db.transaction(txn))
+
+        saved: bool = await self._db.run(_write)
+        if saved and expected_revision is not None:
+            record.revision = expected_revision + 1
+        return saved
+
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         def _read() -> ScheduleRecord | None:
             rows = self._db.query("SELECT * FROM schedules WHERE id=?", (schedule_id,))
@@ -2198,6 +2225,10 @@ def _row_to_execution(row: sqlite3.Row) -> ExecutionRecord:
         fence=int(row["fence"]),
         lease_expires_at=from_epoch(row["lease_expires"]) if row["lease_expires"] else None,
     )
+
+
+#: Written by claims and releases only.
+_SCHEDULE_CLAIM_COLUMNS = frozenset({"id", "locked_by", "lease_expires"})
 
 
 def _schedule_to_row(record: ScheduleRecord, serializer: JSONSerializer) -> dict[str, Any]:
