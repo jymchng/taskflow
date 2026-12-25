@@ -102,7 +102,10 @@ async def test_idle_child_killed_between_tasks_costs_nothing(make_executor):
     executor = await make_executor(1)
     victim = (await run(executor, pid)).result
     os.kill(victim, signal.SIGKILL)
-    await asyncio.sleep(1.0)  # let the pool notice
+    pool = executor._slots[0]._pool
+    async with asyncio.timeout(30):
+        while not pool._broken:  # noticed by a thread of the pool
+            await asyncio.sleep(0.01)
     outcome = await run(executor, pid)
     assert outcome.status == "succeeded"
     assert outcome.result != victim
