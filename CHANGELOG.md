@@ -70,6 +70,9 @@ versions follow [Semantic Versioning](https://semver.org).
   `--from-source` had no effect and `--system --dry-run` started a real install.
 - `taskflow web serve` starts the web console. It always exited with
   `asyncio.run() cannot be called from a running event loop`.
+- `scheduler.diagnostics()`, `taskflow diagnose` and
+  `scheduler.autoscaling_snapshot()` report how many messages each queue holds
+  (ready, delayed and in flight). The number was always `None`.
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the
