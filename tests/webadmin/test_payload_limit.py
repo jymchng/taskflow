@@ -112,7 +112,7 @@ def test_too_deeply_nested_arguments_are_refused(client: TestClient, field: str)
     value: Any = 1
     for _ in range(60):
         value = [value]
-    body = {"task_name": "record", field: [value] if field == "args" else {"value": value}}
+    body = {"task_name": "record", field: [value] if field == "args" else {"path": "x", "value": value}}
 
     for path, extra in (
         ("/api/submissions", {}),

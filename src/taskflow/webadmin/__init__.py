@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -197,7 +198,10 @@ def _install_spa(app: FastAPI, dist_dir: Path | None) -> None:
             if full_path:
                 try:
                     candidate = (dist / full_path).resolve()
-                    is_file = candidate.is_file()
+                    # Not is_file(): since Python 3.13 it hides the errors below.
+                    is_file = stat.S_ISREG(candidate.stat().st_mode)
+                except (FileNotFoundError, NotADirectoryError):
+                    is_file = False
                 except (OSError, ValueError):  # too long, or a null byte
                     return _error_response(404, "not_found", "no such page")
                 if is_file and root in candidate.parents:
