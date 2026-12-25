@@ -100,3 +100,18 @@ it("leaves the mode to the API default for a new interval", () => {
     seconds: 300,
   });
 });
+
+it("keeps keyboard focus in the card when editing starts and ends", async () => {
+  const { user } = await openEditor(intervalSchedule(true));
+  expect(screen.getByRole("radio", { name: /Interval/ })).toHaveFocus();
+
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.getByRole("button", { name: "Edit" })).toHaveFocus();
+
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  await user.type(screen.getByLabelText("Description"), "nightly");
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Edit" })).toHaveFocus(),
+  );
+});

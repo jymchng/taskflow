@@ -141,6 +141,9 @@ function buildQuery(query?: Record<string, QueryValue>): string {
   return serialized ? `?${serialized}` : "";
 }
 
+/** First path segment of the last request rejected for its credentials. */
+let rejectedResource: string | undefined;
+
 async function request<T>(
   path: string,
   { body, query, headers, ...init }: RequestOptions = {},
@@ -174,13 +177,17 @@ async function request<T>(
     // 401 always means credentials are needed; the backend answers 403 with
     // `invalid_token` when a token is present but wrong.
     if (response.status === 401 || error.code === "invalid_token") {
+      rejectedResource = path.split(/[/?]/)[1];
       markAuthRequired();
     }
     throw error;
   }
 
-  // A working request means the stored credentials (if any) are accepted.
-  markAuthRequired(false);
+  // Only some endpoints check the token, so a success elsewhere (the health
+  // poll) says nothing about it: wait for the resource that was rejected.
+  if (path.split(/[/?]/)[1] === rejectedResource) {
+    markAuthRequired(false);
+  }
 
   if (response.status === 204) {
     return undefined as T;
