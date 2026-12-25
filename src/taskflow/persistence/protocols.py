@@ -9,7 +9,7 @@ store.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
@@ -368,7 +368,22 @@ class PersistenceBackend(Protocol):
         """One page of workflow documents.
 
         Items are the same ``dict`` documents ``get_workflow_state`` returns,
-        never backend-specific record objects.
+        never backend-specific record objects. The list changes between pages;
+        use ``iter_workflows`` to visit every workflow.
+        """
+        ...
+
+    def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        """Every workflow document with one of *statuses*, in batches.
+
+        Holds at most one batch of documents in memory and may stay suspended
+        between batches for as long as the caller likes (up to an hour on
+        Redis). A workflow that has one of *statuses* during the whole
+        iteration is returned exactly once, even if it moves from one of them
+        to another. One that enters or leaves them meanwhile may be left out.
+        The order is unspecified.
         """
         ...
 

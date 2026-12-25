@@ -42,7 +42,7 @@ import copy
 import logging
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -82,6 +82,8 @@ _CANCEL_CHECK_SECONDS = 0.1
 # Every lost compare-and-set means another process made progress, so running
 # out of attempts means the backend is broken, not busy.
 _MAX_SAVE_ATTEMPTS = 100
+# Documents held in memory at a time while an event is delivered.
+_SCAN_BATCH = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +148,7 @@ class WorkflowRuntime:
 
     def __init__(self, scheduler: Any) -> None:
         self._scheduler = scheduler
-        self._recovery_offsets: dict[str, int] = {}
+        self._recovery_rounds: dict[str, AsyncIterator[list[dict[str, Any]]]] = {}
 
     # ------------------------------------------------------------------ #
     # Atomic transitions
@@ -273,19 +275,11 @@ class WorkflowRuntime:
         """Advance workflows whose completion event was lost; time out waits.
 
         Bounded: each call visits up to *limit* workflows per status and the
-        next call continues after them.
+        next call continues with the others, so each is visited once a round.
         """
         for status in ("running", "compensating", "suspended"):
-            offset = self._recovery_offsets.get(status, 0)
-            page = await self._scheduler.persistence.list_workflows(
-                status=status, limit=limit, offset=offset
-            )
-            following = offset + len(page.items)
-            self._recovery_offsets[status] = (
-                following if page.items and following < page.total else 0
-            )
-            for item in page.items:
-                workflow_id = item.get("id") if isinstance(item, dict) else item.id
+            for document in await self._next_recovery_batch(status, limit):
+                workflow_id = document.get("id")
                 if workflow_id is None:
                     continue
                 try:
@@ -295,6 +289,48 @@ class WorkflowRuntime:
                         await self.advance(workflow_id)
                 except Exception:
                     logger.exception("workflow %s recovery failed", workflow_id)
+
+    async def _next_recovery_batch(self, status: str, limit: int) -> list[dict[str, Any]]:
+        """Continue this status' round, or start the next one when it is over."""
+        try:
+            if (current := self._recovery_rounds.get(status)) is not None:
+                async for batch in current:
+                    return batch
+            self._recovery_rounds[status] = started = self._iterate((status,), limit)
+            async for batch in started:
+                return batch
+            self._recovery_rounds.pop(status)
+        except Exception:
+            self._recovery_rounds.pop(status, None)  # start over next time
+            raise
+        return []
+
+    def _iterate(
+        self, statuses: tuple[str, ...], batch_size: int
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        persistence = self._scheduler.persistence
+        if getattr(persistence, "iter_workflows", None) is None:
+            return self._iterate_pages(statuses, batch_size)
+        iterator: AsyncIterator[list[dict[str, Any]]] = persistence.iter_workflows(
+            statuses, batch_size=batch_size
+        )
+        return iterator
+
+    async def _iterate_pages(
+        self, statuses: tuple[str, ...], batch_size: int
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        """For third-party backends without ``iter_workflows``: may skip workflows
+        that change status meanwhile."""
+        for status in statuses:
+            offset = 0
+            while True:
+                page = await self._scheduler.persistence.list_workflows(
+                    status=status, limit=batch_size, offset=offset
+                )
+                if not page.items:
+                    break
+                offset += len(page.items)
+                yield page.items
 
     # ------------------------------------------------------------------ #
     async def start(self, workflow: Workflow, **inputs: Any) -> WorkflowHandle:
@@ -620,25 +656,60 @@ class WorkflowRuntime:
         that still waits could arrive in between and find nothing suspended.
         """
         document["state"].pop("waiting_on", None)
+        document["state"]["resumed_at"] = effects.now.isoformat()
         document["status"] = "running"
         return await self._advance(document, effects)
 
+    async def deliver_event(self, event_type: str, payload: Any) -> int:
+        """Hand an event to every workflow suspended now; returns how many resumed.
+
+        Delivery takes a while, and workflows may resume for another reason
+        meanwhile. Those are visited too, because they were suspended when the
+        event was emitted.
+        """
+        resumed = 0
+        try:
+            since = await self._scheduler.persistence.now()
+            async for batch in self._iterate(("suspended", "running"), _SCAN_BATCH):
+                for document in batch:
+                    if not _concerns(document, event_type, since):
+                        continue
+                    try:
+                        resumed += await self.resume_with_event(
+                            document["id"], event_type=event_type, payload=payload, since=since
+                        )
+                    except Exception:
+                        logger.exception(
+                            "failed to resume workflow %s on event %s", document["id"], event_type
+                        )
+        except Exception:
+            logger.exception("event %s did not reach every suspended workflow", event_type)
+        return resumed
+
     async def resume_with_event(
-        self, workflow_id: str, *, event_type: str | None, payload: Any
+        self,
+        workflow_id: str,
+        *,
+        event_type: str | None,
+        payload: Any,
+        since: datetime | None = None,
     ) -> bool:
         """Hand an event to a suspended workflow; ``True`` when a wait ended.
 
         Every step waiting for *event_type* gets it. If none does, the event is
         kept for the first later step that will wait for it. ``event_type=None``
         is the operator override: it ends the wait named by ``waiting_on``, even
-        past its timeout.
+        past its timeout. A workflow that was suspended at *since* and is running
+        by now only keeps the event.
         """
 
         async def change(document: dict[str, Any], effects: _Effects) -> bool:
-            if document.get("status") != "suspended":
-                return False
             step_state = document["state"]["steps"]
             steps = document["definition"]["steps"]
+            if document.get("status") != "suspended":
+                if event_type is not None and since is not None and _resumed_after(document, since):
+                    self._keep_event(steps, step_state, event_type, payload)
+                return False
             woke = event_type is not None and self._expire_waits(document, effects)
             if event_type is None:
                 name = (document["state"].get("waiting_on") or {}).get("step")
@@ -650,19 +721,30 @@ class WorkflowRuntime:
                 self._end_wait(document, step, payload, effects)
             resumed = bool(targets) or event_type is None
             if not resumed:
-                for step in waiting:
-                    info = step_state[step["name"]]
-                    if info["status"] == "pending" and not info.keys() & {
-                        "early_event",
-                        "event_payload",
-                    }:
-                        info["early_event"] = payload
-                        break
+                self._keep_event(steps, step_state, event_type, payload)
             if resumed or woke:
                 await self._wake(document, effects)
             return resumed
 
         return await self._transition(workflow_id, change)
+
+    def _keep_event(
+        self,
+        steps: list[dict[str, Any]],
+        step_state: dict[str, dict[str, Any]],
+        event_type: str | None,
+        payload: Any,
+    ) -> None:
+        """Keep an event for the first step that will wait for it."""
+        for step in steps:
+            info = step_state[step["name"]]
+            if (
+                step.get("wait_for_event") == event_type
+                and info["status"] == "pending"
+                and not info.keys() & {"early_event", "event_payload"}
+            ):
+                info["early_event"] = payload
+                return
 
     # ------------------------------------------------------------------ #
     # Node retry (WF-004)
@@ -1005,6 +1087,32 @@ class WorkflowRuntime:
             effects.events.append(WorkflowStepSkipped(workflow_id=workflow_id, step_name=name))
         elif current == "cancelled":
             effects.events.append(WorkflowStepCancelled(workflow_id=workflow_id, step_name=name))
+
+
+def _resumed_after(document: dict[str, Any], since: datetime) -> bool:
+    """Whether a running workflow was still suspended at *since*."""
+    resumed_at = (document.get("state") or {}).get("resumed_at")
+    return (
+        document.get("status") == "running"
+        and resumed_at is not None
+        and datetime.fromisoformat(resumed_at) >= since
+    )
+
+
+def _concerns(document: dict[str, Any], event_type: str, now: datetime) -> bool:
+    """Whether delivering an event can change this workflow."""
+    if document.get("status") != "suspended" and not _resumed_after(document, now):
+        return False
+    if any(
+        step.get("wait_for_event") == event_type for step in document["definition"].get("steps", ())
+    ):
+        return True
+    return any(  # an overdue wait_timeout is applied on this occasion
+        info.get("status") == "waiting"
+        and "wait_deadline" in info
+        and datetime.fromisoformat(info["wait_deadline"]) <= now
+        for info in document["state"].get("steps", {}).values()
+    )
 
 
 def _map_status(state: TaskState) -> str:

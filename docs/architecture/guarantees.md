@@ -188,7 +188,9 @@ invocation id.
   same id and logs a warning.
 - The next advance comes from another step's completion or from the engine,
   which advances unfinished workflows every `cleanup_interval` (60 s), up to
-  100 running and 100 compensating ones per pass. Without a running engine only
+  100 running, 100 compensating and 100 suspended ones per pass. Each pass
+  continues with the workflows not visited yet, so none is starved, even while
+  new ones keep arriving. Without a running engine only
   completion events recover a workflow.
 
 **Cancelling between the save and the enqueue.** The cancelling process finds no

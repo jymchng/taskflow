@@ -26,11 +26,11 @@ import hashlib
 import json
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
-from taskflow._utils import from_epoch, new_token, to_utc, utcnow
+from taskflow._utils import from_epoch, new_id, new_token, to_utc, utcnow
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import ClaimedMessage, LeaseInfo, QueueStats, TaskMessage
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
@@ -381,6 +381,9 @@ return 1
 
 # Compares the raw document text: decoding it here would turn empty JSON arrays
 # into objects. KEYS: document, ids, new status set, old status set.
+# How long an abandoned iter_workflows() copy of ids stays in Redis.
+_WORKFLOW_ITER_TTL = 3600
+
 _LUA_SAVE_WORKFLOW = """
 if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
 redis.call('SET', KEYS[1], ARGV[2])
@@ -1956,6 +1959,26 @@ class RedisPersistence(_RedisBase):
                 documents.append(document)
         total = len(documents)
         return Page(items=documents[offset : offset + limit], total=total, offset=offset, limit=limit)
+
+    async def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        # The ids are copied inside Redis in one step and popped from the copy, so
+        # status changes meanwhile neither hide nor repeat a workflow.
+        pending = self.key("wf", "iter", new_id("iter"))
+        sources = [self.key("wf", "status", status) for status in statuses]
+        if not await self.client.sunionstore(pending, sources):
+            return
+        while True:
+            await self.client.expire(pending, _WORKFLOW_ITER_TTL)
+            ids = await self.client.spop(pending, batch_size)
+            if not ids:
+                return
+            raws = await self.client.mget([self.key("wf", workflow_id) for workflow_id in ids])
+            documents = [json.loads(raw) for raw in raws if raw]
+            batch = [d for d in documents if d.get("status", "running") in statuses]
+            if batch:
+                yield batch
 
     # -- outbox ----------------------------------------------------------------------
     def _outbox_keys(self) -> tuple[str, str, str]:

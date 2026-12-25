@@ -170,7 +170,11 @@ any application event also applies the timeouts that have passed. Retrying the w
   One event is kept per step; further ones are ignored;
 - two consecutive waits for the same event type need two events.
 
-Events emitted while the workflow is running are not kept. A manual resume ends
+Events emitted while the workflow is running are not kept. Every workflow that
+is suspended when the event is emitted gets it, however many there are;
+`emit_event` returns when all have been served. If one resumes for another
+reason in the meantime, the event is kept for its next step that waits for it.
+A manual resume ends
 one wait, the one shown in `state["waiting_on"]`. Events are matched by type
 only, so an event reaches every suspended workflow with a step for that type.
 

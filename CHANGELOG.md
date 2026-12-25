@@ -216,6 +216,11 @@ versions follow [Semantic Versioning](https://semver.org).
   suspended. This also applies to workflows that are already suspended.
 - A workflow step that is being enqueued while the workflow is cancelled or
   fails is now cancelled too, instead of running in a finished workflow.
+- `emit_event` reaches every suspended workflow. It looked at 500 at most, so
+  with more of them some never got their event. Workflow recovery no longer
+  starves old workflows while new ones keep arriving. New persistence method
+  `iter_workflows()`, which custom backends should implement; SQLite databases
+  migrate to schema version 4 on connect (one new index).
 
 ### Performance
 
