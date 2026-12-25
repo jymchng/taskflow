@@ -72,6 +72,13 @@ _task_logger = logging.getLogger("taskflow.task")
 _FROM_CLAIMABLE = frozenset({TaskState.QUEUED, TaskState.CLAIMED})
 _FROM_CLAIMED = frozenset({TaskState.CLAIMED})
 _FROM_EXECUTING = frozenset({TaskState.CLAIMED, TaskState.RUNNING})
+# Records in these states still need a message to make progress.
+_NEEDS_MESSAGE = frozenset({TaskState.QUEUED, TaskState.CLAIMED, TaskState.RUNNING})
+
+# Longest wait before a message deferred behind a RUNNING record is retried.
+_MAX_DEFER_SECONDS = 5.0
+# How long a draining worker waits for a cancelled attempt to unwind.
+_ABANDON_TIMEOUT = 5.0
 
 __all__ = ["Worker"]
 
@@ -154,6 +161,7 @@ class Worker:
             "timed_out": 0,
             "dead_lettered": 0,
             "skipped_stale": 0,
+            "deferred": 0,
         }
 
     # ------------------------------------------------------------------ #
@@ -425,8 +433,7 @@ class Worker:
             attempts=message.attempt + 1,
         )
         if updated is None:
-            self.counts["skipped_stale"] += 1
-            await self._safe_ack(claimed)
+            await self._settle_unclaimable(claimed)
             return
 
         execution_id = new_id("exe")
@@ -477,14 +484,8 @@ class Worker:
                 soft_timeout_task = self._start_soft_timeout_watch(invocation, definition)
                 outcome = await self._execute_with_breaker(definition, updated, context, timeout)
             except asyncio.CancelledError:
-                # Worker shutdown: hand the message back for fast redelivery.
-                self._heartbeat.untrack(message.id)
-                try:
-                    await self._scheduler.queue.reject(
-                        message.id, queue=message.queue, requeue=True
-                    )
-                except Exception:
-                    pass
+                # Worker shutdown: hand the task back for fast redelivery.
+                await self._hand_back(claimed, execution_id)
                 raise
             except Exception as exc:
                 outcome = ExecutionOutcome(status="failed", exception=exc)
@@ -503,6 +504,99 @@ class Worker:
                 "lost ownership of invocation %s; discarding local result", message.invocation_id
             )
             self.counts["skipped_stale"] += 1
+
+    async def _settle_unclaimable(self, claimed: ClaimedMessage) -> None:
+        """Ack a stale duplicate, or defer a message that is still needed."""
+        if await self._defer_if_needed(claimed):
+            return
+        self.counts["skipped_stale"] += 1
+        await self._safe_ack(claimed)
+
+    async def _defer_if_needed(self, claimed: ClaimedMessage) -> bool:
+        """Return the message to the queue while its invocation is unfinished.
+
+        A message can be redelivered while the record is still RUNNING: its
+        owner crashed and recovery has not reached the record yet, or the owner
+        is alive and this is a duplicate. The two cannot be told apart here, so
+        the message is neither acked (the invocation could never run again) nor
+        used to take the record over. Once the record is QUEUED again a later
+        delivery claims it; once it is terminal a later delivery is acked.
+        """
+        message = claimed.message
+        invocation = await self._scheduler.persistence.get_invocation(message.invocation_id)
+        if invocation is None or invocation.status not in _NEEDS_MESSAGE:
+            return False
+        self.counts["deferred"] += 1
+        delay = min(_MAX_DEFER_SECONDS, self._lease_seconds / 2)
+        logger.info(
+            "invocation %s is %s on worker %s; retrying message %s in %.1fs",
+            message.invocation_id,
+            invocation.status.value,
+            invocation.worker_id,
+            message.id,
+            delay,
+        )
+        await self._return_message(claimed, delay=delay)
+        return True
+
+    async def _return_message(self, claimed: ClaimedMessage, *, delay: float | None = None) -> None:
+        message = claimed.message
+        try:
+            await self._scheduler.queue.reject(
+                message.id, queue=message.queue, requeue=True, delay=delay
+            )
+        except Exception as exc:
+            logger.warning(
+                "could not requeue message %s: %r (lease expiry will redeliver)", message.id, exc
+            )
+
+    async def _hand_back(self, claimed: ClaimedMessage, execution_id: str) -> None:
+        """Stop the local attempt, release the record, then requeue the message.
+
+        The message goes last: while it is in flight nobody else can claim the
+        invocation, so the record and the attempt are settled before a new
+        owner appears. An attempt left RUNNING would later expire and pull the
+        invocation away from that new owner.
+        """
+        message = claimed.message
+        try:
+            await self._stop_attempt(execution_id)
+        except Exception:
+            logger.exception("could not cancel attempt %s while draining", execution_id)
+        persistence = self._scheduler.persistence
+        try:
+            await persistence.transition_invocation(
+                message.invocation_id,
+                to_status=TaskState.QUEUED,
+                expected_from=_FROM_EXECUTING,
+            )
+            await persistence.complete_execution(
+                execution_id,
+                fence=claimed.lease.fence,
+                status=ExecutionStatus.ABANDONED,
+                error="worker stopped before the attempt finished",
+                finished_at=utcnow(),
+            )
+        except Exception:
+            logger.warning(
+                "could not release invocation %s; lease recovery will requeue it",
+                message.invocation_id,
+                exc_info=True,
+            )
+        self._heartbeat.untrack(message.id)
+        await self._return_message(claimed)
+
+    async def _stop_attempt(self, execution_id: str) -> None:
+        executor = self._scheduler.executor
+        abandon = getattr(executor, "abandon_execution", None)
+        if abandon is None:  # custom executor with only the protocol methods
+            await executor.cancel_execution(execution_id)
+        elif not await abandon(execution_id, timeout=_ABANDON_TIMEOUT):
+            logger.warning(
+                "attempt %s ignored cancellation for %.0fs; requeueing its task anyway",
+                execution_id,
+                _ABANDON_TIMEOUT,
+            )
 
     async def _final_guard_transitions(self) -> None:  # pragma: no cover - placeholder
         return
@@ -824,7 +918,7 @@ class Worker:
         logger.error("%s (message %s)", error, message.id)
         invocation = await scheduler.persistence.get_invocation(message.invocation_id)
         if invocation is not None:
-            await scheduler.persistence.transition_invocation(
+            updated = await scheduler.persistence.transition_invocation(
                 invocation.id,
                 to_status=TaskState.FAILED,
                 expected_from=frozenset(
@@ -833,6 +927,8 @@ class Worker:
                 last_error=error,
                 finished_at=utcnow(),
             )
+            if updated is None and await self._defer_if_needed(claimed):
+                return
             await scheduler.persistence.save_dead_letter(
                 DeadLetterRecord(
                     id=new_id("dlq"),
@@ -1016,9 +1112,11 @@ class Worker:
             finished_at=utcnow(),
             worker_id=self._worker_id,
         )
-        await self._safe_ack(claimed)
         if updated is None:
-            return  # lost the race; the other delivery owns the outcome
+            # Lost the race; the other delivery owns the outcome.
+            await self._settle_unclaimable(claimed)
+            return
+        await self._safe_ack(claimed)
         self.counts["timed_out"] += 1
         await self._scheduler.persistence.save_dead_letter(
             DeadLetterRecord(

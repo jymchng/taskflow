@@ -212,3 +212,17 @@ async def test_concurrent_claim_no_duplicates(queue):
     await asyncio.gather(consumer(), consumer())
     assert len(claimed_ids) == 6
     assert len(set(claimed_ids)) == 6
+
+
+@pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
+async def test_reject_with_delay_redelivers_only_after_the_delay(queue):
+    await queue.enqueue(make_message("deferred"))
+    claimed = await queue.dequeue(queues=["q"], timeout=2.0, lease_seconds=30)
+    assert claimed is not None
+    await queue.reject(claimed.message.id, queue="q", requeue=True, delay=0.5)
+
+    assert await queue.dequeue(queues=["q"], timeout=0.1, lease_seconds=30) is None
+    again = await queue.dequeue(queues=["q"], timeout=3.0, lease_seconds=30)
+    assert again is not None
+    assert again.message.id == claimed.message.id
+    await queue.acknowledge(again.message.id, queue="q")
