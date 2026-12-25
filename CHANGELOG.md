@@ -282,6 +282,11 @@ versions follow [Semantic Versioning](https://semver.org).
   pausing for it, and a schedule first evaluated inside that hour no longer
   fires on every tick. Fixed local times such as `30 1 * * *` still fire once.
   When clocks go forward, no skipped local time is dropped any more.
+- Jittered intervals no longer lose runs. A run's lateness is measured from its
+  shifted time, not from its slot, so `misfire_policy="skip"` no longer drops
+  runs shifted by more than `misfire_grace_seconds`, and `fire_once` no longer
+  reports them as late. Composite triggers with a jittered member drew a new
+  shift when the run was due and dropped it if that one was later.
 - Six-field cron expressions (croniter) are evaluated in the schedule's
   timezone. They were evaluated in UTC, so **their fire times change** for
   schedules in any other timezone.
