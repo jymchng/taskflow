@@ -821,7 +821,11 @@ class WorkflowRuntime:
     # Node retry (WF-004)
     # ------------------------------------------------------------------ #
     async def retry(self, workflow_id: str) -> bool:
-        """Reset failed nodes to pending without touching succeeded ones."""
+        """Reset failed nodes to pending without touching succeeded ones.
+
+        Raises ``TaskNotFoundError``, and changes nothing, when a step it would
+        enqueue has a task this process does not know.
+        """
 
         async def change(document: dict[str, Any], effects: _Effects) -> bool:
             if document.get("status") not in ("failed", "compensated"):
@@ -841,12 +845,13 @@ class WorkflowRuntime:
                         member["status"] = "pending"
             document["state"].pop("failed_by", None)
             document["status"] = "running"
+            await self._advance(document, effects)
+            tasks = {step["name"]: step.get("task") for step in document["definition"]["steps"]}
+            for dispatch in effects.dispatches:
+                self._scheduler.registry.resolve(tasks[dispatch.step_name])
             return True
 
-        if not await self._transition(workflow_id, change):
-            return False
-        await self.advance(workflow_id)
-        return True
+        return await self._transition(workflow_id, change)
 
     # ------------------------------------------------------------------ #
     async def _was_accepted(self, slot: dict[str, Any]) -> bool:

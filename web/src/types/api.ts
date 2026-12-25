@@ -244,4 +244,6 @@ export interface ApiErrorShape {
   code: string;
   message: string;
   hint?: string | null;
+  /** The request was refused until a valid API token is saved in Settings. */
+  needsToken?: boolean;
 }

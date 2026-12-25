@@ -38,7 +38,8 @@ builds a scheduler. Any `SchedulerConfig` field can be set as
 `backend` and `sqlite_path` are read from the file only: these commands print a
 `warning:` on stderr when `TASKFLOW_BACKEND` or `TASKFLOW_SQLITE_PATH` is set.
 An invalid value, or an unknown key in `[taskflow]` or `[taskflow.worker]`,
-exits `1`. `--config` must precede the subcommand.
+exits `1`. `--config` must precede the subcommand, except for `doctor`,
+`web serve` and `notify`, which also accept it after.
 
 ## Exit codes
 
@@ -47,7 +48,8 @@ exits `1`. `--config` must precede the subcommand.
 | `0` | Success (or a healthy `doctor`). |
 | `1` | Operational error: bad config, unreachable backend, unknown id, failed check. |
 | `2` | Usage error: bad arguments, unknown command, destructive command without `--yes`. |
-| `130` | Interrupted with Ctrl+C. |
+| `3` | `worker start` or `scheduler start` stopped, but task code that could not be cancelled was still running and was cut off. Its unfinished tasks were requeued. |
+| `130` | Interrupted with Ctrl+C. `worker start`, `scheduler start` and `web serve` shut down gracefully instead and exit `0`. |
 
 Expected errors print a single `error:` line and, when a next step is known, a
 `hint:` line to stderr. No traceback is shown for user errors. Set
@@ -145,8 +147,9 @@ Starts the web console (the FastAPI app in `taskflow.webadmin`) with uvicorn,
 the same service `python -m taskflow.webadmin` runs. It requires the `web`
 extra; without it the command prints an `error:`/`hint:` pair and exits `1`.
 
-- `--host` binds the server (default `127.0.0.1`).
-- `--port` binds the server (default `8000`).
+- `--host` binds the server (default `TASKFLOW_WEBADMIN_HOST`, then
+  `127.0.0.1`).
+- `--port` binds the server (default `TASKFLOW_WEBADMIN_PORT`, then `8000`).
 - `--config PATH` is accepted for parity with the global option; the console
   itself reads its settings from `TASKFLOW_WEBADMIN_*` environment variables
   (see [web-console.md](web-console.md)).
@@ -196,8 +199,12 @@ taskflow workflow list --status running
 taskflow workflow inspect WORKFLOW_ID
 taskflow workflow graph WORKFLOW_ID          # ASCII DAG; --json for the raw document
 taskflow workflow cancel WORKFLOW_ID
-taskflow workflow retry WORKFLOW_ID
+taskflow workflow retry WORKFLOW_ID --app myapp.tasks
 ```
+
+`workflow retry` enqueues the failed steps again, so it needs `--app`, the
+module that defines their tasks. Without it the command exits `1` and leaves
+the workflow as it was.
 
 ### `dead-letter`
 
@@ -225,8 +232,11 @@ taskflow diagnose --json
 ```bash
 taskflow audit list --action-filter task.retry --limit 50
 taskflow events list --type task.failed --dead
-taskflow events replay --type task.failed --dry-run
+taskflow events replay --type task.failed --dry-run --app myapp.tasks
 ```
+
+`events replay` calls the event handlers in the `--app` module. Without `--app`
+there are no handlers, so nothing is delivered.
 
 ### `config`
 

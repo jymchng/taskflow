@@ -66,7 +66,7 @@ variable:
 | Dispatch batch size (schedules per tick) | `TASKFLOW_WEBADMIN_DISPATCH_BATCH_SIZE` | `100` |
 | Start the scheduler | `TASKFLOW_WEBADMIN_SCHEDULER` | `true` |
 | OpenAPI title | `TASKFLOW_WEBADMIN_TITLE` | `taskflow web console` |
-| API token for submissions | `TASKFLOW_WEBADMIN_API_TOKEN` | none (open access) |
+| API token for changes and submissions | `TASKFLOW_WEBADMIN_API_TOKEN` | none (open access) |
 
 The data directory and database parent are created on startup.
 
@@ -92,7 +92,7 @@ In development the frontend dev server usually proxies `/api` here; in
 production build the SPA and point the service at it:
 
 ```bash
-npm run build                       # writes web/dist
+npm --prefix web run build          # writes web/dist
 TASKFLOW_WEBADMIN_WEB_DIST=web/dist python -m taskflow.webadmin
 ```
 
@@ -134,7 +134,7 @@ OpenAPI document: `/api/openapi.json`.
 | GET | `/api/schedules?limit=&offset=` | One page of schedules, soonest fire first |
 | POST | `/api/schedules` | Create a schedule (`201`) |
 | GET | `/api/schedules/{id}` | One schedule |
-| PATCH | `/api/schedules/{id}` | Update trigger/queue/description/limits/enabled |
+| PATCH | `/api/schedules/{id}` | Update trigger/queue/description/limits/enabled; a paused schedule stays paused unless `enabled` is `true` |
 | DELETE | `/api/schedules/{id}` | Delete (`204`) |
 | POST | `/api/schedules/{id}/pause` | Pause |
 | POST | `/api/schedules/{id}/resume` | Resume from the next fire that is still ahead |
@@ -146,7 +146,7 @@ OpenAPI document: `/api/openapi.json`.
 | GET | `/api/workflows/{id}/graph` | Serializable workflow DAG (nodes, edges, statuses) |
 | GET | `/api/stats` | Schedule/run counters and upcoming fires |
 | POST | `/api/submissions` | Submit a task remotely (`201`; see [remote-submission.md](remote-submission.md)) |
-| GET | `/api/submissions?status=&task=&limit=` | Recent submissions, newest first |
+| GET | `/api/submissions?status=&task=&limit=&offset=` | Recent submissions, newest first |
 | GET | `/api/submissions/{id}` | One submission with result/error and timestamps |
 | DELETE | `/api/submissions/{id}` | Cancel a submission that has not started, or ask one running in this process to stop |
 | GET | `/api/scheduler` | Engine counters, tick timing and effective tuning knobs |
@@ -415,7 +415,7 @@ Every failure uses one envelope with an appropriate HTTP status:
 
 | Status | Codes |
 |---|---|
-| 404 | `schedule_not_found`, `run_not_found`, `task_not_found`, `not_found` |
+| 404 | `schedule_not_found`, `run_not_found`, `workflow_not_found`, `task_not_found`, `not_found` |
 | 405 | `method_not_allowed` |
 | 409 | `task_not_registered`, `scheduler_not_running` |
 | 422 | `validation_error`, `unknown_task`, `invalid_trigger`, `invalid_status`, `payload_too_large` |
@@ -439,11 +439,39 @@ framework errors such as unknown routes or wrong HTTP methods.
   scheduling engine uses for a due fire, because `Scheduler` has no public
   "fire this schedule now" method. The invocation is attributed to the
   schedule and the action is written to the audit log.
-- The service is intentionally single-user. Schedules and runs have no
-  authentication; the remote submission endpoints are guarded only when
-  `TASKFLOW_WEBADMIN_API_TOKEN` is set (see
-  [remote-submission.md](remote-submission.md)). Deploy it behind your own auth
-  proxy if it is exposed beyond localhost.
+- The service is intentionally single-user. Its one shared token protects
+  changes, not viewing (see [API token](#api-token)). Deploy it behind your own
+  auth proxy if it is exposed beyond localhost.
+
+## API token
+
+Without `TASKFLOW_WEBADMIN_API_TOKEN` the whole API is open. The server warns at
+startup when it then listens on more than the local machine, as the Docker image
+does (`TASKFLOW_WEBADMIN_HOST=0.0.0.0`). With a token:
+
+| Request | Token |
+|---|---|
+| Any method other than `GET`, `HEAD` and `OPTIONS` under `/api`: create, edit, delete, pause, resume and run schedules, submit and cancel tasks | required |
+| `GET /api/submissions` and `GET /api/submissions/{id}` | required |
+| Every other `GET`: schedules, runs, workflows, tasks, workers, stats, health | open |
+
+Send it as `Authorization: Bearer <token>` or `X-API-Key: <token>`:
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/schedules/$ID/pause" \
+  -H "Authorization: Bearer $TASKFLOW_WEBADMIN_API_TOKEN"
+```
+
+A missing token is `401 authentication_required`, a wrong one
+`403 invalid_token`. Both are answered before the request body is read, and
+nothing is changed. The rule follows the HTTP method, so it also covers
+endpoints added later, including your own under `/api`.
+
+Viewing includes runs that came from submissions, with their task name, status
+and error text. Task arguments and results are not shown there.
+
+In the console, save the token under Settings. An action refused without it
+says so and links there; a half-filled form keeps its input meanwhile.
 
 ## Development
 

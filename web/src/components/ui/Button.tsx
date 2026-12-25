@@ -40,7 +40,7 @@ export function buttonStyles({
 } = {}): string {
   return cn(
     "inline-flex shrink-0 items-center justify-center rounded-md font-medium transition-colors",
-    "disabled:pointer-events-none disabled:opacity-50",
+    "disabled:pointer-events-none disabled:opacity-50 aria-disabled:cursor-default aria-disabled:opacity-50",
     variant === "link" ? "" : SIZES[size],
     VARIANTS[variant],
     className,

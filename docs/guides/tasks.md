@@ -68,7 +68,7 @@ arguments positionally or via `options`.
 
 ```python
 await handle.wait(timeout=10)          # → TaskState (terminal)
-result = await handle.result(timeout=10)   # value; re-raises task exceptions
+result = await handle.result(timeout=10)   # value, or raises if the task failed
 status = await handle.status()
 await handle.cancel()                  # False: runs in another process, or finished
 info = await handle.info()             # dict snapshot for admin display
@@ -79,9 +79,11 @@ running task is only asked to stop, and only by the process that runs it: there
 it returns `True`, and `handle.wait()` tells how the task ended. In any other
 process it returns `False`, and the task runs on.
 
-`handle.result()` re-raises the task's exception (wrapped as
-`TaskExecutionError` with original type name/traceback when it cannot be
-reconstructed across processes), `TaskCancelledError`, or `TimeoutError`.
+If the task raised, `handle.result()` raises `TaskExecutionError` with the
+original type name (`exc_type_name`), message and `traceback`. It raises
+`TaskCancelledError` for a cancelled task, `TaskTimeoutError` for one that
+exceeded its own timeout, and `TimeoutError` when the `timeout` you passed ends
+first.
 
 ## TaskContext
 

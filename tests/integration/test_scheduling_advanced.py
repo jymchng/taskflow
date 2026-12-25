@@ -297,6 +297,31 @@ async def test_autoscaling_snapshot_and_diagnostics(memory_sandbox) -> None:
     assert report["stalled_invocations"] == []
 
 
+@pytest.mark.integration
+async def test_queue_backlog_is_reported() -> None:
+    from taskflow.scheduler.scheduler import Scheduler
+
+    scheduler = Scheduler(config={"builtin_worker": False, "engine_enabled": False})
+
+    @scheduler.task()
+    async def sample() -> str:
+        return "ok"
+
+    await scheduler.start()
+    try:
+        assert (await scheduler.diagnostics())["queue_backlogs"] == {"default": 0}
+        for delay in (None, None, None, 60):
+            await scheduler.enqueue(sample, delay=delay)
+        assert await scheduler.queue.dequeue(queues=("default",), timeout=1, lease_seconds=60)
+
+        # Ready, delayed and in-flight messages, as in QueueBackend.depths().
+        assert (await scheduler.diagnostics())["queue_backlogs"] == {"default": 4}
+        snapshot = await scheduler.autoscaling_snapshot()
+        assert snapshot["queues"]["default"]["depth"] == 4
+    finally:
+        await scheduler.stop()
+
+
 async def _status_is(scheduler, invocation_id: str, expected: str) -> bool:
 
     invocation = await scheduler.persistence.get_invocation(invocation_id)

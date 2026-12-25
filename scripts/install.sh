@@ -7,9 +7,9 @@
 # the chosen prefix (default: ~/.local) and needs no sudo.
 #
 # Examples:
-#   scripts/install.sh                          # latest taskflow from PyPI
+#   scripts/install.sh                          # the checkout this script is in
 #   scripts/install.sh --version 0.3.0          # a pinned release
-#   scripts/install.sh --from-source .           # this checkout (wheel build)
+#   scripts/install.sh --from-source ../other    # another checkout (wheel build)
 #   scripts/install.sh --prefix /opt/taskflow    # custom prefix
 #   scripts/install.sh --system                 # opt in to sudo/system install
 #   scripts/install.sh --dry-run                # print the plan, change nothing
@@ -22,6 +22,9 @@ set -euo pipefail
 
 PROG="install.sh"
 PACKAGE="taskflow"
+# The name "taskflow" on PyPI belongs to an unrelated OpenStack library, so
+# releases are installed from this repository's tags instead.
+REPO_URL="https://github.com/jymchng/taskflow"
 MIN_PY_MAJOR=3
 MIN_PY_MINOR=12
 DEFAULT_PYTHON="3.12"
@@ -74,8 +77,8 @@ Usage:
   ${PROG} [options]
 
 Options:
-  --version <ver>     taskflow version to install (default: latest release)
-  --from-source <p>   install from a local checkout instead of the package index
+  --version <ver>     install this release from GitHub, e.g. 0.3.0
+  --from-source <p>   install from this checkout (default: the one ${PROG} is in)
   --prefix <dir>      install prefix (default: ~/.local)
   --system            opt in to a system-wide install using sudo/root
   --dry-run           show what would happen without changing anything
@@ -99,6 +102,7 @@ EOF
 # ---------------------------------------------------------------------------
 # argument parsing (manual, so GNU and BSD shells behave the same)
 # ---------------------------------------------------------------------------
+ORIGINAL_ARGS=("$@") # the loop consumes "$@"; --system passes these to sudo
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
@@ -166,6 +170,15 @@ if [ -n "$TASKFLOW_VERSION" ] && [ -n "$FROM_SOURCE" ]; then
     warn "--version is ignored when installing from source"
 fi
 
+if [ -z "$TASKFLOW_VERSION" ] && [ -z "$FROM_SOURCE" ]; then
+    SCRIPT_PATH="${BASH_SOURCE[0]:-}" # empty when the script is piped into bash
+    if [ -f "$SCRIPT_PATH" ] && [ -f "$(dirname "$SCRIPT_PATH")/../src/taskflow/__init__.py" ]; then
+        FROM_SOURCE="$(dirname "$SCRIPT_PATH")/.."
+    else
+        die "nothing to install: ${PROG} is not in a taskflow checkout. Pass --version <ver> for a release or --from-source <path> for a checkout."
+    fi
+fi
+
 if [ -n "$FROM_SOURCE" ]; then
     [ -e "$FROM_SOURCE" ] || die "--from-source path does not exist: $FROM_SOURCE"
     if [ -d "$FROM_SOURCE" ]; then
@@ -185,13 +198,18 @@ if [ "$SYSTEM_INSTALL" -eq 1 ]; then
         fi
         if command -v sudo >/dev/null 2>&1; then
             step "Re-running with sudo for a system-wide install"
-            exec sudo -E env "PATH=$PATH" TASKFLOW_INSTALLER_SYSTEM=1 "$0" "$@"
+            exec sudo -E -H env "PATH=$PATH" TASKFLOW_INSTALLER_SYSTEM=1 "$0" "${ORIGINAL_ARGS[@]}"
         fi
         die "--system needs root or sudo; rerun as root or install sudo"
     fi
     if [ "$PREFIX_SET" -eq 0 ]; then
         PREFIX="/usr/local"
     fi
+    # Other users must be able to run the result: no private umask, and no
+    # managed Python in root's home directory.
+    umask 022
+    export UV_PYTHON_INSTALL_DIR="$PREFIX/share/taskflow/python"
+    export UV_PYTHON_INSTALL_BIN=0
 fi
 
 # ---------------------------------------------------------------------------
@@ -293,7 +311,22 @@ PYTHON=""
 python_ok() {
     # python_ok <exe> -> 0 when it is Python >= 3.12
     local exe="$1"
-    "$exe" -c "import sys; raise SystemExit(0 if sys.version_info >= (${MIN_PY_MAJOR}, ${MIN_PY_MINOR}) else 1)" >/dev/null 2>&1
+    "$exe" -c "import sys; raise SystemExit(0 if sys.version_info >= (${MIN_PY_MAJOR}, ${MIN_PY_MINOR}) else 1)" >/dev/null 2>&1 || return 1
+    [ "$SYSTEM_INSTALL" -eq 0 ] || python_is_public "$exe"
+}
+
+python_is_public() {
+    # A Python inside a private home directory works for its owner only.
+    "$1" - >/dev/null 2>&1 <<'EOF'
+import os, sys
+
+path = os.path.realpath(sys.base_prefix)
+while os.stat(path).st_mode & 0o001:
+    if path == os.path.dirname(path):
+        raise SystemExit(0)
+    path = os.path.dirname(path)
+raise SystemExit(1)
+EOF
 }
 
 find_python() {
@@ -313,25 +346,40 @@ find_python() {
 # ---------------------------------------------------------------------------
 # prefix checks
 # ---------------------------------------------------------------------------
+uses_pip() { [ "$NO_UV" -eq 1 ] && ! have uv; }
+
+can_write_below() {
+    # can_write_below <dir> -> 0 when <dir> is writable, or could be created
+    local dir="$1"
+    while [ ! -e "$dir" ]; do
+        dir="$(dirname "$dir")"
+    done
+    [ -d "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ]
+}
+
 check_prefix() {
-    if [ "$DRY_RUN" -eq 1 ]; then
-        log "    (dry-run) would ensure $PREFIX/bin exists and is writable"
-        return 0
+    # Runs before anything is downloaded, and creates nothing itself.
+    local dir message tools="$PREFIX/share/uv/tools"
+    if uses_pip; then
+        tools="$PREFIX/share/taskflow"
     fi
-    if ! mkdir -p "$PREFIX/bin" 2>/dev/null; then
-        die "cannot create $PREFIX/bin (permission denied). Pick a writable --prefix such as \"$HOME/.local\", or rerun with --system for a system-wide install."
-    fi
-    if [ ! -w "$PREFIX/bin" ]; then
-        die "$PREFIX/bin is not writable. Pick another --prefix or use --system."
-    fi
+    for dir in "$PREFIX/bin" "$tools"; do
+        if ! can_write_below "$dir"; then
+            message="cannot write to $dir. Pick a writable --prefix such as \"$HOME/.local\", or rerun with --system for a system-wide install."
+            [ "$DRY_RUN" -eq 1 ] || die "$message"
+            warn "$message"
+        fi
+    done
 }
 
 # ---------------------------------------------------------------------------
 # uv bootstrap
 # ---------------------------------------------------------------------------
 UV_BIN_DIR="${HOME}/.local/bin"
+UV_BIN=""
 
 ensure_uv() {
+    [ -z "$UV_BIN" ] || return 0
     if have uv; then
         UV_BIN="$(command -v uv)"
         ok "uv already available: $("$UV_BIN" --version 2>/dev/null || echo uv)"
@@ -346,6 +394,11 @@ ensure_uv() {
 bootstrap_uv() {
     local tmp installer first_line
     step "Bootstrapping uv into $UV_BIN_DIR (no sudo needed)"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "    [dry-run] download $UV_INSTALL_URL and run it with UV_INSTALL_DIR=$UV_BIN_DIR"
+        UV_BIN="$UV_BIN_DIR/uv"
+        return 0
+    fi
     if ! have curl && ! have wget; then
         die "need curl or wget to download uv. Install one of them (for Debian/Ubuntu: apt-get install curl ca-certificates) and rerun."
     fi
@@ -378,11 +431,6 @@ bootstrap_uv() {
         warn "no sha256 tool found; the uv installer cannot verify the uv binary checksum"
     fi
 
-    if [ "$DRY_RUN" -eq 1 ]; then
-        log "    [dry-run] UV_INSTALL_DIR=$UV_BIN_DIR sh $installer"
-        UV_BIN="$UV_BIN_DIR/uv"
-        return 0
-    fi
     if ! UV_INSTALL_DIR="$UV_BIN_DIR" sh "$installer"; then
         die "the uv installer failed. Check your network connection or proxy settings and rerun."
     fi
@@ -393,6 +441,17 @@ bootstrap_uv() {
     have uv || die "uv was installed but is not on PATH ($UV_BIN_DIR/uv missing)"
     UV_BIN="$(command -v uv)"
     ok "uv installed: $("$UV_BIN" --version)"
+}
+
+# ---------------------------------------------------------------------------
+# what to install
+# ---------------------------------------------------------------------------
+requirement() {
+    if [ -n "$FROM_SOURCE" ]; then
+        printf '%s' "$FROM_SOURCE"
+    else
+        printf '%s' "$PACKAGE @ $REPO_URL/archive/refs/tags/v${TASKFLOW_VERSION#v}.tar.gz"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -421,7 +480,7 @@ ensure_python() {
     step "Installing a uv-managed Python ${DEFAULT_PYTHON} (no sudo needed)"
     if [ "$DRY_RUN" -eq 1 ]; then
         log "    [dry-run] uv python install ${DEFAULT_PYTHON}"
-        PYTHON="python${DEFAULT_PYTHON}"
+        PYTHON="${UV_PYTHON_INSTALL_DIR:+$UV_PYTHON_INSTALL_DIR/}python${DEFAULT_PYTHON}"
         return 0
     fi
     if ! "$UV_BIN" python install "$DEFAULT_PYTHON"; then
@@ -429,6 +488,9 @@ ensure_python() {
     fi
     PYTHON="$("$UV_BIN" python find --managed-python "$DEFAULT_PYTHON")" ||
         die "uv installed Python ${DEFAULT_PYTHON} but could not locate it"
+    if [ "$SYSTEM_INSTALL" -eq 1 ]; then
+        make_public "$UV_PYTHON_INSTALL_DIR"
+    fi
     ok "Using uv-managed Python: $("$PYTHON" --version 2>&1) at $PYTHON"
 }
 
@@ -436,20 +498,21 @@ ensure_python() {
 # installation
 # ---------------------------------------------------------------------------
 INSTALL_METHOD=""
+VENV_MARKER=".created-by-taskflow-installer"
+
+make_public() {
+    # Files linked from uv's cache keep the mode they were cached with.
+    if [ "$SYSTEM_INSTALL" -eq 1 ]; then
+        run chmod -R go+rX "$@"
+    fi
+}
 
 install_with_uv() {
     local -a args
     export UV_TOOL_BIN_DIR="$PREFIX/bin"
     export UV_TOOL_DIR="$PREFIX/share/uv/tools"
 
-    args=(tool install --force --python "$PYTHON")
-    if [ -n "$FROM_SOURCE" ]; then
-        args+=("$FROM_SOURCE")
-    elif [ -n "$TASKFLOW_VERSION" ]; then
-        args+=("${PACKAGE}==${TASKFLOW_VERSION}")
-    else
-        args+=("$PACKAGE")
-    fi
+    args=(tool install --force --python "$PYTHON" "$(requirement)")
 
     step "Installing taskflow with uv into $PREFIX"
     log "    UV_TOOL_BIN_DIR=$UV_TOOL_BIN_DIR"
@@ -458,43 +521,55 @@ install_with_uv() {
     if ! run "$UV_BIN" "${args[@]}"; then
         die "uv could not install taskflow. See the error above; common causes are no network access or a version that does not exist."
     fi
+    make_public "$UV_TOOL_DIR/$PACKAGE"
     INSTALL_METHOD="uv"
+}
+
+create_venv() {
+    # create_venv <dir>: <dir> must be missing, empty or made by this function.
+    run mkdir -p "$1"
+    [ "$DRY_RUN" -eq 1 ] || : >"$1/$VENV_MARKER"
+    if ! run "$PYTHON" -m venv "$1"; then
+        rm -rf "$1"
+        die "could not create a virtualenv with $PYTHON. See the error above; on Debian/Ubuntu install python3-venv and rerun."
+    fi
 }
 
 install_with_pip() {
     local venv="$PREFIX/share/taskflow/venv"
     local spec
 
-    if [ -n "$FROM_SOURCE" ]; then
-        spec="$FROM_SOURCE"
-    elif [ -n "$TASKFLOW_VERSION" ]; then
-        spec="${PACKAGE}==${TASKFLOW_VERSION}"
-    else
-        spec="$PACKAGE"
-    fi
+    spec="$(requirement)"
 
     if ! "$PYTHON" -m pip --version >/dev/null 2>&1; then
         die "Python at $PYTHON has no pip. Install pip or rerun without --no-uv so uv can manage the environment."
     fi
 
     step "Installing taskflow into a dedicated venv at $venv"
-    if [ -d "$venv" ] && [ ! -x "$venv/bin/python" ]; then
-        die "$venv exists but is not a usable virtualenv; remove it and rerun"
-    fi
-    if [ ! -x "$venv/bin/python" ]; then
-        run "$PYTHON" -m venv "$venv"
+    if [ ! -e "$venv" ] && [ ! -L "$venv" ]; then
+        create_venv "$venv"
+    elif ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
+        if [ -d "$venv" ] && [ ! -L "$venv" ] && [ -z "$(ls -A "$venv")" ]; then
+            create_venv "$venv"
+        elif [ ! -L "$venv" ] && [ -f "$venv/$VENV_MARKER" ]; then
+            log "    Replacing the unusable virtualenv left by an earlier run"
+            run rm -rf "$venv"
+            create_venv "$venv"
+        else
+            die "$venv exists but is not a working virtualenv, and this installer cannot tell that it made it. Remove it if you do not need it, then rerun."
+        fi
     fi
     if ! run "$venv/bin/python" -m pip install --upgrade "$spec"; then
         die "pip could not install taskflow. See the error above."
     fi
     run mkdir -p "$PREFIX/bin"
     run ln -sf "$venv/bin/taskflow" "$PREFIX/bin/taskflow"
+    make_public "$venv"
     INSTALL_METHOD="pip"
 }
 
 install_taskflow() {
-    check_prefix
-    if [ "$NO_UV" -eq 1 ] && ! have uv; then
+    if uses_pip; then
         install_with_pip
     else
         ensure_uv
@@ -541,8 +616,11 @@ verify() {
     if [ "$INSTALL_METHOD" = "pip" ]; then
         log "    rm -rf \"$PREFIX/share/taskflow\" \"$PREFIX/bin/taskflow\""
     else
-        log "    UV_TOOL_DIR=\"$PREFIX/share/uv/tools\" UV_TOOL_BIN_DIR=\"$PREFIX/bin\" uv tool uninstall $PACKAGE"
+        log "    UV_TOOL_DIR=\"$PREFIX/share/uv/tools\" UV_TOOL_BIN_DIR=\"$PREFIX/bin\" \"$UV_BIN\" tool uninstall $PACKAGE"
         log "    # or simply: rm -rf \"$PREFIX/share/uv/tools/$PACKAGE\" \"$PREFIX/bin/taskflow\""
+        if [ "$SYSTEM_INSTALL" -eq 1 ] && [ "${PYTHON#"$UV_PYTHON_INSTALL_DIR/"}" != "$PYTHON" ]; then
+            log "    # and the Python that only taskflow used: rm -rf \"$PREFIX/share/taskflow\""
+        fi
     fi
 }
 
@@ -554,6 +632,7 @@ main() {
     if [ "$DRY_RUN" -eq 1 ]; then
         step "Dry run: no changes will be made"
     fi
+    check_prefix
     ensure_python
     install_taskflow
     verify

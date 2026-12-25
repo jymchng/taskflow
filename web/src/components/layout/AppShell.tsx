@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { Suspense, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Outlet, useLocation } from "react-router-dom";
 
 import { AuthRequiredBanner } from "@/components/auth/AuthRequiredBanner";
@@ -7,6 +7,7 @@ import { CommandPalette } from "@/components/layout/CommandPalette";
 import { RouteFallback } from "@/components/layout/RouteFallback";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { Topbar } from "@/components/layout/Topbar";
+import { useRemovedFocus, type PendingPageFocus } from "@/lib/page-focus";
 
 /**
  * Responsive console frame: persistent sidebar on desktop, a drawer on
@@ -17,12 +18,26 @@ export function AppShell() {
   const [commandOpen, setCommandOpen] = useState(false);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
   const { pathname } = useLocation();
+
+  // New route: its PageHeader takes focus when it appears. A layout effect
+  // runs before that header's own effect; the first load is not a navigation.
+  const pageFocus = useRef<PendingPageFocus | null>(null);
+  const shownPath = useRef(pathname);
+  useLayoutEffect(() => {
+    if (shownPath.current === pathname) return;
+    shownPath.current = pathname;
+    pageFocus.current = {};
+  }, [pathname]);
+  useRemovedFocus(mainRef);
 
   // New route: back to the top, and close transient navigation.
   useEffect(() => {
     window.scrollTo(0, 0);
     setNavOpen(false);
+    // Still pending: the page is loading. Dialogs have handed focus back now.
+    if (pageFocus.current) pageFocus.current.from = document.activeElement;
   }, [pathname]);
 
   // Global command palette shortcut.
@@ -75,14 +90,23 @@ export function AppShell() {
     return () => {
       document.body.style.overflow = originalOverflow;
       document.removeEventListener("keydown", onKeyDown);
-      // Return focus to whatever opened the drawer (usually the menu button).
-      previouslyFocused?.focus();
+      // Return focus to whatever opened the drawer (usually the menu button),
+      // unless a new page's heading already has it.
+      if (document.activeElement === document.body) previouslyFocused?.focus();
     };
   }, [navOpen]);
 
   return (
     <div className="min-h-dvh lg:grid lg:grid-cols-[var(--layout-sidebar)_minmax(0,1fr)]">
-      <a href="#main" className="skip-link">
+      <a
+        href="#main"
+        className="skip-link"
+        onClick={(event) => {
+          // A "#main" history entry would need a second Back to leave the page.
+          event.preventDefault();
+          mainRef.current?.focus();
+        }}
+      >
         Skip to content
       </a>
 
@@ -96,13 +120,14 @@ export function AppShell() {
           onOpenCommand={() => setCommandOpen(true)}
         />
         <main
+          ref={mainRef}
           id="main"
           tabIndex={-1}
           className="mx-auto flex w-full max-w-content flex-1 flex-col gap-4 px-4 py-6 focus:outline-none sm:px-6 lg:px-8 lg:py-8"
         >
           <AuthRequiredBanner />
           <Suspense fallback={<RouteFallback />}>
-            <Outlet />
+            <Outlet context={pageFocus} />
           </Suspense>
         </main>
       </div>

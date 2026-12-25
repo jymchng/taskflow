@@ -61,6 +61,17 @@ export function submissionDurationLabel(
   return "—";
 }
 
+/** Cancelled while it was still waiting, so it has no run and no result. */
+export function cancelledBeforeStart(submission: Submission): boolean {
+  return submission.status === "cancelled" && !submission.started_at;
+}
+
+/** What to show instead of a finish time that is not recorded. */
+export function finishedFallback(submission: Submission): string {
+  if (cancelledBeforeStart(submission)) return "Never started";
+  return isSubmissionTerminal(submission.status) ? "Not recorded" : "Not finished";
+}
+
 /** Cancelling is offered until the invocation is terminal. */
 export function isSubmissionCancellable(status?: string | null): boolean {
   return Boolean(status) && !isSubmissionTerminal(status);

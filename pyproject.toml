@@ -75,7 +75,7 @@ dev = [
 ]
 
 [project.scripts]
-taskflow = "taskflow.cli.main:main"
+taskflow = "taskflow.cli.main:console_main"
 
 [project.urls]
 Homepage = "https://github.com/taskflow/taskflow"

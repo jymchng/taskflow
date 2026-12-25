@@ -63,7 +63,7 @@ Authentication is opt-in and controlled by one environment variable:
 
 | Variable | Meaning |
 |---|---|
-| `TASKFLOW_WEBADMIN_API_TOKEN` | Shared API token. Unset = open access (localhost default); set = required on every `/api/submissions` route. |
+| `TASKFLOW_WEBADMIN_API_TOKEN` | Shared API token. Unset = open access (localhost default); set = required on every `/api/submissions` route, and for every other change (see [web-console.md](web-console.md#api-token)). |
 
 Send the token as either header:
 
@@ -120,12 +120,13 @@ Response `201` (or `200` on an idempotent replay):
   "queue": "reports",
   "priority": 5,
   "submitted_at": "2026-12-21T17:15:00Z",
-  "scheduled_at": "2026-12-21T17:15:00Z",
+  "scheduled_at": null,
   "started_at": null,
   "finished_at": null,
   "attempts": 0,
   "result": null,
-  "error": null
+  "error": null,
+  "arguments_error": null
 }
 ```
 
@@ -153,10 +154,11 @@ may still be `running`: poll it to see how it ends. One that runs in another
 worker process cannot be stopped from here. It and finished submissions return
 `409 not_cancellable`.
 
-### `GET /api/submissions?status=&task=&limit=`
+### `GET /api/submissions?status=&task=&limit=&offset=`
 
 Recent submissions, newest first, tagged as submissions. `status` is an
-invocation state, `task` is a task name, `limit` is `1..500` (default `50`).
+invocation state, `task` is a task name, `limit` is `1..500` (default `50`),
+`offset` skips that many (default `0`).
 Invalid filters are `422`.
 
 ### Errors
@@ -220,9 +222,10 @@ taskflow remote cancel inv_123 --url http://127.0.0.1:8000
 
 `--url` and `--token` default to `TASKFLOW_REMOTE_URL` and
 `TASKFLOW_REMOTE_TOKEN`. The global `--json` flag prints machine-readable
-output for every remote command. `remote cancel` prints the updated submission
-and exits `1` with the service hint when the submission is no longer
-cancellable (finished, or running in another process than the service); usage errors exit `2`.
+output for every remote command.
+`remote cancel` prints the updated submission and exits `1` with the service hint
+when the submission is no longer cancellable (finished, or running in another
+process than the service). Usage errors exit `2`.
 
 ## Topologies
 
@@ -286,7 +289,8 @@ Rules for multi-host:
 ## Security notes
 
 - Set `TASKFLOW_WEBADMIN_API_TOKEN` before binding the service beyond
-  `127.0.0.1`; without it the submission API is open.
+  `127.0.0.1`; without it the whole API is open. With it, viewing schedules,
+  runs and workflows still needs no token.
 - Terminate TLS in front of the service - the token is a bearer secret.
 - The token is not logged, but submitted task arguments are persisted like any
   invocation; do not submit secrets as task arguments.

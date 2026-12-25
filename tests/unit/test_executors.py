@@ -1,8 +1,15 @@
 """Executor tests: callable kinds, timeouts, cancellation, context injection."""
 
 import asyncio
+import contextlib
+import sys
 
+import pytest
+from tests.fixtures.helpers import fast_config
+
+from taskflow import Scheduler, Worker
 from taskflow.core.context import TaskContext, get_current_context
+from taskflow.core.states import TaskState
 from taskflow.core.task import TaskDefinition, classify_callable
 from taskflow.exceptions import TaskTimeoutError
 from taskflow.execution.asyncio_executor import AsyncioExecutor
@@ -208,6 +215,75 @@ async def test_abandon_execution_reports_an_attempt_that_ignores_cancellation():
     assert not await executor.abandon_execution(context.execution_id, timeout=0.05)
     release.set()
     await task
+
+
+@pytest.mark.parametrize("given_up", [False, True])
+async def test_stop_does_not_wait_forever_for_an_attempt_that_ignores_cancellation(
+    monkeypatch, given_up
+):
+    monkeypatch.setattr("taskflow.execution.base._UNWIND_TIMEOUT", 0.05)
+    executor = AsyncioExecutor(concurrency=1)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def stubborn() -> str:
+        started.set()
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+        return "finished"
+
+    context = _context()
+    task = asyncio.create_task(executor.execute(_definition(stubborn), (), {}, context))
+    await started.wait()
+    if given_up:
+        assert not await executor.abandon_execution(context.execution_id, timeout=0.05)
+    try:
+        # An attempt given up before is not waited for again: the grace would show.
+        await asyncio.wait_for(executor.stop(grace=3600 if given_up else 0), timeout=30)
+        assert context.is_cancelled()
+        assert executor.active_count == 1  # still running, and still reported
+    finally:
+        release.set()
+    assert (await task).result == "finished"
+    assert executor.active_count == 0
+    assert not executor._abandoned
+
+
+async def test_scheduler_stop_closes_backends_despite_a_stubborn_task(monkeypatch):
+    monkeypatch.setattr("taskflow.execution.base._UNWIND_TIMEOUT", 0.05)
+    # ``taskflow.worker`` is also the name of a decorator, so not by dotted path.
+    monkeypatch.setattr(sys.modules[Worker.__module__], "_ABANDON_TIMEOUT", 0.05)
+    scheduler = Scheduler(config=fast_config(builtin_worker=False))
+    started, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    @scheduler.task(name="stubborn")
+    async def stubborn() -> None:
+        started.set()
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await release.wait()
+
+    close = scheduler.persistence.close
+
+    async def observed_close() -> None:
+        await close()
+        closed.set()
+
+    monkeypatch.setattr(scheduler.persistence, "close", observed_close)
+    await scheduler.start()
+    worker = Worker(scheduler=scheduler, poll_timeout=0.02)
+    await worker.start()
+    handle = await scheduler.enqueue("stubborn")
+    await started.wait()
+    try:
+        await worker.stop(grace=0)
+        # The worker has handed the task back; stopping changes nothing about it.
+        invocation = await scheduler.persistence.get_invocation(handle.id)
+        assert invocation.status is TaskState.QUEUED
+        await asyncio.wait_for(scheduler.stop(grace=0), timeout=30)
+        assert closed.is_set()
+    finally:
+        release.set()
 
 
 async def test_thread_executor_runs_sync_functions():

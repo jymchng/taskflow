@@ -14,6 +14,7 @@ WorkingDirectory=/opt/myapp
 ExecStart=/opt/myapp/.venv/bin/taskflow --config /etc/myapp/taskflow.toml scheduler start --app myapp.tasks
 KillSignal=SIGTERM
 TimeoutStopSec=20
+SuccessExitStatus=3
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1

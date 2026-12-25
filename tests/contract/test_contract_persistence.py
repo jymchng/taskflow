@@ -19,6 +19,7 @@ from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import TaskMessage
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
 from taskflow.dispatcher.dispatcher import _message_from_json
+from taskflow.exceptions import BackendUnavailableError
 from taskflow.persistence.models import (
     DeadLetterRecord,
     EventRecord,
@@ -1005,6 +1006,65 @@ async def test_coordination_lease_sets(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_concurrent_callers_fill_a_lease_set_to_its_limit(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+
+    async def try_add(member: str, ttl: float = 3600) -> bool:
+        now = await coordination.now()
+        return await coordination.lease_set_try_add("s", member, limit=3, ttl=ttl, now=now)
+
+    # Nobody stands aside: exactly the free places are taken, at the first try.
+    added = await asyncio.gather(*(try_add(f"e{i}") for i in range(12)))
+    assert sum(added) == 3
+    holder = f"e{added.index(True)}"
+    assert not await try_add(holder)
+    assert await coordination.lease_set_count("s", now=await coordination.now()) == 3
+    await coordination.lease_set_remove("s", holder)
+    assert not await try_add(f"e{added.index(True, added.index(True) + 1)}")  # already in
+    assert await try_add("next", ttl=0.05)
+    assert not await try_add("too-many")
+    await asyncio.sleep(0.1)
+    assert await try_add("after-expiry")
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_lease_set_renewal_extends_only_present_members(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    for key, member in (("a", "e1"), ("a", "e2"), ("b", "e1")):
+        now = await coordination.now()
+        assert await coordination.lease_set_add(key, member, ttl=3600, now=now)
+    await coordination.lease_set_renew(
+        [("a", "e1"), ("b", "e1"), ("b", "released"), ("c", "unknown")],
+        ttl=-1,  # ends the renewed ones at once, which shows without waiting
+        now=await coordination.now(),
+    )
+    now = await coordination.now()
+    assert await coordination.lease_set_has("a", "e2", now=now)
+    assert await coordination.lease_set_count("a", now=now) == 1
+    assert await coordination.lease_set_count("b", now=now) == 0
+    assert await coordination.lease_set_count("c", now=now) == 0
+
+    # Longer than the first lease, and nothing that is not there is added.
+    now = await coordination.now()
+    assert await coordination.lease_set_add("d", "e1", ttl=1, now=now)
+    await coordination.lease_set_renew(
+        [("d", "e1"), ("d", "released")], ttl=3600, now=await coordination.now()
+    )
+    await asyncio.sleep(1.1)
+    now = await coordination.now()
+    assert await coordination.lease_set_has("d", "e1", now=now)
+    assert await coordination.lease_set_count("d", now=now) == 1
+
+    # A shorter lease in the same set does not shorten the others.
+    assert await coordination.lease_set_add("d", "short", ttl=0.05, now=now)
+    await asyncio.sleep(2.1)  # Redis keeps a key for a second more
+    now = await coordination.now()
+    assert await coordination.lease_set_count("d", now=now) == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_sliding_window_counts_are_isolated_per_key(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()
@@ -1024,6 +1084,24 @@ async def test_sliding_window_counts_are_isolated_per_key(stack):
     assert await coordination.record_and_count(
         "fast", window=0.05, now=await coordination.now()
     ) == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_sliding_window_does_not_record_refused_events(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+
+    async def record(limit: int) -> int:
+        now = await coordination.now()
+        return await coordination.record_and_count("s", window=3600, now=now, limit_hint=limit)
+
+    # Exactly the limit gets in, also when the calls are concurrent.
+    counts = await asyncio.gather(*(record(3) for _ in range(10)))
+    assert sorted(counts) == [1, 2, 3] + [4] * 7
+    assert await record(3) == 4
+    assert await record(5) == 4  # three events are in the window, plus this one
+    assert await record(0) == 5  # no limit: always recorded
+    assert await record(0) == 6
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
@@ -1273,6 +1351,61 @@ async def test_postgres_instances_starting_together_do_not_deadlock(stack):
     persistence, _results, _coord = stack
     for _ in range(5):
         await asyncio.gather(*(persistence.connect() for _ in range(8)))
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_start_does_not_wait_for_running_transactions(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    pool = await persistence._connect_pool()
+    async with pool.connection() as busy, busy.transaction():
+        await busy.execute("LOCK TABLE tf_invocations, tf_schedules IN ROW EXCLUSIVE MODE")
+        # Also a backup, which reads every table, must not hold up a start.
+        await busy.execute("LOCK TABLE tf_events, tf_outbox IN ACCESS SHARE MODE")
+        await asyncio.wait_for(persistence.connect(), timeout=20)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_upgrade_does_not_deadlock_with_running_transactions(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    # As an earlier version left it: something is missing on two tables.
+    await persistence._execute("DROP INDEX tf_inv_task_idx")
+    await persistence._execute("ALTER TABLE tf_schedules DROP COLUMN tenant")
+
+    pool = await persistence._connect_pool()
+    async with pool.connection() as busy:
+        async with busy.transaction():
+            await busy.execute("LOCK TABLE tf_schedules IN ROW EXCLUSIVE MODE")
+            upgrade = asyncio.create_task(persistence.connect())
+            waiting = "SELECT 1 AS n FROM pg_locks WHERE NOT granted AND relation = 'tf_schedules'::regclass"
+            while not upgrade.done() and await persistence._fetchone(waiting) is None:
+                await asyncio.sleep(0.01)
+            # The upgrade waits for us; it must not hold what we need next.
+            await busy.execute("LOCK TABLE tf_invocations IN ROW EXCLUSIVE MODE")
+        await upgrade
+    assert await persistence._fetchone(
+        "SELECT to_regclass('tf_inv_task_idx') AS found, count(tenant) AS n FROM tf_schedules"
+    ) == {"found": "tf_inv_task_idx", "n": 0}
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_upgrade_gives_up_on_a_table_in_use(stack, monkeypatch):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    await persistence._execute("ALTER TABLE tf_schedules DROP COLUMN tenant")
+    pool = await persistence._connect_pool()
+    monkeypatch.setattr("taskflow.backends.postgres._TABLE_WAIT_SECONDS", 0.05)
+    async with pool.connection() as busy, busy.transaction():
+        await busy.execute("LOCK TABLE tf_schedules IN ACCESS SHARE MODE")
+        with pytest.raises(BackendUnavailableError, match="another transaction uses the table") as info:
+            await persistence.connect()
+    assert "tf_schedules ADD COLUMN" in info.value.context["statement"]
+    await persistence.connect()  # goes on where it stopped
+    await persistence._fetchone("SELECT count(tenant) FROM tf_schedules")
 
 
 @pytest.mark.postgres

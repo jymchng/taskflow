@@ -66,8 +66,9 @@ services.
 2. Bump version in `src/taskflow/__init__.py` (semver), update CHANGELOG.
 3. `python -m build` → verify sdist/wheel; `twine check dist/*`.
 4. Tag `vX.Y.Z`, draft GitHub release with CHANGELOG notes.
-5. `twine upload dist/*` to PyPI; confirm `pip install taskflow==X.Y.Z`
-   in a clean venv and run the examples.
+5. Attach `dist/*` to the GitHub release (the name `taskflow` on PyPI belongs to
+   another project); confirm `scripts/install.sh --version X.Y.Z` in a clean
+   environment and run the examples.
 6. Regenerate docs if API changed; update `docs/api/index.md`.
 
 ## Compatibility rules between releases

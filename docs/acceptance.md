@@ -94,7 +94,7 @@ applicable to this delivery.
 | OBS-002 | Trace context across queues where supported | PASS | 0.1.0 traceparent header propagation (OTel-optional) |
 | OBS-003 | Vendor-neutral metrics | PASS | in-memory collector + Prometheus adapter; new engine/overlap/misfire counters |
 | OBS-004 | Liveness vs readiness distinguished | PASS | 0.1.0 health registry |
-| OBS-005 | Schedule lag and queue age measurable | PASS | engine misfire counters + `autoscaling_snapshot` oldest-age fields |
+| OBS-005 | Schedule lag and queue age measurable | PARTIAL | Schedule lag: engine misfire counters. Queue age: not measured; `oldest_message_age` in `autoscaling_snapshot` is always `None` |
 | OBS-006 | Workflow reconstructible from history | PASS | `workflow_graph` + persisted per-step state (`test_workflow_graph_reflects_state`) |
 
 ## 24.8 Security

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
@@ -331,24 +332,15 @@ CREATE TABLE IF NOT EXISTS tf_lease_sets (
 
 # Earlier versions stored checkpoints and events as JSONB, which refuses NaN and
 # "\u0000" and rewrites some numbers. Their instances work with TEXT columns too.
-_DDL_JSON_TEXT = """
-DO $$
-DECLARE tab record;
-BEGIN
-  FOR tab IN
-    SELECT table_name, string_agg(format(
-      'ALTER %1$I DROP DEFAULT, ALTER %1$I TYPE TEXT USING %1$I::text, ALTER %1$I SET DEFAULT ''{}''',
-      column_name), ', ') AS changes
-    FROM information_schema.columns
-    WHERE table_schema = current_schema() AND data_type = 'jsonb'
-      AND table_name IN ('tf_checkpoints', 'tf_events')
-      AND column_name IN ('payload_json', 'attributes_json')
-    GROUP BY table_name
-  LOOP
-    EXECUTE format('ALTER TABLE %I ', tab.table_name) || tab.changes;
-  END LOOP;
-END $$;
-"""
+_JSON_TEXT_COLUMNS = {
+    "tf_checkpoints": ("payload_json",),
+    "tf_events": ("payload_json", "attributes_json"),
+}
+
+# What one statement of _DDL creates: a table, an index, or a column of a table.
+_CREATES = re.compile(
+    r"(?:CREATE (?:TABLE|INDEX)|ALTER TABLE (?P<table>\w+) ADD COLUMN) IF NOT EXISTS (?P<name>\w+)"
+)
 
 
 class _PGBase:
@@ -437,19 +429,85 @@ class _PGBase:
         return _make
 
 
+# How long an upgrade waits for a table that others use, in seconds. Everybody else
+# who needs the table waits behind it, so the start fails rather than going on.
+_TABLE_WAIT_SECONDS = 30
+# How long a start waits for another instance's upgrade, which may be rewriting a
+# large table. That blocks nobody.
+_UPGRADE_WAIT_SECONDS = 1800
+
+
 class _PGSchema:
     @staticmethod
     async def ensure(pool: Any) -> None:
-        # The advisory lock keeps instances that start together from deadlocking.
-        # The JSON conversion is a separate transaction, so rewriting a long
-        # event log locks no other table.
+        """Create what is missing in the schema, one statement per transaction.
+
+        Even with IF NOT EXISTS, a statement locks its table before it finds that
+        there is nothing to do, so an up-to-date schema gets no statement at all.
+        A transaction that collects such locks deadlocks with the work of running
+        instances; these hold one at a time.
+        """
         async with pool.connection() as conn:
-            for ddl in (_DDL, _DDL_JSON_TEXT):
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended('taskflow:schema', 0))"
+            while await _PGSchema._missing(conn):
+                # Instances that start together take turns, so look again.
+                await _PGSchema._within(
+                    conn,
+                    _UPGRADE_WAIT_SECONDS,
+                    "SELECT pg_advisory_xact_lock(hashtextextended('taskflow:schema', 0))",
+                    "another instance is still upgrading the PostgreSQL schema",
                 )
-                await conn.execute(ddl)
+                for statement in (await _PGSchema._missing(conn))[:1]:
+                    await _PGSchema._within(
+                        conn,
+                        _TABLE_WAIT_SECONDS,
+                        statement,
+                        "cannot upgrade the PostgreSQL schema: another transaction uses the table",
+                    )
                 await conn.commit()
+
+    @staticmethod
+    async def _within(conn: Any, seconds: float, statement: str, problem: str) -> None:
+        """Run *statement*, waiting at most *seconds* for its lock."""
+        from psycopg.errors import LockNotAvailable
+
+        await conn.execute(f"SET LOCAL lock_timeout = {int(seconds * 1000)}")
+        try:
+            await conn.execute(statement)
+        except LockNotAvailable as exc:
+            raise BackendUnavailableError(
+                f"{problem} (waited {seconds:g} s)",
+                hint="start it again when long transactions, such as a backup, have ended",
+                context={"statement": " ".join(statement.split())[:200]},
+            ) from exc
+
+    @staticmethod
+    async def _missing(conn: Any) -> list[str]:
+        """The statements this database still needs, in order."""
+        cursor = await conn.execute(
+            """SELECT NULL AS parent, relname AS name, NULL AS type
+                 FROM pg_class WHERE relnamespace = current_schema()::regnamespace
+               UNION ALL
+               SELECT c.relname, a.attname, format_type(a.atttypid, NULL)
+                 FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+                WHERE c.relnamespace = current_schema()::regnamespace
+                  AND a.attnum > 0 AND NOT a.attisdropped"""
+        )
+        found = {(row["parent"], row["name"]): row["type"] for row in await cursor.fetchall()}
+        needed = []
+        for statement in _DDL.split(";"):
+            creates = _CREATES.search(statement)
+            if creates and (creates["table"], creates["name"]) not in found:
+                needed.append(statement)
+        for table, columns in _JSON_TEXT_COLUMNS.items():
+            changes = [
+                f"ALTER {column} DROP DEFAULT, ALTER {column} TYPE TEXT USING {column}::text, "
+                f"ALTER {column} SET DEFAULT '{{}}'"
+                for column in columns
+                if found.get((table, column)) == "jsonb"
+            ]
+            if changes:
+                needed.append(f"ALTER TABLE {table} {', '.join(changes)}")
+        return needed
 
 
 class PostgresQueue(_PGBase):
@@ -1836,9 +1894,9 @@ class PostgresCoordination(_PGBase):
     ) -> int:
         now_ts = to_utc(now).timestamp()
         async def txn(cursor: Any) -> int:
+            # Concurrent callers do not see each other's uncommitted events.
             await cursor.execute(
-                "INSERT INTO tf_rate_events (name, ts, expires) VALUES (%s,%s,%s)",
-                (key, now_ts, now_ts + window),
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"tf_rate_events:{key}",)
             )
             await cursor.execute(
                 "DELETE FROM tf_rate_events WHERE name=%s AND ts <= %s", (key, now_ts - window)
@@ -1848,7 +1906,13 @@ class PostgresCoordination(_PGBase):
                 (key, now_ts - window),
             )
             row = await cursor.fetchone()
-            return int(_describe(cursor, row)["n"])
+            count = int(_describe(cursor, row)["n"]) + 1
+            if not 0 < limit_hint < count:
+                await cursor.execute(
+                    "INSERT INTO tf_rate_events (name, ts, expires) VALUES (%s,%s,%s)",
+                    (key, now_ts, now_ts + window),
+                )
+            return count
 
         return await self._transaction(txn)
 
@@ -1899,6 +1963,50 @@ class PostgresCoordination(_PGBase):
             "DELETE FROM tf_lease_sets WHERE key=%s AND member=%s", (key, member)
         )
         return _update_count(status) > 0
+
+    async def lease_set_try_add(
+        self, key: str, member: str, *, limit: int, ttl: float, now: datetime
+    ) -> bool:
+        now_ts = to_utc(now).timestamp()
+
+        async def txn(cursor: Any) -> bool:
+            # Concurrent callers do not see each other's uncommitted members.
+            await cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"tf_lease_sets:{key}",)
+            )
+            await cursor.execute(
+                "DELETE FROM tf_lease_sets WHERE key=%s AND expires <= %s", (key, now_ts)
+            )
+            await cursor.execute(
+                """INSERT INTO tf_lease_sets (key, member, expires)
+                   SELECT %s, %s, %s
+                   WHERE (SELECT COUNT(*) FROM tf_lease_sets WHERE key=%s) < %s
+                   ON CONFLICT (key, member) DO NOTHING""",
+                (key, member, now_ts + ttl, key, limit),
+            )
+            return bool(cursor.rowcount > 0)
+
+        return bool(await self._transaction(txn))
+
+    async def lease_set_renew(
+        self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
+    ) -> None:
+        # Locked in one order, so that two workers renewing together cannot deadlock.
+        await self._execute(
+            """WITH held AS (
+                   SELECT s.key, s.member FROM tf_lease_sets s
+                   JOIN unnest(%s::text[], %s::text[]) AS l(key, member)
+                     ON s.key = l.key AND s.member = l.member
+                   ORDER BY s.key, s.member FOR UPDATE OF s
+               )
+               UPDATE tf_lease_sets SET expires = %s
+               WHERE (key, member) IN (SELECT key, member FROM held)""",
+            (
+                [key for key, _ in leases],
+                [member for _, member in leases],
+                to_utc(now).timestamp() + ttl,
+            ),
+        )
 
     async def lease_set_count(self, key: str, *, now: datetime) -> int:
         row = await self._fetchone(

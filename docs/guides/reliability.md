@@ -86,6 +86,9 @@ async def call_external_api(): ...
 - With a distributed coordination backend (Redis/PostgreSQL/SQLite), limits
   are enforced across workers via atomic primitives; with memory coordination
   they are process-local (documented per backend in docs/backends/).
+- Concurrency slots shared between workers have a lease, which the worker renews
+  with its heartbeat for as long as the task runs. The slots of a worker that
+  dies come free after 5 minutes, or after `lease_seconds` if that is longer.
 - A rate limit unsatisfied within `rate_wait_timeout` fails the attempt with
   `RateLimitExceededError` — which follows retry policy.
 

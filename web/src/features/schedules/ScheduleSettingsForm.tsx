@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Save } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorState } from "@/components/common/ErrorState";
 import {
@@ -15,6 +15,7 @@ import {
   useToast,
 } from "@/components/ui";
 import { api, normalizeError } from "@/lib/api";
+import { useKeepDraft, useKeptDraft } from "@/lib/kept-draft";
 import { queryKeys } from "@/lib/queries";
 import type {
   ApiErrorShape,
@@ -55,12 +56,13 @@ export function ScheduleSettingsForm({ schedule }: { schedule: Schedule }) {
     [schedule],
   );
 
-  const [editing, setEditing] = useState(false);
-  const [triggerDraft, setTriggerDraft] = useState<TriggerDraft>(
-    baseline.trigger,
-  );
-  const [queue, setQueue] = useState(baseline.queue);
-  const [description, setDescription] = useState(baseline.description);
+  const draftKey = `schedule:${schedule.id}`;
+  const kept = useKeptDraft<typeof baseline>(draftKey);
+  const start = kept ?? baseline;
+  const [editing, setEditing] = useState(kept !== undefined);
+  const [triggerDraft, setTriggerDraft] = useState<TriggerDraft>(start.trigger);
+  const [queue, setQueue] = useState(start.queue);
+  const [description, setDescription] = useState(start.description);
   const [triggerErrors, setTriggerErrors] = useState<TriggerErrors>();
   const [formError, setFormError] = useState<ApiErrorShape | null>(null);
   const [showSummary, setShowSummary] = useState(false);
@@ -74,12 +76,14 @@ export function ScheduleSettingsForm({ schedule }: { schedule: Schedule }) {
         JSON.stringify(triggerDraft) !== JSON.stringify(baseline.trigger)));
 
   const { confirmDiscard } = useDirtyGuard(dirty);
+  useKeepDraft(draftKey, { trigger: triggerDraft, queue, description }, dirty);
 
   // Edit, Cancel and Save unmount with the view they belong to. Hand focus to
-  // its replacement, unless the user has already moved on.
+  // its replacement, unless the user has already moved on. Synchronous, so it
+  // comes before the shell's fallback to the page heading.
   const cardRef = useRef<HTMLDivElement>(null);
   const wasEditing = useRef(editing);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (wasEditing.current === editing) return;
     wasEditing.current = editing;
     if (document.activeElement !== document.body) return;

@@ -11,6 +11,7 @@ Configuration comes from ``TASKFLOW_WEBADMIN_*`` environment variables (see
 from __future__ import annotations
 
 from taskflow.webadmin import create_app
+from taskflow.webadmin.auth import warn_if_open
 from taskflow.webadmin.settings import Settings
 
 
@@ -23,6 +24,7 @@ def main() -> None:
             "uvicorn is not installed; install the web extra: pip install 'taskflow[web]'"
         ) from exc
     settings = Settings.from_env()
+    warn_if_open(settings.host, settings.api_token)
     app = create_app(settings)
     uvicorn.run(app, host=settings.host, port=settings.port)
 

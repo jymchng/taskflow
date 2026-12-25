@@ -1,6 +1,6 @@
 # Backend reference: PostgreSQL
 
-**Extras:** `pip install taskflow[postgres]` · **Requires:** PostgreSQL 14+.
+**Extras:** `pip install -e ".[postgres]"` · **Requires:** PostgreSQL 14+.
 
 ## Purpose
 
@@ -28,7 +28,8 @@ Tables are created on first connect (`tf_*` prefix): `tf_messages`,
 `tf_invocations`, `tf_executions`, `tf_schedules`, `tf_workers`,
 `tf_results`, `tf_dead_letters`, `tf_idempotency`, `tf_outbox`,
 `tf_workflows`, `tf_locks`, `tf_counters`, `tf_rate_events`,
-`tf_token_buckets`, `tf_lease_sets`.
+`tf_token_buckets`, `tf_lease_sets`, `tf_events`, `tf_event_consumers`,
+`tf_checkpoints`, `tf_audit_log`.
 
 ## Capabilities
 
@@ -51,18 +52,21 @@ live server:
 TASKFLOW_TEST_POSTGRES_URL=postgresql://... pytest -m postgres
 ```
 
-**The 0.2.0 delivery environment did not include a live PostgreSQL
-server**, so the backend's contract suite was not executed there; the code is
-complete and the SQL follows the same tested patterns as the SQLite backend.
-The v2 contract suite runs on memory and SQLite by default. Run the gated
-suite against your instance before production use (DELIVERY.md records this
-limitation).
+CI runs it, including the v2 contract suite, against PostgreSQL 16. Replication,
+failover and managed services are not covered: run the suite against your own
+instance before production use.
 
 ## Operational notes
 
 - Use a dedicated schema/database; tables use the `tf_` prefix.
 - `autovacuum` handles the high-churn message/invocation tables; monitor
   bloat on `tf_messages`.
+- Starting an instance on an up-to-date database locks no table. An upgrade adds
+  what is missing one statement at a time, each in its own transaction. Such a
+  statement waits up to 30 seconds for transactions that use its table, and
+  everybody else who needs the table waits behind it. After that the start fails
+  with `BackendUnavailableError`; the next start goes on from there. Do not
+  upgrade during a backup.
 - Pool sizes: keep `pool_size` ≥ worker concurrency per process.
 - Claims use `now()` (server clock) — worker host clock drift is tolerated.
 - Checkpoint and event payloads are stored as JSON text (`TEXT`), so every value

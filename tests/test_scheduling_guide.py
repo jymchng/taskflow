@@ -5,9 +5,11 @@ from __future__ import annotations
 import ast
 import inspect
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from taskflow.core.states import ScheduleStatus
 from taskflow.scheduler.scheduler import Scheduler
 
 GUIDE = Path(__file__).resolve().parents[1] / "docs" / "guides" / "scheduling.md"
@@ -64,3 +66,29 @@ async def test_the_guide_examples_run_in_order():
         ("reports.refresh", "cron"),
         ("reports.refresh", "interval"),
     ]
+
+
+async def test_the_guide_finds_one_shots_dropped_by_0_3_0(capsys):
+    [source] = [code for _line, code in _examples() if 'status="completed"' in code]
+    scheduler = Scheduler(config={"builtin_worker": False, "engine_enabled": False})
+    scheduler.register(lambda: None, name="report")
+    await scheduler.start()
+    try:
+        run_at = datetime.now(UTC) + timedelta(hours=1)
+        dropped = await scheduler.schedule_once("report", run_at=run_at)
+        cancelled = await scheduler.schedule_once("report", run_at=run_at)
+        await scheduler.schedule_once("report", run_at=run_at)
+        for record in (await scheduler.list_schedules()).items:
+            if record.options["invocation_id"] == dropped.id:
+                # What the engine of 0.3.0 wrote when it came too late.
+                record.status = ScheduleStatus.COMPLETED
+                record.last_run_at = run_at
+                await scheduler.persistence.save_schedule(record)
+            elif record.options["invocation_id"] == cancelled.id:
+                await scheduler.cancel_schedule(record.id)
+        code = compile(source, str(GUIDE), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        capsys.readouterr()
+        await eval(code, {"scheduler": scheduler})
+    finally:
+        await scheduler.stop()
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines()] == [dropped.id]

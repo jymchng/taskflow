@@ -181,7 +181,7 @@ Events are best-effort notifications, distinct from middleware:
 from taskflow.events import TaskSucceeded, WorkerLost, EventBus
 
 unsub = scheduler.on(TaskSucceeded, lambda event: metrics.incr("done"))
-await scheduler.on(WorkerLost, alert_oncall)        # async handlers supported
+scheduler.on(WorkerLost, alert_oncall)              # async handlers supported
 unsub()                                             # unsubscribe
 ```
 

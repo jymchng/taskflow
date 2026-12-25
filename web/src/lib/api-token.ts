@@ -89,7 +89,8 @@ let authRequired = false;
 
 /**
  * Record that the API rejected the console's credentials. The banner reads
- * this through `useSyncExternalStore`; a later successful request clears it.
+ * this through `useSyncExternalStore`; the API client clears it once the API
+ * accepts the token.
  */
 export function markAuthRequired(required = true): void {
   if (authRequired === required) return;
