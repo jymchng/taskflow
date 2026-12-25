@@ -1,5 +1,6 @@
 """Contract suite for PersistenceBackend + CoordinationBackend + ResultStore."""
 
+import dataclasses
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -316,6 +317,67 @@ async def test_result_store(stack):
     assert loaded is not None and loaded.payload == b'{"value": 42}'
     await results.delete_result("r1")
     assert await results.get_result("r1") is None
+
+
+@pytest.mark.parametrize("expires", [True, False], ids=["expiring", "permanent"])
+@pytest.mark.parametrize("result_type", ["return", "exception", "cancelled", "timeout"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_result_record_round_trips_every_field(stack, result_type, expires):
+    _persistence, results, _coord = stack
+    await results.connect()
+    now = datetime.now(tz=UTC)
+    expected = ResultRecord(
+        invocation_id="r1",
+        payload=b'\x00\xff"binary"',
+        format="custom-format",
+        result_type=result_type,
+        created_at=now - timedelta(seconds=5),
+        expires_at=now + timedelta(seconds=60) if expires else None,
+    )
+    await results.save_result(dataclasses.replace(expected))
+    loaded = await results.get_result("r1")
+    assert loaded is not None
+    for field in dataclasses.fields(ResultRecord):
+        want, got = getattr(expected, field.name), getattr(loaded, field.name)
+        if isinstance(want, datetime):
+            # Backends store epoch floats; allow for their rounding.
+            assert abs(got - want) < timedelta(milliseconds=1), field.name
+        else:
+            assert got == want, field.name
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_reads_results_of_older_versions(stack):
+    _persistence, results, _coord = stack
+    await results.connect()
+    # Exactly what earlier versions wrote: JSON-encoded values, no expires_at.
+    await results.client.hset(results.key("res", "old"), mapping={
+        "payload": '"NDI="', "format": '"json"', "result_type": '"return"',
+        "created_at": "1766634300.25",
+    })
+    loaded = await results.get_result("old")
+    assert loaded == ResultRecord(
+        invocation_id="old", payload=b"42", format="json", result_type="return",
+        created_at=datetime.fromtimestamp(1766634300.25, tz=UTC), expires_at=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_result_ttl_follows_the_latest_record(stack):
+    _persistence, results, _coord = stack
+    await results.connect()
+    record = ResultRecord(
+        invocation_id="r", payload=b"1", format="json", result_type="return",
+        expires_at=datetime.now(tz=UTC) + timedelta(seconds=60),
+    )
+    await results.save_result(record)
+    assert 0 < await results.client.ttl(results.key("res", "r")) <= 61
+    await results.save_result(dataclasses.replace(record, expires_at=None))
+    assert await results.client.ttl(results.key("res", "r")) == -1
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)

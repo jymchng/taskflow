@@ -50,6 +50,10 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
+- Redis result store: `handle.result()` works again. Results were read back with
+  JSON quotes around their format and type, so every result failed with
+  `ConfigurationError`. Results stored by earlier versions become readable,
+  `expires_at` is kept, and overwriting a result also replaces its TTL.
 
 ### Performance
 
