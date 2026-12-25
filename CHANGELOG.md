@@ -52,6 +52,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- `handle.result()` no longer loses the error type and traceback of a task that
+  failed a moment earlier: it waits up to one second for the stored error. A
+  timed-out task without a stored error raises `TaskTimeoutError`.
 - Web console: an open dialog no longer moves keyboard focus when the page
   behind it re-renders, for example on each poll of a running submission.
 - An unknown key in `[taskflow.worker]` (`WorkerConfig.from_dict`) is a
