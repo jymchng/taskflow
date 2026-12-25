@@ -1,10 +1,11 @@
 import { CornerDownLeft } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import { Dialog, Input } from "@/components/ui";
 import { cn } from "@/lib/cn";
 import { commandItems } from "@/lib/navigation";
+import { confirmLeave } from "@/lib/navigation-guard";
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -17,6 +18,7 @@ export interface CommandPaletteProps {
  */
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const navigate = useNavigate();
+  const { pathname, search } = useLocation();
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
@@ -42,7 +44,8 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 
   const choose = (to: string) => {
     onOpenChange(false);
-    navigate(to);
+    // Like links: the page already open is not a departure.
+    if (to === pathname + search || confirmLeave()) navigate(to);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {

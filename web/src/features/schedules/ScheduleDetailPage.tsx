@@ -67,8 +67,14 @@ export function ScheduleDetailPage() {
 
   if (scheduleQuery.isLoading) return <DetailSkeleton />;
 
-  if (scheduleQuery.error) {
-    const error = normalizeError(scheduleQuery.error);
+  const schedule = scheduleQuery.data;
+  const error = scheduleQuery.error
+    ? normalizeError(scheduleQuery.error)
+    : null;
+
+  // Only a failed first load replaces the page. Once there is data, a failed
+  // refetch must not unmount the settings form, which may hold unsaved edits.
+  if (error && !schedule) {
     const notFound =
       error.code === "schedule_not_found" || error.code === "not_found";
     return (
@@ -112,7 +118,6 @@ export function ScheduleDetailPage() {
     );
   }
 
-  const schedule = scheduleQuery.data;
   if (!schedule) return null;
 
   const trigger = describeTrigger(schedule.trigger);
@@ -143,6 +148,14 @@ export function ScheduleDetailPage() {
           />
         }
       />
+
+      {error && (
+        <ErrorState
+          title="Couldn't refresh the schedule"
+          error={error}
+          onRetry={() => void scheduleQuery.refetch()}
+        />
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <ScheduleStateBadge schedule={schedule} />

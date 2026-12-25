@@ -24,7 +24,7 @@ web/src/features/schedules/
   TriggerEditor.tsx        cron / interval / once builder (remembers drafts)
   json.ts                  args/kwargs parsing and shape validation
   JsonField.tsx            monospace JSON editor with inline errors
-  useDirtyGuard.ts         beforeunload + in-app link guard for unsaved forms
+  useDirtyGuard.ts         unsaved-changes guard: unload, links, command palette
   useScheduleMutations.ts  optimistic pause/resume, run-now, delete
   ScheduleActions.tsx      lifecycle buttons + delete confirmation dialog
   ScheduleStateBadge.tsx   schedule and run status badges
@@ -134,8 +134,8 @@ There is no local test runner for this slice. `npm run typecheck` and
 - `PATCH /api/schedules/{id}` accepts trigger, queue, description and enabled
   only - task, args and kwargs are fixed at creation. The detail editor does
   not offer them.
-- The dirty guard intercepts links and page unloads; browser back/forward
-  inside the SPA is not intercepted.
+- The dirty guard intercepts links, the command palette and page unloads;
+  browser back/forward inside the SPA is not intercepted.
 - Upcoming runs are whatever `/api/stats` reports for the schedule plus the
   schedule's `next_fire_at`; the console does not project future cron fires.
 - `run-now` has no schedule state to optimistically update; it toasts the
