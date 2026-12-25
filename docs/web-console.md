@@ -185,6 +185,12 @@ code `validation_error`. The numeric bounds are also in the OpenAPI document.
 | interval `seconds` | `0.000001` to `250000000000` | microsecond resolution; year 9999 |
 | `run_at` | years 1 to 9999 in UTC | Python `datetime` range |
 
+A `queue` must match `^[A-Za-z0-9_.-]{1,100}$` when creating or updating a
+schedule and when submitting a task; anything else, including an empty string,
+returns `422` with code `validation_error`. Omit it (or send `null`) for the
+default queue, or to keep the current one on update. A schedule stored earlier
+with an invalid name can still be read, paused and given a valid queue.
+
 A combination that computes a date past year 9999 returns `422` with code
 `invalid_trigger`.
 

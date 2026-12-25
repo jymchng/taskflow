@@ -13,9 +13,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
-from taskflow._utils import to_utc
+from taskflow._utils import QUEUE_NAME_PATTERN, to_utc, validate_queue_name
 
 __all__ = [
     "CronTriggerIn",
@@ -72,6 +72,12 @@ MIN_INTERVAL_SECONDS = 0.000001
 MAX_DURATION_SECONDS = 250_000_000_000
 
 MaxRuns = Annotated[int, Field(gt=0, le=INT32_MAX)]
+#: For requests only: responses must still show a bad name that is already stored.
+QueueName = Annotated[
+    str,
+    AfterValidator(validate_queue_name),
+    Field(json_schema_extra={"pattern": QUEUE_NAME_PATTERN.pattern}),
+]
 
 
 class _StrictModel(BaseModel):
@@ -143,7 +149,7 @@ class ScheduleCreate(_StrictModel):
     trigger: TriggerIn
     args: list[Any] = Field(default_factory=list)
     kwargs: dict[str, Any] = Field(default_factory=dict)
-    queue: str | None = None
+    queue: QueueName | None = None
     description: str | None = None
     max_runs: MaxRuns | None = None
     misfire_policy: MisfirePolicy | None = None
@@ -160,7 +166,7 @@ class ScheduleCreate(_StrictModel):
 
 class SchedulePatch(_StrictModel):
     trigger: TriggerIn | None = None
-    queue: str | None = None
+    queue: QueueName | None = None
     description: str | None = None
     max_runs: MaxRuns | None = None
     misfire_policy: MisfirePolicy | None = None
@@ -179,7 +185,7 @@ class SubmissionCreate(_StrictModel):
     task_name: str = Field(min_length=1)
     args: list[Any] = Field(default_factory=list)
     kwargs: dict[str, Any] = Field(default_factory=dict)
-    queue: str | None = None
+    queue: QueueName | None = None
     priority: int | None = Field(default=None, ge=INT32_MIN, le=INT32_MAX)
     delay: float | None = Field(default=None, ge=0, le=MAX_DURATION_SECONDS)
     idempotency_key: str | None = Field(default=None, min_length=1)

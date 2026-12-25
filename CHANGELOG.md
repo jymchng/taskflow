@@ -54,6 +54,10 @@ versions follow [Semantic Versioning](https://semver.org).
   for example) no longer makes `GET /api/submissions` and
   `GET /api/submissions/{id}` return 500. The result is returned in its stored
   tagged form; see `docs/remote-submission.md`.
+- Web console API: creating or updating a schedule with an invalid `queue` name
+  returns 422 instead of storing it.
+  Submissions report it as `validation_error` (was `invalid_submission`) and no
+  longer accept an empty `queue`.
 - Web console API: out-of-range `offset`, `priority`, `delay`, `max_runs`,
   interval `seconds` and `run_at` values, and timezone names such as
   `Europe`, return 422 instead of 500. The bounds are in the OpenAPI document

@@ -1692,7 +1692,8 @@
           "queue": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,100}$"
               },
               {
                 "type": "null"
@@ -1957,7 +1958,8 @@
           "queue": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,100}$"
               },
               {
                 "type": "null"
@@ -2145,7 +2147,8 @@
           "queue": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,100}$"
               },
               {
                 "type": "null"

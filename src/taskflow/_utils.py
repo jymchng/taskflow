@@ -69,7 +69,7 @@ def validate_task_name(name: str) -> str:
 
 
 def validate_queue_name(name: str) -> str:
-    if not QUEUE_NAME_PATTERN.match(name):
+    if not QUEUE_NAME_PATTERN.fullmatch(name):  # `$` alone allows a final newline
         raise ValueError(f"invalid queue name {name!r}: must match {QUEUE_NAME_PATTERN.pattern}")
     return name
 
