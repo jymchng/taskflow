@@ -621,7 +621,6 @@ class Scheduler:
             tags=tuple(tags) or definition.tags,
         )
         await self.middlewares.run_before_enqueue(invocation, definition)
-        await self.persistence.save_invocation(invocation)
         spec = ScheduleSpec(
             trigger={"type": "once", "run_at": run_at_utc.isoformat()},
             timezone="UTC",
@@ -635,7 +634,7 @@ class Scheduler:
             kwargs=dict(call_kwargs),
             options={"invocation_id": invocation_id},
         )
-        await self._create_schedule(definition.name, spec, invocation_id=invocation_id)
+        await self._create_schedule(definition.name, spec, invocation=invocation)
         self.events.emit(
             _event(
                 "TaskScheduled",
@@ -1052,8 +1051,9 @@ class Scheduler:
         return await self._create_schedule(definition.name, spec)
 
     async def _create_schedule(
-        self, task_name: str, spec: ScheduleSpec, *, invocation_id: str | None = None
+        self, task_name: str, spec: ScheduleSpec, *, invocation: TaskInvocation | None = None
     ) -> Schedule:
+        invocation_id = invocation.id if invocation is not None else None
         now = await self.persistence.now()
         timezone = spec.timezone or self.config.timezone
         trigger = build_trigger(spec.trigger, default_timezone=timezone)  # validates
@@ -1064,7 +1064,7 @@ class Scheduler:
             last_fire=None,
         )
         if invocation_id is not None and isinstance(trigger, OnceTrigger):
-            # Its run is already stored, so the fire is owed even if run_at has
+            # Its run is stored with it, so the fire is owed even if run_at has
             # passed, before the call or while saving.
             initial = to_utc(trigger.run_at)
         queue_name = spec.queue or self.router.route(task_name, definition=self.registry.get_or_none(task_name))
@@ -1092,7 +1092,13 @@ class Scheduler:
             description=spec.description,
             options={**(spec.options or {}), **({"invocation_id": invocation_id} if invocation_id else {})},
         )
-        await self.persistence.save_schedule(record)
+        if invocation is None:
+            await self.persistence.save_schedule(record)
+        elif _saves_run_with_schedule(self.persistence):
+            await self.persistence.save_scheduled_invocation(invocation, record)
+        else:
+            await self.persistence.save_invocation(invocation)
+            await self.persistence.save_schedule(record)
         self._note_schedule_saved(record)
         return Schedule(self, record)
 
@@ -1817,6 +1823,21 @@ def _event(name: str, /, **fields: Any) -> Any:
 
     cls = getattr(_events, name)
     return cls(**fields)
+
+
+def _saves_run_with_schedule(persistence: Any) -> bool:
+    """Whether ``save_scheduled_invocation`` exists and may replace both saves.
+
+    Not when a subclass or wrapper changed only the single saves: its code has
+    to run for one-offs too.
+    """
+    if not callable(getattr(persistence, "save_scheduled_invocation", None)):
+        return False
+    names = ("save_scheduled_invocation", "save_invocation", "save_schedule")
+    owners = {
+        next((c for c in type(persistence).__mro__ if name in vars(c)), None) for name in names
+    }
+    return len(owners) == 1
 
 
 def _owed_one_off(record: ScheduleRecord, trigger: Any) -> datetime | None:

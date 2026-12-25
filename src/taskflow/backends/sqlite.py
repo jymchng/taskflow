@@ -773,12 +773,7 @@ class SQLitePersistence:
 
         def _write() -> None:
             def txn(conn: sqlite3.Connection) -> None:
-                columns = ", ".join(row)
-                marks = ", ".join(f":{c}" for c in row)
-                conn.execute(
-                    f"INSERT OR REPLACE INTO invocations ({columns}) VALUES ({marks})",
-                    dict(row),
-                )
+                _insert_invocation(conn, row)
                 if dispatch is not None:
                     from taskflow.dispatcher.dispatcher import message_to_json
 
@@ -1145,6 +1140,16 @@ class SQLitePersistence:
 
     # -- schedules ------------------------------------------------------------
     async def save_schedule(self, record: ScheduleRecord) -> None:
+        await self._write_schedule(record)
+
+    async def save_scheduled_invocation(
+        self, invocation: TaskInvocation, schedule: ScheduleRecord
+    ) -> None:
+        await self._write_schedule(schedule, invocation)
+
+    async def _write_schedule(
+        self, record: ScheduleRecord, invocation: TaskInvocation | None = None
+    ) -> None:
         def _write() -> None:
             def txn(conn: sqlite3.Connection) -> None:
                 existing = conn.execute(
@@ -1160,6 +1165,8 @@ class SQLitePersistence:
                     f"INSERT OR REPLACE INTO schedules ({columns}) VALUES ({marks})",
                     dict(payload),
                 )
+                if invocation is not None:
+                    _insert_invocation(conn, _invocation_to_row(invocation, self._serializer))
 
             self._db.transaction(txn)
 
@@ -2141,6 +2148,12 @@ class SQLiteCoordination:
 # ====================================================================== #
 # Row <-> model helpers
 # ====================================================================== #
+def _insert_invocation(conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+    columns = ", ".join(row)
+    marks = ", ".join(f":{c}" for c in row)
+    conn.execute(f"INSERT OR REPLACE INTO invocations ({columns}) VALUES ({marks})", dict(row))
+
+
 def _invocation_to_row(invocation: TaskInvocation, serializer: JSONSerializer) -> dict[str, Any]:
     return {
         "id": invocation.id,

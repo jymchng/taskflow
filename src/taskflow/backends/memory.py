@@ -623,6 +623,16 @@ class MemoryPersistence:
 
     # -- schedules ---------------------------------------------------------
     async def save_schedule(self, record: ScheduleRecord) -> None:
+        await self._write_schedule(record)
+
+    async def save_scheduled_invocation(
+        self, invocation: TaskInvocation, schedule: ScheduleRecord
+    ) -> None:
+        await self._write_schedule(schedule, invocation)
+
+    async def _write_schedule(
+        self, record: ScheduleRecord, invocation: TaskInvocation | None = None
+    ) -> None:
         async with self._lock:
             existing = self._schedules.get(record.id)
             if existing is not None and record.revision == existing.revision:
@@ -630,6 +640,8 @@ class MemoryPersistence:
                 record.revision = existing.revision + 1
             record.updated_at = utcnow()
             self._schedules[record.id] = record
+            if invocation is not None:
+                self._invocations[invocation.id] = invocation
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         async with self._lock:

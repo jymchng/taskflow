@@ -52,6 +52,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
+  write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
+  between the two writes left a run that stayed `scheduled` forever. Custom
+  backends work as before and can add `save_scheduled_invocation` for this.
 - One-shot runs (`schedule_once`, `enqueue_at`, `once` schedules in the web
   console) are no longer lost when `run_at` has passed or passes while they are
   saved: they run at once, subject to the misfire policy. Pausing and resuming,

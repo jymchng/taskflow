@@ -226,6 +226,16 @@ class PersistenceBackend(Protocol):
 
     # -- schedules -------------------------------------------------------
     async def save_schedule(self, record: ScheduleRecord) -> None: ...
+    async def save_scheduled_invocation(
+        self, invocation: TaskInvocation, schedule: ScheduleRecord
+    ) -> None:
+        """Save a one-off's run and its schedule: both are stored, or neither.
+
+        Optional. Without it the scheduler calls ``save_invocation`` and then
+        ``save_schedule``, and a process that dies in between leaves a run that
+        never fires.
+        """
+        ...
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None: ...
     async def list_schedules(
         self, *, status: Any | None = None, limit: int = 100, offset: int = 0

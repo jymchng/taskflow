@@ -86,6 +86,11 @@ backend is first-class: implement the protocol, pass the suite, ship it.
   `owner.fence`, and `start_execution` atomically marks the invocation's other
   running executions `LOST`. Without the capability workers never pass `owner`,
   log a warning, and cannot stop a stale worker from overwriting a newer claim.
+- **One-offs**: implement `save_scheduled_invocation(invocation, schedule)` so
+  that both records are stored or neither. It is optional: without it, or if a
+  subclass of a built-in backend overrides only `save_invocation` or
+  `save_schedule`, the scheduler makes the two saves one after the other, and a
+  process that dies in between leaves a run that never fires.
 - **Fencing**: monotonic per-claim counters; persisted across releases of the
   lock/message so tokens never repeat.
 
