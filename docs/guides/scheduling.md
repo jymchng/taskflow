@@ -66,6 +66,31 @@ while (page := await scheduler.list_schedules(status="active", offset=offset)).i
 `taskflow schedule resume <id>` does the same. In the web console, pause the
 schedule first, then resume it.
 
+Version 0.3.0 and earlier also dropped a one-shot that the scheduler reached more
+than about a second late, for example because none was running at `run_at`. Its
+schedule is `completed` although nothing ran, and its invocation stays
+`scheduled`. Resuming such a schedule does nothing. Find them with:
+
+```python
+offset = 0
+while (page := await scheduler.list_schedules(status="completed", offset=offset)).items:
+    for record in page.items:
+        if (
+            record.trigger.get("type") == "once"
+            and record.run_count == 0
+            and record.last_run_at is not None
+            and "invocation_id" in record.options
+        ):
+            run = await scheduler.persistence.get_invocation(record.options["invocation_id"])
+            if run is not None and run.status.value == "scheduled":
+                print(run.id, run.task_name, record.trigger["run_at"])
+                # Give up the old run, so that nothing waits for it any longer:
+                #   await scheduler.task_handle(run.id).cancel()
+                # And if the work is still needed, enqueue it as a new run:
+                #   await scheduler.enqueue(run.task_name, *run.args, queue=run.queue, **run.kwargs)
+    offset += len(page.items)
+```
+
 Earlier versions could also leave a `scheduled` invocation without any schedule,
 if the process died while `schedule_once` was saving. Nothing can fire it, and it
 looks the same as one whose schedule was deleted on purpose, so it is not

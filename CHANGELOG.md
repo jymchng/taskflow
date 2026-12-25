@@ -84,6 +84,9 @@ versions follow [Semantic Versioning](https://semver.org).
 - SQLite: blocking synchronous tasks no longer hold up the store. They shared a
   small thread pool (8 threads on 4 CPUs) with it, so when they filled it, leases
   were not renewed and a stopping worker could not hand its tasks back.
+- Docs: `docs/guides/scheduling.md` shows how to find the one-shot runs that 0.3.0
+  dropped when no scheduler was running at their `run_at`. The upgrade note
+  covered only those whose schedule is still `active`.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.
