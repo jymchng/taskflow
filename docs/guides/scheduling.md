@@ -66,6 +66,11 @@ while (page := await scheduler.list_schedules(status="active", offset=offset)).i
 `taskflow schedule resume <id>` does the same. In the web console, pause the
 schedule first, then resume it.
 
+Earlier versions could also leave a `scheduled` invocation without any schedule,
+if the process died while `schedule_once` was saving. Nothing can fire it, and it
+looks the same as one whose schedule was deleted on purpose, so it is not
+repaired. Cancel it, and enqueue the work again if it is still needed.
+
 ## Intervals: fixed-rate vs fixed-delay
 
 ```python
