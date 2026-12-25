@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from taskflow.webadmin import create_app
@@ -72,3 +73,15 @@ def test_cache_headers_for_shell_and_hashed_assets(tmp_path: Path) -> None:
         etag = client.get("/").headers["etag"]
         revalidated = client.get("/", headers={"if-none-match": etag})
         assert revalidated.status_code == 304
+
+
+@pytest.mark.parametrize("prefix", ["/", "/schedules/", "/assets/"])
+@pytest.mark.parametrize("name", ["%00", "a%00b", "a" * 5000], ids=["nul", "inner-nul", "long"])
+def test_a_path_no_file_can_have_is_not_found(tmp_path: Path, prefix: str, name: str) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "data", web_dist_dir=_dist(tmp_path), scheduler_enabled=False
+    )
+    with TestClient(create_app(settings), raise_server_exceptions=False) as client:
+        response = client.get(prefix + name)
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"

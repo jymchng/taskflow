@@ -39,6 +39,8 @@ versions follow [Semantic Versioning](https://semver.org).
   message, unchanged). Custom signatures may return any object; values are
   coerced to strings and long ones hashed so headers stay bounded. See
   `docs/guides/advanced-reliability.md`.
+- Web console: a request body far above `payload_max_bytes` gets a
+  `413 payload_too_large` before it is read to the end.
 
 ### Changed
 

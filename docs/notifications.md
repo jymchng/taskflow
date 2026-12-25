@@ -79,6 +79,7 @@ export TASKFLOW_NOTIFY_DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/...
 
 The adapter POSTs `{"content": "**title**\nbody"}` as JSON to the webhook.
 Discord limits message content to 2000 characters; the adapter truncates.
+Mentions such as `@everyone` are shown but notify nobody.
 
 ### Email (SMTP)
 

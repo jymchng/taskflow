@@ -6,6 +6,7 @@ never included in reprs, results or error messages.
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -31,8 +32,8 @@ _MAX_TEXT = 4096
 def _urllib_post(
     url: str, data: bytes, headers: dict[str, str], timeout: float
 ) -> tuple[int, str]:
-    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
+        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
@@ -44,6 +45,9 @@ def _urllib_post(
         raise NotificationError(f"telegram API unreachable: {exc.reason}") from exc
     except OSError as exc:
         raise NotificationError(f"telegram API failed: {exc}") from exc
+    except (ValueError, http.client.InvalidURL):
+        # These errors quote the URL, which contains the secret.
+        raise NotificationError("the telegram bot token is not valid") from None
 
 
 class TelegramNotifier:

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi import status as http_status
 
 from taskflow.webadmin.auth import require_api_token
+from taskflow.webadmin.body_limit import LimitedBodyRoute
 from taskflow.webadmin.schemas import (
     MAX_OFFSET,
     ErrorResponse,
@@ -67,11 +68,12 @@ _SERVER: dict[int | str, dict[str, object]] = {
     500: {"model": ErrorResponse, "description": "Unexpected server error."},
 }
 
-router = APIRouter(prefix="/api")
+router = APIRouter(prefix="/api", route_class=LimitedBodyRoute)
 # Changes need the API token through `auth.TokenForChanges`. Submissions need it
 # for reading too, hence this dependency; when no API token is
 # configured `require_api_token` is a no-op (open localhost default).
 submissions_router = APIRouter(
+    route_class=LimitedBodyRoute,
     prefix="/submissions",
     tags=["submissions"],
     dependencies=[Depends(require_api_token)],
