@@ -23,5 +23,6 @@ extended syntax without taxing the core.
 - Extended cron syntax requires `taskflow[cron]`; basic five-field covers the
   PRD's stated requirement set.
 - DST handling: nonexistent local times resolve with fold=0 semantics;
+  repeated ones follow the vixie-cron convention on both evaluation paths;
   documented in the cron module docstring and tested.
 

@@ -68,6 +68,10 @@ from taskflow.workflow.workflow import Step, Workflow, WorkflowHandle
 
 logger = logging.getLogger("taskflow.scheduler")
 
+_UNSUCCESSFUL = frozenset({TaskState.FAILED, TaskState.TIMED_OUT, TaskState.CANCELLED})
+#: How long ``result()`` waits for the error of a task already marked unsuccessful.
+_RESULT_GRACE_SECONDS = 1.0
+
 __all__ = ["Scheduler"]
 
 
@@ -110,7 +114,9 @@ class Scheduler:
         self.queue = queue or _default_queue_backend()
         self.persistence = persistence or _default_persistence_backend()
         self.results = results or _default_result_backend()
-        self.executor = executor or AsyncioExecutor(concurrency=self.config.worker_concurrency)
+        self.executor = executor or AsyncioExecutor(
+            concurrency=self.config.executor_concurrency()
+        )
         self.router = _normalize_router(routing, self.config)
         self.serializers = SerializerRegistry(
             json_allowed_imports=self.config.serialization_allowed_imports or None,
@@ -1234,25 +1240,31 @@ class Scheduler:
                 await asyncio.sleep(self.config.result_poll_interval)
 
     async def handle_result(self, invocation_id: str, timeout: float | None) -> Any:
-        from taskflow.exceptions import TaskCancelledError, TaskExecutionError
+        from taskflow.exceptions import TaskCancelledError, TaskExecutionError, TaskTimeoutError
 
-        deadline = None
-        if timeout is not None:
-            deadline = asyncio.get_running_loop().time() + timeout
+        clock = asyncio.get_running_loop().time
+        deadline = None if timeout is None else clock() + timeout
+        give_up: float | None = None
         while True:
             record = await self.results.get_result(invocation_id)
             if record is not None:
                 return self._unpack_result(record)
             invocation = await self.persistence.get_invocation(invocation_id)
-            if invocation is not None and invocation.status in (TaskState.FAILED, TaskState.TIMED_OUT):
-                raise TaskExecutionError(
-                    invocation.last_error or f"task {invocation.task_name} failed",
-                    exc_type_name="TaskExecutionError",
-                )
-            if invocation is not None and invocation.status is TaskState.CANCELLED:
-                raise TaskCancelledError(f"task {invocation.task_name} was cancelled")
+            if invocation is not None and invocation.status in _UNSUCCESSFUL:
+                # Workers store the error just after the status, so give it a
+                # moment before settling for the summary on the record.
+                if give_up is None:
+                    ran = invocation.started_at is not None
+                    give_up = clock() + (_RESULT_GRACE_SECONDS if ran else 0.0)
+                if clock() >= give_up or (deadline is not None and clock() >= deadline):
+                    if invocation.status is TaskState.CANCELLED:
+                        raise TaskCancelledError(f"task {invocation.task_name} was cancelled")
+                    message = invocation.last_error or f"task {invocation.task_name} failed"
+                    if invocation.status is TaskState.TIMED_OUT:
+                        raise TaskTimeoutError(message)
+                    raise TaskExecutionError(message, exc_type_name="TaskExecutionError")
             if deadline is not None:
-                remaining = deadline - asyncio.get_running_loop().time()
+                remaining = deadline - clock()
                 if remaining <= 0:
                     raise TimeoutError(f"result for task {invocation_id} not available within the timeout")
                 await asyncio.sleep(min(self.config.result_poll_interval, remaining))
@@ -1715,12 +1727,7 @@ class Scheduler:
             return 0
         resumed = 0
         for document in page.items:
-            # Backends return either document dicts (sqlite/redis/postgres)
-            # or WorkflowRecord objects (memory); extract the id from either.
-            if isinstance(document, dict):
-                workflow_id = document.get("id")
-            else:
-                workflow_id = getattr(document, "id", None)
+            workflow_id = document.get("id")
             if workflow_id is None:
                 continue
             try:

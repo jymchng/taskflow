@@ -35,6 +35,7 @@ from taskflow.persistence.models import (
     CheckpointRecord,
     DeadLetterRecord,
     EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -301,8 +302,11 @@ CREATE TABLE IF NOT EXISTS tf_counters (
 
 CREATE TABLE IF NOT EXISTS tf_rate_events (
     name TEXT NOT NULL,
-    ts DOUBLE PRECISION NOT NULL
+    ts DOUBLE PRECISION NOT NULL,
+    expires DOUBLE PRECISION
 );
+-- Additive migration: the end of each event's own window (NULL in older rows).
+ALTER TABLE tf_rate_events ADD COLUMN IF NOT EXISTS expires DOUBLE PRECISION;
 CREATE INDEX IF NOT EXISTS tf_rate_events_idx ON tf_rate_events (name, ts);
 
 CREATE TABLE IF NOT EXISTS tf_token_buckets (
@@ -668,6 +672,7 @@ class PostgresPersistence(_PGBase):
             json_queries=True,
             dead_letter=True,
             idempotency=True,
+            fenced_transitions=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -721,6 +726,7 @@ class PostgresPersistence(_PGBase):
         next_retry_at: datetime | None = None,
         last_error: str | None = None,
         result_id: str | None = None,
+        owner: ExecutionClaim | None = None,
     ) -> TaskInvocation | None:
         expected = sorted(state.value for state in expected_from)
         sets: list[str] = ["status=%s", "updated_at=(SELECT EXTRACT(EPOCH FROM now()))"]
@@ -747,12 +753,25 @@ class PostgresPersistence(_PGBase):
             sets.append("result_id=%s")
             params.append(result_id)
 
+        owned = ""
+        owner_params: tuple[Any, ...] = ()
+        if owner is not None:
+            owned = """AND EXISTS (SELECT 1 FROM tf_executions
+                       WHERE id=%s AND fence=%s AND status='running')"""
+            owner_params = (owner.execution_id, owner.fence)
+
         async def txn(cursor: Any) -> TaskInvocation | None:
+            if owner is not None:
+                # Lock first: the UPDATE then reads the execution in a fresh
+                # snapshot, after any concurrent claim or recovery committed.
+                await cursor.execute(
+                    "SELECT 1 FROM tf_invocations WHERE id=%s FOR UPDATE", (invocation_id,)
+                )
             await cursor.execute(
                 f"""UPDATE tf_invocations SET {', '.join(sets)}
-                    WHERE id=%s AND status = ANY(%s)
+                    WHERE id=%s AND status = ANY(%s) {owned}
                     RETURNING *""",
-                (*params, invocation_id, expected),
+                (*params, invocation_id, expected, *owner_params),
             )
             row = await cursor.fetchone()
             return _row_to_invocation(_describe(cursor, row), self._serializer) if row else None
@@ -840,8 +859,12 @@ class PostgresPersistence(_PGBase):
 
         async def txn(cursor: Any) -> TaskInvocation | None:
             await cursor.execute(
-                """INSERT INTO tf_idempotency (key, invocation_id, expires_at) VALUES (%s,%s,%s)
-                   ON CONFLICT (key) DO NOTHING""",
+                # Take the key when it is free or expired. The row lock makes
+                # concurrent callers re-check the expiry after the winner commits.
+                """INSERT INTO tf_idempotency AS k (key, invocation_id, expires_at) VALUES (%s,%s,%s)
+                   ON CONFLICT (key) DO UPDATE SET invocation_id=EXCLUDED.invocation_id,
+                       expires_at=EXCLUDED.expires_at
+                   WHERE k.expires_at <= (SELECT EXTRACT(EPOCH FROM now()))""",
                 (key, invocation.id, to_utc(expires_at).timestamp()),
             )
             if cursor.rowcount == 0:
@@ -873,29 +896,42 @@ class PostgresPersistence(_PGBase):
 
     # -- executions ----------------------------------------------------------
     async def start_execution(self, record: ExecutionRecord) -> None:
-        await self._execute(
-            """INSERT INTO tf_executions
-               (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
-                result_ref, error, exc_type, traceback, fence, lease_expires)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (id) DO NOTHING""",
-            (
-                record.id,
-                record.invocation_id,
-                record.attempt,
-                record.status.value,
-                record.worker_id,
-                record.started_at.timestamp() if record.started_at else None,
-                record.finished_at.timestamp() if record.finished_at else None,
-                record.duration,
-                record.result_ref,
-                record.error,
-                record.exc_type,
-                record.traceback,
-                record.fence,
-                record.lease_expires_at.timestamp() if record.lease_expires_at else None,
-            ),
-        )
+        async def txn(cursor: Any) -> None:
+            # Serializes concurrent starts, so each one sees the previous claim.
+            await cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (record.invocation_id,)
+            )
+            await cursor.execute(
+                """UPDATE tf_executions
+                   SET status='lost', finished_at=(SELECT EXTRACT(EPOCH FROM now()))
+                   WHERE invocation_id=%s AND status='running' AND id<>%s""",
+                (record.invocation_id, record.id),
+            )
+            await cursor.execute(
+                """INSERT INTO tf_executions
+                   (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
+                    result_ref, error, exc_type, traceback, fence, lease_expires)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (id) DO NOTHING""",
+                (
+                    record.id,
+                    record.invocation_id,
+                    record.attempt,
+                    record.status.value,
+                    record.worker_id,
+                    record.started_at.timestamp() if record.started_at else None,
+                    record.finished_at.timestamp() if record.finished_at else None,
+                    record.duration,
+                    record.result_ref,
+                    record.error,
+                    record.exc_type,
+                    record.traceback,
+                    record.fence,
+                    record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+                ),
+            )
+
+        await self._transaction(txn)
 
     async def complete_execution(
         self,
@@ -927,6 +963,17 @@ class PostgresPersistence(_PGBase):
             ),
         )
         return _update_count(status_msg) > 0
+
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        status = await self._execute(
+            """UPDATE tf_executions
+               SET lease_expires=(SELECT EXTRACT(EPOCH FROM now())) + %s
+               WHERE id=%s AND fence=%s AND status='running'""",
+            (lease_seconds, execution_id, fence),
+        )
+        return _update_count(status) > 0
 
     async def get_execution_history(
         self, invocation_id: str, *, limit: int = 50, offset: int = 0
@@ -1696,8 +1743,13 @@ class PostgresCoordination(_PGBase):
     ) -> int:
         now_ts = to_utc(now).timestamp()
         async def txn(cursor: Any) -> int:
-            await cursor.execute("INSERT INTO tf_rate_events (name, ts) VALUES (%s,%s)", (key, now_ts))
-            await cursor.execute("DELETE FROM tf_rate_events WHERE ts <= %s", (now_ts - window,))
+            await cursor.execute(
+                "INSERT INTO tf_rate_events (name, ts, expires) VALUES (%s,%s,%s)",
+                (key, now_ts, now_ts + window),
+            )
+            await cursor.execute(
+                "DELETE FROM tf_rate_events WHERE name=%s AND ts <= %s", (key, now_ts - window)
+            )
             await cursor.execute(
                 "SELECT COUNT(*) AS n FROM tf_rate_events WHERE name=%s AND ts > %s",
                 (key, now_ts - window),
@@ -1773,7 +1825,10 @@ class PostgresCoordination(_PGBase):
         await self._execute("DELETE FROM tf_lease_sets WHERE expires <= %s", (to_utc(now).timestamp(),))
         await self._execute("DELETE FROM tf_counters WHERE expires <= %s", (to_utc(now).timestamp(),))
         await self._execute(
-            "DELETE FROM tf_rate_events WHERE ts <= %s", (to_utc(now).timestamp() - 3600,)
+            # Rows without an expiry come from older versions; keep the former rule.
+            """DELETE FROM tf_rate_events
+               WHERE expires <= %s OR (expires IS NULL AND ts <= %s)""",
+            (to_utc(now).timestamp(), to_utc(now).timestamp() - 3600),
         )
         return {"cleaned": 3}
 

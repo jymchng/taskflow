@@ -13,6 +13,7 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
+from taskflow.notifications._blocking import BlockingCalls
 from taskflow.notifications.protocols import (
     DeliveryResult,
     Notification,
@@ -63,6 +64,7 @@ class DiscordNotifier:
         self._webhook_url = webhook_url.strip()
         self._timeout = timeout
         self._transport: DiscordTransport = transport or _urllib_post
+        self._blocking = BlockingCalls(self.name)
         self._username = username
 
     def __repr__(self) -> str:
@@ -85,7 +87,9 @@ class DiscordNotifier:
             "Content-Type": "application/json",
             "User-Agent": "taskflow-notify",
         }
-        status, body = self._transport(self._webhook_url, data, headers, self._timeout)
+        status, body = await self._blocking.run(
+            lambda: self._transport(self._webhook_url, data, headers, self._timeout)
+        )
         if not 200 <= status < 300:
             raise NotificationError(f"discord webhook returned HTTP {status}: {body[:200]}")
         return DeliveryResult(

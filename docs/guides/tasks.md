@@ -102,6 +102,11 @@ def crunch(numbers: list[int]): ...
 
 Blocking code never runs on the event loop. Process mode requires
 module-level, picklable tasks and does not support `TaskContext` injection.
+A child process that dies (killed, out of memory, `os._exit`) fails only the
+attempt it was running; that attempt follows the task's retry policy, and other
+process tasks carry on. The next attempt gets a new child. If the operating
+system kills children under memory pressure, lower the executor's concurrency:
+retries alone will only repeat the crash.
 Timeouts for thread/process tasks mark the attempt `timed_out` but cannot
 kill the worker thread — see
 [architecture/guarantees.md](../architecture/guarantees.md#timeouts-and-termination).

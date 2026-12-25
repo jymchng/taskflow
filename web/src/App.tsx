@@ -32,6 +32,16 @@ const RunDetailPage = lazy(() =>
     default: module.RunDetailPage,
   })),
 );
+const WorkflowsPage = lazy(() =>
+  import("@/pages/WorkflowsPage").then((module) => ({
+    default: module.WorkflowsPage,
+  })),
+);
+const WorkflowDetailPage = lazy(() =>
+  import("@/pages/WorkflowDetailPage").then((module) => ({
+    default: module.WorkflowDetailPage,
+  })),
+);
 const SubmissionsPage = lazy(() =>
   import("@/pages/SubmissionsPage").then((module) => ({
     default: module.SubmissionsPage,
@@ -53,6 +63,8 @@ export function App() {
         <Route path="schedules/:id" element={<ScheduleDetailPage />} />
         <Route path="runs" element={<RunsPage />} />
         <Route path="runs/:id" element={<RunDetailPage />} />
+        <Route path="workflows" element={<WorkflowsPage />} />
+        <Route path="workflows/:id" element={<WorkflowDetailPage />} />
         <Route path="submissions" element={<SubmissionsPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="*" element={<NotFoundPage />} />

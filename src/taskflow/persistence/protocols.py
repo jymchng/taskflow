@@ -22,6 +22,7 @@ from taskflow.persistence.models import (
     CheckpointRecord,
     DeadLetterRecord,
     EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -49,6 +50,9 @@ class PersistenceCapabilities:
     json_queries: bool = False
     dead_letter: bool = False
     idempotency: bool = False
+    # ``transition_invocation(owner=...)`` is enforced atomically and
+    # ``start_execution`` ends earlier claims on the same invocation.
+    fenced_transitions: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +65,7 @@ class PersistenceCapabilities:
             "json_queries": self.json_queries,
             "dead_letter": self.dead_letter,
             "idempotency": self.idempotency,
+            "fenced_transitions": self.fenced_transitions,
         }
 
 
@@ -136,11 +141,15 @@ class PersistenceBackend(Protocol):
         next_retry_at: datetime | None = None,
         last_error: str | None = None,
         result_id: str | None = None,
+        owner: ExecutionClaim | None = None,
     ) -> TaskInvocation | None:
         """Atomic compare-and-set state transition.
 
         Returns the updated record, or ``None`` when the current status is not
         in ``expected_from`` (lost race) or the invocation does not exist.
+        With *owner*, the same atomic operation also requires that execution to
+        be running under that fence. Callers pass it only to backends that
+        declare the ``fenced_transitions`` capability.
         ``None`` fields are left unchanged; pass explicit values to overwrite
         (including ``None`` where semantically needed).
         """
@@ -170,7 +179,13 @@ class PersistenceBackend(Protocol):
     async def get_idempotent_invocation(self, key: str) -> TaskInvocation | None: ...
 
     # -- executions ------------------------------------------------------
-    async def start_execution(self, record: ExecutionRecord) -> None: ...
+    async def start_execution(self, record: ExecutionRecord) -> None:
+        """Persist a new running execution.
+
+        Atomically marks every other running execution of the invocation LOST,
+        so an invocation has at most one owner.
+        """
+        ...
 
     async def complete_execution(
         self,
@@ -187,6 +202,16 @@ class PersistenceBackend(Protocol):
     ) -> bool:
         """Finish an execution record; rejected (returns ``False``) when the
         supplied fence does not match the current claim (stale owner)."""
+        ...
+
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        """Extend the lease of a running execution, in one atomic operation.
+
+        Returns ``False``, changing nothing, when the execution is no longer
+        running or *fence* does not match: the caller has lost ownership.
+        """
         ...
 
     async def get_execution_history(
@@ -339,7 +364,13 @@ class PersistenceBackend(Protocol):
         ...
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None: ...
-    async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page: ...
+    async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page:
+        """One page of workflow documents.
+
+        Items are the same ``dict`` documents ``get_workflow_state`` returns,
+        never backend-specific record objects.
+        """
+        ...
 
     # -- outbox ----------------------------------------------------------
     async def consume_outbox(

@@ -49,7 +49,12 @@ export function useRunsFilters(): RunsFiltersHandle {
           };
           write("schedule_id", patch.scheduleId);
           write("status", patch.status);
-          write("q", patch.q);
+          // The search box shows this value, so trimming it here would eat
+          // each space as it is typed. Matching trims instead.
+          if (patch.q !== undefined) {
+            if (patch.q.trim()) next.set("q", patch.q);
+            else next.delete("q");
+          }
           return next;
         },
         { replace: options.replace ?? true },

@@ -22,12 +22,15 @@ taskflow --config taskflow.toml worker start \
 
 ```toml
 [taskflow]
-backend = "sqlite"           # or redis / postgres (see docs/backends/)
+backend = "sqlite"           # the CLI supports memory (default) and sqlite
 sqlite_path = "app.sqlite3"
 
 [taskflow.worker]
 concurrency = 10
 ```
+
+`TASKFLOW_WORKER_*` environment variables override `[taskflow.worker]`, and
+command flags override both; [cli.md](../cli.md) lists every worker setting.
 
 SIGINT/SIGTERM trigger graceful shutdown (main thread only).
 
@@ -56,7 +59,8 @@ workers (at-least-once).
 | `poll_timeout` | 1.0 | dequeue wait per loop |
 | `drain_grace` | 30 | shutdown grace period |
 
-Lease renewal keeps long tasks claimed; renewal failure cancels the local
+Lease renewal keeps long tasks claimed, however long they run, as long as
+`heartbeat_interval` is well below `lease_seconds`; renewal failure cancels the local
 execution (the worker no longer owns the message). Global per-worker
 concurrency is the capacity gate; *task-level* (`max_concurrency`) and *queue
 level* limits are enforced separately by the limits subsystem.
@@ -91,6 +95,13 @@ min_concurrency = 2
 max_concurrency = 32
 target_latency = 0.25
 ```
+
+These bounds cannot exceed the scheduler's executor. The default one allows
+`SchedulerConfig.worker_concurrency` tasks at once, or `worker_max_concurrency`
+when `worker_adaptive_concurrency` is on and the maximum is higher. The CLI and
+the built-in worker need no extra setup. For a `Worker` you create yourself, set
+the same `worker_*` fields on the scheduler's config or pass
+`Scheduler(executor=AsyncioExecutor(concurrency=...))`.
 
 Every completed task reports its latency into a sliding window. While the
 window p95 stays at or below `target_latency` the limit grows by

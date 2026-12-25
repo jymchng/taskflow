@@ -26,8 +26,19 @@ taskflow --config taskflow.toml task list --json
 taskflow version --json           # {"name": "taskflow", "version": ..., "python": ...}
 ```
 
-Configuration precedence is the same as the library: explicit `--config`
-file first, defaults otherwise. `--config` must precede the subcommand.
+The CLI builds its scheduler from the `backend` in the config file: `memory`
+(the default) or `sqlite` (with `sqlite_path`). Any other value is an error and
+exits `1`. To use Redis or PostgreSQL, run the `Scheduler` and `Worker` from
+application code (see [guides/workers.md](guides/workers.md)).
+
+Configuration precedence, highest first: command flag, `TASKFLOW_*` environment
+variable, `--config` file, built-in default. It applies to every command that
+builds a scheduler. Any `SchedulerConfig` field can be set as
+`TASKFLOW_<FIELD>` (`TASKFLOW_DEFAULT_QUEUE`, `TASKFLOW_TICK_INTERVAL`);
+`backend` and `sqlite_path` are read from the file only: these commands print a
+`warning:` on stderr when `TASKFLOW_BACKEND` or `TASKFLOW_SQLITE_PATH` is set.
+An invalid value, or an unknown key in `[taskflow]` or `[taskflow.worker]`,
+exits `1`. `--config` must precede the subcommand.
 
 ## Exit codes
 
@@ -73,7 +84,7 @@ Every command group requires an action (`taskflow task --help` lists them).
 | `opentelemetry` | optional | `pip install 'taskflow[tracing]'` |
 | `fastapi` | optional | `pip install 'taskflow[web]'` |
 | `uvicorn` | optional | `pip install 'taskflow[web]'` |
-| Config file (when `--config` is given) | hard failure | Fix the file, then `taskflow --config PATH config show`. |
+| Config file (when `--config` is given) and `TASKFLOW_*` variables | hard failure | Fix the file or variable, then `taskflow --config PATH config show`. |
 
 Missing optional integrations never fail the command; the summary lists them.
 It checks only what the package actually exposes (imports and configuration),
@@ -92,8 +103,28 @@ taskflow worker start --app myapp.tasks --queues default,reports --concurrency 8
 
 - `--app MODULE` imports a module with `@task()` definitions (must be
   importable from the working directory or `PYTHONPATH`).
-- `--queues` is a comma-separated list (default `default`).
+- `--queues` is a comma-separated list (default: the configured worker queues,
+  else `default_queue`).
 - `--concurrency` overrides the configured worker concurrency.
+
+Every worker setting can also come from the environment or the file:
+
+| `[taskflow.worker]` key | Environment variable | Default |
+| --- | --- | --- |
+| `queues` | `TASKFLOW_WORKER_QUEUES` (comma-separated) | `default_queue` |
+| `concurrency` | `TASKFLOW_WORKER_CONCURRENCY` | `10` |
+| `lease_seconds` | `TASKFLOW_WORKER_LEASE_SECONDS` | `300` |
+| `heartbeat_interval` | `TASKFLOW_WORKER_HEARTBEAT_INTERVAL` | `worker_heartbeat_timeout / 4` (`30`) |
+| `poll_timeout` | `TASKFLOW_WORKER_POLL_TIMEOUT` | `1` |
+| `drain_grace` | `TASKFLOW_WORKER_DRAIN_GRACE` | `30` |
+| `name` | `TASKFLOW_WORKER_NAME` | generated; must be unique per worker |
+| `adaptive_concurrency` | `TASKFLOW_WORKER_ADAPTIVE_CONCURRENCY` | `false` |
+| `min_concurrency` | `TASKFLOW_WORKER_MIN_CONCURRENCY` | `1` |
+| `max_concurrency` | `TASKFLOW_WORKER_MAX_CONCURRENCY` | `64` |
+| `target_latency` | `TASKFLOW_WORKER_TARGET_LATENCY` | `0.25` |
+
+In the file, `[taskflow.worker]` wins over the equivalent `worker_*` key of
+`[taskflow]`, such as `worker_concurrency`.
 
 ### `scheduler start`
 

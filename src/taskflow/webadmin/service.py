@@ -10,11 +10,14 @@ is recorded as a task invocation (the console's "run").
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
+
+from pydantic_core import to_json
 
 from taskflow import __version__
 from taskflow._utils import new_id
@@ -31,6 +34,7 @@ from taskflow.core.states import ScheduleStatus, TaskState
 from taskflow.core.task import TaskDefinition
 from taskflow.persistence.models import AuditRecord, ScheduleRecord
 from taskflow.persistence.protocols import InvocationFilter
+from taskflow.results.protocols import ResultRecord
 from taskflow.scheduler.scheduler import Scheduler
 from taskflow.webadmin.errors import ApiError
 from taskflow.webadmin.schemas import (
@@ -113,6 +117,15 @@ _RESERVED_KWARGS = frozenset(
         "workflow_id",
     }
 )
+
+
+def _is_json_encodable(value: Any) -> bool:
+    """Whether the API's response encoder accepts *value*."""
+    try:
+        to_json(value)
+    except (TypeError, ValueError):  # includes PydanticSerializationError
+        return False
+    return True
 
 
 class WebAdminService:
@@ -295,7 +308,7 @@ class WebAdminService:
                     description=payload.description,
                     **payload.kwargs,
                 )
-        except (ValueError, TypeError, KeyError) as exc:
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
             raise ApiError(
                 422,
                 "invalid_trigger",
@@ -331,7 +344,7 @@ class WebAdminService:
                         payload.misfire_policy if "misfire_policy" in provided else None
                     ),
                 )
-            except (ValueError, TypeError, KeyError) as exc:
+            except (ValueError, TypeError, KeyError, OverflowError) as exc:
                 raise ApiError(
                     422,
                     "invalid_trigger",
@@ -766,8 +779,27 @@ class WebAdminService:
             logger.warning("could not decode result for %s", invocation.id, exc_info=True)
             return None, invocation.last_error or "result could not be decoded"
         if record.result_type == "return":
-            return value, None
+            return self._json_result(record, value)
         return None, self._result_error(record.result_type, value)
+
+    @staticmethod
+    def _json_result(record: ResultRecord, value: Any) -> tuple[Any, str | None]:
+        """Keep a return value the response cannot encode from failing the request.
+
+        Task results may hold values JSON has no form for (binary data, for
+        example). Those are returned in the tagged form the JSON serializer
+        stored, which is lossless; without one, an error says so instead.
+        """
+        if _is_json_encodable(value):
+            return value, None
+        if record.format == "json":
+            try:
+                stored = json.loads(record.payload)
+            except ValueError:  # pragma: no cover - it was decoded just before
+                stored = None
+            if stored is not None and _is_json_encodable(stored):
+                return stored, None
+        return None, "result cannot be represented as JSON"
 
     @staticmethod
     def _result_error(result_type: str, value: Any) -> str:
