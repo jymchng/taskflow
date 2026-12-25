@@ -88,7 +88,8 @@ await scheduler.event_engine.replay(
 ```
 
 CLI: `taskflow events list [--type T] [--dead]` and
-`taskflow events replay [--type T] [--dry-run]`.
+`taskflow events replay --app myapp.tasks [--type T] [--dry-run]`, where the
+`--app` module holds the handlers.
 
 ## Event-triggered schedules
 

@@ -63,7 +63,8 @@ the changelog:
   loading.
 
 Criterion-level result: of 67 numbered criteria in
-[acceptance.md](acceptance.md), 66 are PASS and 1 is PARTIAL (WF-009 below).
+[acceptance.md](acceptance.md), 65 are PASS and 2 are PARTIAL (WF-009 below, and
+OBS-005, queue age).
 SCH-011 (the hybrid min-heap scheduler index) was recorded PARTIAL at 0.2.0
 delivery and is now implemented and PASS.
 

@@ -8,7 +8,7 @@ import asyncio
 import pytest
 
 from taskflow import Step, Workflow
-from taskflow.exceptions import ConfigurationError
+from taskflow.exceptions import ConfigurationError, TaskNotFoundError
 
 
 @pytest.mark.integration
@@ -134,6 +134,34 @@ async def test_retry_workflow_resumes_from_failed_nodes(memory_sandbox) -> None:
     assert state["status"] == "completed"
     # first ran exactly once; flaky and final ran once more each.
     assert runs == {"first": 1, "flaky": 2, "final": 1}
+
+
+@pytest.mark.integration
+async def test_retry_workflow_with_an_unregistered_task_changes_nothing(memory_sandbox) -> None:
+    """The refusal comes before the change, so the retry can be repeated."""
+    scheduler = memory_sandbox.scheduler
+
+    @scheduler.task(name="ok")
+    async def ok() -> str:
+        return "ok"
+
+    @scheduler.task(name="broken")
+    async def broken(value: str) -> None:
+        raise RuntimeError("boom")
+
+    handle = await scheduler.run_workflow(
+        Workflow(steps=[Step(task=ok), Step(task=broken, map_over=["a", "b"])])
+    )
+    assert (await handle.wait(timeout=15, poll=0.05))["status"] == "failed"
+    before = await scheduler.persistence.get_workflow_state(handle.id)
+
+    definition = scheduler.registry._tasks.pop("broken")
+    with pytest.raises(TaskNotFoundError, match="'broken' is not registered"):
+        await scheduler.retry_workflow(handle.id)
+    assert await scheduler.persistence.get_workflow_state(handle.id) == before
+
+    scheduler.registry._tasks["broken"] = definition
+    assert await scheduler.retry_workflow(handle.id) is True
 
 
 @pytest.mark.integration

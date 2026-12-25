@@ -219,8 +219,8 @@ taskflow remote cancel inv_123 --url http://127.0.0.1:8000
 ```
 
 `--url` and `--token` default to `TASKFLOW_REMOTE_URL` and
-`TASKFLOW_REMOTE_TOKEN`. `--json` after any remote command prints
-machine-readable output. `remote cancel` prints the updated submission. A
+`TASKFLOW_REMOTE_TOKEN`. The global `--json` flag prints machine-readable
+output for every remote command. `remote cancel` prints the updated submission. A
 running submission is cancelled cooperatively, so its status may still be
 `running`. A finished one is not cancellable: the command exits `1` with the
 service hint. Usage errors exit `2`.
