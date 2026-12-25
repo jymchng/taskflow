@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 
+import { isRunActive } from "@/features/runs/lib/status";
 import { api } from "@/lib/api";
 import type {
   RunFilters,
@@ -98,11 +99,18 @@ export function useScheduleRuns(scheduleId?: string, limit = 20) {
 
 /**
  * A wide slice of recent runs, used to show each schedule's latest run status
- * on the list page without a per-row request.
+ * on the list page without a per-row request. Polls while a scheduled run is
+ * active, so a status on screen does not stay "running" after the run ends.
  */
 export function useLatestRuns(limit = 500) {
   return useQuery({
     queryKey: queryKeys.runs({ limit }),
     queryFn: ({ signal }) => api.runs.list({ limit }, signal),
+    refetchInterval: (query) =>
+      query.state.data?.data.some(
+        (run) => run.schedule_id && isRunActive(run.status),
+      )
+        ? 5_000
+        : false,
   });
 }
