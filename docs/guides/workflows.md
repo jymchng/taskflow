@@ -105,7 +105,7 @@ await handle.cancel()              # cancels running steps, marks cancelled
 ```
 
 Workflow history is queryable: `scheduler.get_workflow(handle.id)` and
-`scheduler.list_workflows(status=...)`.
+`scheduler.list_workflows(status=...)`, which returns the newest first.
 
 ## Compensation, suspension and retry (0.2.0+)
 

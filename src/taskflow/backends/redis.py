@@ -380,15 +380,33 @@ return 1
 """
 
 # Compares the raw document text: decoding it here would turn empty JSON arrays
-# into objects. KEYS: document, ids, new status set, old status set.
+# into objects. KEYS: document, ids, new status set, old status set, creation
+# times. Only a new document gets a creation time: that of a workflow stored by an
+# earlier version is unknown, and it must not look new after its next save.
 _LUA_SAVE_WORKFLOW = """
 if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
 redis.call('SET', KEYS[1], ARGV[2])
 redis.call('SADD', KEYS[2], ARGV[3])
 redis.call('SREM', KEYS[4], ARGV[3])
 redis.call('SADD', KEYS[3], ARGV[3])
+if ARGV[1] == '' then redis.call('ZADD', KEYS[5], ARGV[4], ARGV[3]) end
 return 1
 """
+
+# Earlier versions left workflows in the set of an old status. Checks the status
+# again, so a workflow that has just returned to it stays listed. KEYS: status set,
+# document prefix. ARGV: status, then workflow ids.
+_LUA_DROP_STALE_STATUS = """
+for i = 2, #ARGV do
+  local raw = redis.call('GET', KEYS[2] .. ':' .. ARGV[i])
+  local ok, document = pcall(cjson.decode, raw or '{"status":""}')
+  if ok and (document.status or 'running') ~= ARGV[1] then redis.call('SREM', KEYS[1], ARGV[i]) end
+end
+return 1
+"""
+
+# Workflow documents read, or stale set entries removed, per Redis call.
+_WORKFLOW_BATCH = 200
 
 _LUA_LOCK_ACQUIRE = """
 local lock_key = KEYS[1]
@@ -1926,36 +1944,67 @@ class RedisPersistence(_RedisBase):
                 return False
             saved = await self._eval(
                 _LUA_SAVE_WORKFLOW,
-                4,
+                5,
                 key,
                 self.key("wf", "ids"),
                 self.key("wf", "status", status),
                 self.key("wf", "status", stored.get("status", status)),
+                self.key("wf", "created"),
                 raw or "",
                 json.dumps({**document, "revision": revision + 1}, default=str),
                 workflow_id,
+                utcnow().timestamp(),
             )
             if int(saved or 0):
                 return True
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         raw = await self.client.get(self.key("wf", workflow_id))
-        return json.loads(raw) if raw else None
+        return self._load_workflow(raw) if raw else None
+
+    @staticmethod
+    def _load_workflow(raw: str) -> dict[str, Any]:
+        document: dict[str, Any] = json.loads(raw)
+        return document
 
     async def list_workflows(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0
     ) -> Page:
-        if status is not None:
-            ids = list(await self.client.smembers(self.key("wf", "status", status)))
+        if status is None:
+            ids = await self.client.smembers(self.key("wf", "ids"))
         else:
-            ids = list(await self.client.smembers(self.key("wf", "ids")))
-        documents: list[dict[str, Any]] = []
-        for workflow_id in ids:
-            document = await self.get_workflow_state(workflow_id)
-            if document is not None:
-                documents.append(document)
-        total = len(documents)
-        return Page(items=documents[offset : offset + limit], total=total, offset=offset, limit=limit)
+            ids = await self._workflow_ids_with_status(status)
+        created = dict(await self.client.zrange(self.key("wf", "created"), 0, -1, withscores=True))
+        # Workflows of earlier versions have no creation time and come last.
+        ordered = sorted(ids, key=lambda i: (created.get(i, float("-inf")), i), reverse=True)
+        raws = await self._workflow_texts(ordered[offset : offset + limit])
+        items = [self._load_workflow(raw) for raw in raws if raw]
+        return Page(items=items, total=len(ordered), offset=offset, limit=limit)
+
+    async def _workflow_texts(self, ids: Sequence[str]) -> list[str | None]:
+        texts: list[str | None] = []
+        for start in range(0, len(ids), _WORKFLOW_BATCH):
+            batch = ids[start : start + _WORKFLOW_BATCH]
+            texts += await self.client.mget([self.key("wf", i) for i in batch])
+        return texts
+
+    async def _workflow_ids_with_status(self, status: str) -> list[str]:
+        """Ids in the set of ``status``, without entries of an old status."""
+        key = self.key("wf", "status", status)
+        members = list(await self.client.smembers(key))
+        current: list[str] = []
+        stale: list[str] = []
+        for start in range(0, len(members), _WORKFLOW_BATCH):
+            batch = members[start : start + _WORKFLOW_BATCH]
+            for workflow_id, raw in zip(batch, await self._workflow_texts(batch), strict=True):
+                if raw and json.loads(raw).get("status", "running") == status:
+                    current.append(workflow_id)
+                else:
+                    stale.append(workflow_id)
+        for start in range(0, len(stale), _WORKFLOW_BATCH):
+            batch = stale[start : start + _WORKFLOW_BATCH]
+            await self._eval(_LUA_DROP_STALE_STATUS, 2, key, self.key("wf"), status, *batch)
+        return current
 
     # -- outbox ----------------------------------------------------------------------
     def _outbox_keys(self) -> tuple[str, str, str]:

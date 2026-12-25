@@ -365,8 +365,10 @@ class PersistenceBackend(Protocol):
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None: ...
     async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page:
-        """One page of workflow documents.
+        """One page of workflow documents, newest first.
 
+        Ordered by creation time, then by id, so saving a workflow again never
+        moves it and pages do not overlap while no workflow is added.
         Items are the same ``dict`` documents ``get_workflow_state`` returns,
         never backend-specific record objects.
         """

@@ -1518,7 +1518,7 @@ class PostgresPersistence(_PGBase):
         total_row = await self._fetchone(f"SELECT COUNT(*) AS n FROM tf_workflows {where}", params)
         total = int(total_row["n"]) if total_row else 0
         rows = await self._fetchall(
-            f"SELECT document_json FROM tf_workflows {where} ORDER BY created_at LIMIT %s OFFSET %s",
+            f"SELECT document_json FROM tf_workflows {where} ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
             (*params, limit, offset),
         )
         return Page(items=[dict(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
