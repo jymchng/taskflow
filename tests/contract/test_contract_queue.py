@@ -251,6 +251,10 @@ async def _push_like_older_version(queue, message: TaskMessage) -> None:
 
 @pytest.mark.parametrize("queue", REDIS_BACKENDS, indirect=True)
 async def test_redis_claim_cost_is_independent_of_other_keys(queue, monkeypatch):
+    from taskflow.backends import redis as redis_backend
+
+    # The periodic scan for messages of older versions is not a claim's cost.
+    monkeypatch.setattr(redis_backend, "_PRIORITY_SCAN_INTERVAL", NOT_DUE)
     calls: list[str] = []
     original = queue.client.execute_command
 
