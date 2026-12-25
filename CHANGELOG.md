@@ -188,7 +188,6 @@ versions follow [Semantic Versioning](https://semver.org).
   by earlier versions are reported, never deleted: see "Copies left by earlier
   versions" in `docs/guides/scheduling.md` before upgrading. PostgreSQL
   processes starting together no longer deadlock while creating the tables.
-  versions" in `docs/guides/scheduling.md` before upgrading.
 - Changing a `@schedule()` declaration while another scheduler fires that schedule
   no longer blocks it for up to a minute and then repeats the run. A one-shot
   that came due while no scheduler ran is no longer lost when its declaration's
