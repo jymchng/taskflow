@@ -50,6 +50,10 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
+- Web console API: a task result that JSON cannot represent (non-UTF-8 bytes,
+  for example) no longer makes `GET /api/submissions` and
+  `GET /api/submissions/{id}` return 500. The result is returned in its stored
+  tagged form; see `docs/remote-submission.md`.
 
 ### Performance
 
