@@ -42,6 +42,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- PostgreSQL: looking up the runs of one schedule, which `overlap_policy` does on
+  every fire, no longer scans the whole invocation table. The first start of
+  this version builds an index for it; see `docs/backends/postgres.md`.
 - Redis: recovery of crashed workers no longer reads every stored execution on
   each pass (every 5 seconds), which held up the scheduler longer with every
   finished task. It looks up unfinished invocations only. An attempt left open

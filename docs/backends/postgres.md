@@ -67,6 +67,9 @@ instance before production use.
   everybody else who needs the table waits behind it. After that the start fails
   with `BackendUnavailableError`; the next start goes on from there. Do not
   upgrade during a backup.
+- Upgrading from 0.3.0 builds the index `tf_inv_schedule_idx` on `tf_invocations`.
+  Reads go on meanwhile, but enqueues and state changes wait. It took 0.6 seconds
+  for 100,000 invocations.
 - Pool sizes: keep `pool_size` ≥ worker concurrency per process.
 - Claims use `now()` (server clock) — worker host clock drift is tolerated.
 - Checkpoint and event payloads are stored as JSON text (`TEXT`), so every value
