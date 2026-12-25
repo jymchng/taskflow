@@ -371,6 +371,15 @@ return 1
 """
 )
 
+# Invocation states whose attempt recovery has to find at once: the task is
+# stuck until its running execution is declared lost.
+_RECOVERY_STATES = (TaskState.CLAIMED, TaskState.RUNNING, TaskState.RETRYING)
+
+# Unfinished invocations looked up per pipeline, and keys one recovery call
+# visits in its walk through the keyspace.
+_RECOVERY_BATCH = 200
+_RECOVERY_SCAN_COUNT = 5000
+
 # Due entries one claim script call may examine on top of its claim limit.
 _CLAIM_SCAN_BUDGET = 1000
 
@@ -1027,6 +1036,7 @@ class RedisPersistence(_RedisBase):
     ) -> None:
         super().__init__(url, prefix=prefix, client=client, **client_kwargs)
         self._serializer = JSONSerializer(allow_all=True)
+        self._recovery_cursor = 0
 
     def capabilities(self) -> PersistenceCapabilities:
         return PersistenceCapabilities(
@@ -1443,40 +1453,68 @@ class RedisPersistence(_RedisBase):
         self, *, now: datetime, lease_seconds: float
     ) -> list[ExecutionRecord]:
         lost: list[ExecutionRecord] = []
-        cursor = 0
-        while True:
-            cursor, keys = await self.client.scan(cursor=cursor, match=self.key("exe", "*"), count=100)
-            for key in keys:
-                mapping = await self.client.hgetall(key)
-                if not mapping or json.loads(mapping.get("status", '"running"')) != "running":
-                    continue
-                lease = mapping.get("lease_expires")
-                if lease in (None, "null"):
-                    continue
-                if float(json.loads(lease)) > to_utc(now).timestamp():
-                    continue
-                # Re-checked atomically: the owner may have renewed since the read.
-                record = self._to_execution(mapping)
-                expired = await self._eval(
-                    _LUA_EXPIRE_EXECUTION,
-                    3,
-                    self._inv_key(record.invocation_id),
-                    self.key("idx", "inv", "status"),
-                    key,
-                    now.timestamp(),
-                    json.dumps({"status": TaskState.QUEUED.value, "worker_id": None}),
-                    record.invocation_id,
-                    json.dumps(TaskState.CLAIMED.value),
-                    json.dumps(TaskState.RUNNING.value),
-                )
-                if not expired:
-                    continue
-                record.status = ExecutionStatus.LOST
-                record.finished_at = now
-                lost.append(record)
-            if cursor == 0:
-                break
+        for key in await self._expired_executions(to_utc(now).timestamp()):
+            mapping = await self.client.hgetall(key)
+            if not mapping:
+                continue
+            # Re-checked atomically: the owner may have renewed since the read.
+            record = self._to_execution(mapping)
+            expired = await self._eval(
+                _LUA_EXPIRE_EXECUTION,
+                3,
+                self._inv_key(record.invocation_id),
+                self.key("idx", "inv", "status"),
+                key,
+                now.timestamp(),
+                json.dumps({"status": TaskState.QUEUED.value, "worker_id": None}),
+                record.invocation_id,
+                json.dumps(TaskState.CLAIMED.value),
+                json.dumps(TaskState.RUNNING.value),
+            )
+            if not expired:
+                continue
+            record.status = ExecutionStatus.LOST
+            record.finished_at = now
+            lost.append(record)
         return lost
+
+    async def _expired_executions(self, now: float) -> list[str]:
+        """Keys of running executions whose lease has expired.
+
+        Every unfinished invocation is looked up. An attempt can also be left
+        running by a worker that died after its invocation had moved on. Nothing
+        waits for those, so each call visits only the next part of the keyspace
+        for them; reading every execution would cost more with each finished task.
+        """
+        unfinished = list(
+            await self.client.sunion(
+                [self.key("idx", "inv", "status", state.value) for state in _RECOVERY_STATES]
+            )
+        )
+        expired: dict[str, None] = {}  # ordered, without duplicates
+        for start in range(0, len(unfinished), _RECOVERY_BATCH):
+            pipe = self.client.pipeline(transaction=False)
+            for invocation_id in unfinished[start : start + _RECOVERY_BATCH]:
+                pipe.lrange(self.key("idx", "exe", invocation_id), 0, -1)
+            keys = [self.key("exe", i) for ids in await pipe.execute() for i in ids]
+            expired.update(dict.fromkeys(await self._filter_expired(keys, now)))
+        self._recovery_cursor, keys = await self.client.scan(
+            cursor=self._recovery_cursor, match=self.key("exe", "*"), count=_RECOVERY_SCAN_COUNT
+        )
+        expired.update(dict.fromkeys(await self._filter_expired(keys, now)))
+        return list(expired)
+
+    async def _filter_expired(self, keys: list[str], now: float) -> list[str]:
+        if not keys:
+            return []
+        pipe = self.client.pipeline(transaction=False)
+        for key in keys:
+            pipe.hmget(key, "status", "lease_expires")
+        return [
+            key
+            for key, (status, lease) in zip(keys, await pipe.execute(), strict=True)
+            if status == '"running"' and lease not in (None, "null") and float(lease) <= now
+        ]
 
     # -- schedules ------------------------------------------------------------
     async def save_schedule(self, record: ScheduleRecord) -> None:

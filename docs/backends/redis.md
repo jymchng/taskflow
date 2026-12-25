@@ -40,6 +40,13 @@ scheduler = Scheduler(
   care in shared instances.
 - Queue recovery scans queues registered in `taskflow:queues`; delayed
   messages are promoted on claim attempts and engine recovery ticks.
+- Recovery of crashed workers looks up the attempts of unfinished invocations
+  (`claimed`, `running`, `retrying`) on every pass, so its cost does not grow
+  with finished tasks. An attempt left open after its invocation had finished is
+  found by a walk through the keyspace, about 5,000 keys per pass. Until then its
+  history shows it as `running`: with 300,000 keys and the default
+  `queue_recovery_interval` of 5 seconds, for up to about 5 minutes. No task
+  waits for it.
 - `taskflow:sch:due` holds active schedules only, scored by the time they become
   claimable (the due time, or the lease expiry while claimed). One claim script
   call examines at most the claim limit plus 1000 entries.

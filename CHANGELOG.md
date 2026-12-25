@@ -42,6 +42,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- Redis: recovery of crashed workers no longer reads every stored execution on
+  each pass (every 5 seconds), which held up the scheduler longer with every
+  finished task. It looks up unfinished invocations only. An attempt left open
+  by a worker that died after its task had finished is marked `lost` some passes
+  later; see `docs/backends/redis.md`.
 - Starting a workflow takes one write transaction less: its first save already
   contains the first steps' reservations. If the process dies right after that
   save, recovery enqueues the steps once the 60-second reservation has expired.
