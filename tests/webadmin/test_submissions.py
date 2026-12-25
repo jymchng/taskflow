@@ -33,6 +33,18 @@ async def queuey(queue: str = "default") -> str:
     return queue
 
 
+@task(name="binary", description="Returns data JSON has no form for.")
+async def binary(kind: str) -> object:
+    results: dict[str, object] = {
+        "bytes": b"\xff\x00",
+        "bytearray": bytearray(b"\xff\x00"),
+        "nested": {"name": "a.bin", "parts": [1, b"\xff\x00"]},
+        "text": b"abc",
+        "tuple": (1, "x"),
+    }
+    return results[kind]
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(data_dir=tmp_path / "data", tick_interval=0.05, api_token=TOKEN)
@@ -40,7 +52,7 @@ def settings(tmp_path: Path) -> Settings:
 
 @pytest.fixture
 def app(settings: Settings) -> FastAPI:
-    return create_app(settings, tasks=[echo, boom, queuey])
+    return create_app(settings, tasks=[echo, boom, queuey, binary])
 
 
 @pytest.fixture
@@ -280,3 +292,75 @@ def test_open_access_when_no_token_configured(tmp_path: Path) -> None:
             "/api/submissions", json={"task_name": "echo", "args": ["open"]}
         )
         assert response.status_code == 201, response.text
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("bytes", {"__tf": "bytes", "v": "/wA="}),
+        ("bytearray", {"__tf": "bytearray", "v": "/wA="}),
+        ("nested", {"name": "a.bin", "parts": [1, {"__tf": "bytes", "v": "/wA="}]}),
+        # Encodable values keep their existing representation.
+        ("text", "abc"),
+        ("tuple", [1, "x"]),
+    ],
+)
+def test_binary_results_do_not_break_submissions(app: FastAPI, kind: str, expected: object) -> None:
+    with TestClient(app, raise_server_exceptions=False) as client:
+        ids = []
+        for payload in (
+            {"task_name": "echo", "args": ["ok"]},
+            {"task_name": "binary", "args": [kind]},
+        ):
+            created = client.post("/api/submissions", json=payload, headers=AUTH)
+            assert created.status_code == 201, created.text
+            ids.append(created.json()["id"])
+        for submission_id in ids:
+            settled = _wait_settled(client, submission_id)
+            assert settled["status"] == "succeeded"
+            assert settled["error"] is None
+        assert settled["result"] == expected
+
+        listed = client.get("/api/submissions", headers=AUTH)
+        assert listed.status_code == 200, listed.text
+        results = {item["id"]: item["result"] for item in listed.json()}
+        assert results == {ids[0]: "ok", ids[1]: expected}
+        # Runs never carry results, so they were not affected.
+        assert client.get("/api/runs").status_code == 200
+
+
+def test_result_without_a_json_form_reports_an_error(app: FastAPI) -> None:
+    class OpaqueSerializer:
+        """Custom serializer whose decoded values JSON cannot represent."""
+
+        name = "opaque"
+
+        def serialize(self, value: object) -> bytes:
+            return b"opaque"
+
+        def deserialize(self, payload: bytes) -> object:
+            return object()
+
+    service = app.state.service
+    with TestClient(app, raise_server_exceptions=False) as client:
+        created = client.post(
+            "/api/submissions", json={"task_name": "echo", "args": ["x"]}, headers=AUTH
+        )
+        submission_id = created.json()["id"]
+        _wait_settled(client, submission_id)
+
+        service.scheduler.serializers.register(OpaqueSerializer())
+        original = service.scheduler.results.get_result
+
+        async def opaque_result(invocation_id: str) -> object:
+            record = await original(invocation_id)
+            record.format = "opaque"
+            return record
+
+        service.scheduler.results.get_result = opaque_result
+        body = client.get(f"/api/submissions/{submission_id}", headers=AUTH)
+        assert body.status_code == 200, body.text
+        assert body.json()["status"] == "succeeded"
+        assert body.json()["result"] is None
+        assert body.json()["error"] == "result cannot be represented as JSON"
+        assert client.get("/api/submissions", headers=AUTH).status_code == 200

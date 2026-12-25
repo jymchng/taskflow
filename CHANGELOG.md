@@ -75,6 +75,10 @@ versions follow [Semantic Versioning](https://semver.org).
   schedules. A one-shot dropped by `skip` has its invocation cancelled, and a
   one-shot whose invocation was already started or cancelled is not
   dispatched again.
+- Web console API: a task result that JSON cannot represent (non-UTF-8 bytes,
+  for example) no longer makes `GET /api/submissions` and
+  `GET /api/submissions/{id}` return 500. The result is returned in its stored
+  tagged form; see `docs/remote-submission.md`.
 
 ### Performance
 
