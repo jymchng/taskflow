@@ -178,6 +178,10 @@ versions follow [Semantic Versioning](https://semver.org).
   by earlier versions are reported, never deleted: see "Copies left by earlier
   versions" in `docs/guides/scheduling.md` before upgrading. PostgreSQL
   processes starting together no longer deadlock while creating the tables.
+  versions" in `docs/guides/scheduling.md` before upgrading.
+- `schedule_interval()` accepts `jitter=` and `align_to=`, as the scheduling
+  guide showed and `@schedule()` already did. Every Python example in that guide
+  now runs as written and is executed by a test.
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
@@ -225,7 +229,6 @@ versions follow [Semantic Versioning](https://semver.org).
   it raises, and cancelling marks unfinished steps `cancelled`.
 - `PersistenceBackend.save_workflow_state` takes `expected_revision` and returns
   whether it saved. Third-party backends must implement both.
-- Redis: a workflow is listed only under its current status.
 - Workflow wait steps: `wait_timeout` is enforced; a step with both a task and
   `wait_for_event` runs its task after the event, with the payload as argument;
   an event for another wait step is no longer lost while the workflow is
@@ -282,12 +285,6 @@ versions follow [Semantic Versioning](https://semver.org).
 - Composite `and` triggers end when a member has no more fires. They raised
   `AttributeError`, so the last fire was never dispatched and the engine retried
   the schedule forever. Exclusions of a nested composite are now respected.
-- Workflow wait steps: `wait_timeout` is enforced; a step with both a task and
-  `wait_for_event` runs its task after the event, with the payload as argument;
-  an event for another wait step is no longer lost while the workflow is
-  suspended. This also applies to workflows that are already suspended.
-- A workflow step that is being enqueued while the workflow is cancelled or
-  fails is now cancelled too, instead of running in a finished workflow.
 - `emit_event` reaches every suspended workflow. It looked at 500 at most, so
   with more of them some never got their event. Workflow recovery no longer
   starves old workflows while new ones keep arriving. New persistence method

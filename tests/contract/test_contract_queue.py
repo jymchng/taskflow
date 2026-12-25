@@ -31,6 +31,12 @@ QUEUE_BACKENDS = [
     pytest.param("postgres", marks=pytest.mark.postgres),
 ]
 
+# These tests use real clocks and must pass on a machine that stalls for
+# seconds. So "not yet" is only asserted for times that never come within a
+# test, and waiting ends as soon as the message is there.
+NOT_DUE = 3600.0
+PATIENCE = 60.0
+
 
 def make_message(message_id: str, queue: str = "q", priority: int = 0, delay: float | None = None) -> TaskMessage:
     from taskflow._utils import utcnow
@@ -112,12 +118,14 @@ async def test_priority_ordering(queue):
 
 @pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
 async def test_delayed_delivery(queue):
-    await queue.enqueue(make_message("later", delay=0.3))
-    early = await queue.dequeue(queues=["q"], timeout=0.1)
-    assert early is None
-    await asyncio.sleep(0.35)
-    claimed = await queue.dequeue(queues=["q"], timeout=1.0)
+    await queue.enqueue(make_message("much-later", delay=NOT_DUE))
+    assert await queue.dequeue(queues=["q"], timeout=0.1) is None
+    later = make_message("later", delay=0.3)
+    due = later.ready_at  # the memory backend clears it on delivery
+    await queue.enqueue(later)
+    claimed = await queue.dequeue(queues=["q"], timeout=PATIENCE)
     assert claimed is not None and claimed.message.id == "later"
+    assert await queue.now() >= due
 
 
 @pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
@@ -139,8 +147,8 @@ async def test_lease_renewal_extends_visibility(queue):
     await queue.enqueue(make_message("renew"))
     claimed = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=0.4)
     assert claimed is not None
-    await queue.renew_lease(claimed, lease_seconds=5.0)
-    await asyncio.sleep(0.5)
+    await queue.renew_lease(claimed, lease_seconds=NOT_DUE)
+    await asyncio.sleep(0.5)  # past the end of the first lease
     recovered = await queue.recover_expired()
     assert recovered == 0  # renewed lease must NOT be recovered
     # cleanup
@@ -220,13 +228,15 @@ async def test_reject_with_delay_redelivers_only_after_the_delay(queue):
     await queue.enqueue(make_message("deferred"))
     claimed = await queue.dequeue(queues=["q"], timeout=2.0, lease_seconds=30)
     assert claimed is not None
-    await queue.reject(claimed.message.id, queue="q", requeue=True, delay=0.5)
-
-    assert await queue.dequeue(queues=["q"], timeout=0.1, lease_seconds=30) is None
-    again = await queue.dequeue(queues=["q"], timeout=3.0, lease_seconds=30)
+    rejected_at = await queue.now()
+    await queue.reject(claimed.message.id, queue="q", requeue=True, delay=0.3)
+    again = await queue.dequeue(queues=["q"], timeout=PATIENCE, lease_seconds=30)
     assert again is not None
     assert again.message.id == claimed.message.id
-    await queue.acknowledge(again.message.id, queue="q")
+    assert await queue.now() >= rejected_at + timedelta(seconds=0.3)
+
+    await queue.reject(again.message.id, queue="q", requeue=True, delay=NOT_DUE)
+    assert await queue.dequeue(queues=["q"], timeout=0.1, lease_seconds=30) is None
 
 
 # -- Redis priority index ---------------------------------------------------
@@ -242,6 +252,10 @@ async def _push_like_older_version(queue, message: TaskMessage) -> None:
 
 @pytest.mark.parametrize("queue", REDIS_BACKENDS, indirect=True)
 async def test_redis_claim_cost_is_independent_of_other_keys(queue, monkeypatch):
+    from taskflow.backends import redis as redis_backend
+
+    # The periodic scan for messages of older versions is not a claim's cost.
+    monkeypatch.setattr(redis_backend, "_PRIORITY_SCAN_INTERVAL", NOT_DUE)
     calls: list[str] = []
     original = queue.client.execute_command
 
@@ -283,7 +297,7 @@ async def test_redis_finds_messages_pushed_by_older_versions(queue, monkeypatch)
         assert claimed is not None and claimed.message.id == message_id
     # An unknown priority is found by the next periodic scan, on any queue.
     await _push_like_older_version(queue, make_message("unknown", queue="a:b", priority=-7))
-    claimed = await queue.dequeue(queues=["a:b"], timeout=3.0)
+    claimed = await queue.dequeue(queues=["a:b"], timeout=PATIENCE)
     assert claimed is not None and claimed.message.id == "unknown"
 
 
@@ -301,7 +315,9 @@ async def test_redis_requeue_paths_record_the_priority(queue, monkeypatch):
     index_key = queue.key("q", "q", "priorities")
 
     async def forget_then_claim(owner=queue, lease_seconds: float = 30.0):
-        claimed = await owner.dequeue(queues=["q"], timeout=2.0, lease_seconds=lease_seconds)
+        claimed = await owner.dequeue(
+            queues=["q"], timeout=PATIENCE, lease_seconds=lease_seconds
+        )
         assert claimed is not None and claimed.message.priority == 10**15
         await queue.client.delete(index_key)
 
