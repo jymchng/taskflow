@@ -56,6 +56,16 @@ versions follow [Semantic Versioning](https://semver.org).
   suspends the workflow instead of being run immediately. A step without
   declared `args` that follows a map or wait step now receives that result as
   its first argument.
+- Workflows: concurrent step completions no longer enqueue downstream steps,
+  map members or compensations more than once. Documents are saved by
+  compare-and-set on a new `revision`, and a step's invocation id is saved
+  before it is enqueued. A crash in between is recovered, also when no further
+  completion event arrives. Documents without a revision keep working; upgrade
+  all schedulers and workers together. `run_workflow` cancels the workflow when
+  it raises, and cancelling marks unfinished steps `cancelled`.
+- `PersistenceBackend.save_workflow_state` takes `expected_revision` and returns
+  whether it saved. Third-party backends must implement both.
+- Redis: a workflow is listed only under its current status.
 
 ### Performance
 

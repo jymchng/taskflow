@@ -76,6 +76,7 @@ class SchedulerEngine:
         events: Any | None = None,
         clock: Clock | None = None,
         cancel: Callable[[str], Awaitable[bool]] | None = None,
+        recover_workflows: Callable[[], Awaitable[None]] | None = None,
         tick_interval: float = 1.0,
         misfire_grace_seconds: float = 60.0,
         catchup_limit: int = 50,
@@ -101,6 +102,7 @@ class SchedulerEngine:
         self._events = events
         self._clock = clock
         self._cancel = cancel
+        self._recover_workflows = recover_workflows
         self._tick_interval = tick_interval
         self._grace = misfire_grace_seconds
         self._catchup_limit = catchup_limit
@@ -826,3 +828,8 @@ class SchedulerEngine:
         if coordination is not None:
             with contextlib.suppress(Exception):
                 await coordination.cleanup(now=now)
+        if self._recover_workflows is not None:
+            try:
+                await self._recover_workflows()
+            except Exception:
+                logger.exception("workflow recovery failed; continuing")

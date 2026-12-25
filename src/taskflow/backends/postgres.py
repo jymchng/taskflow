@@ -1397,14 +1397,34 @@ class PostgresPersistence(_PGBase):
         return [row["consumer"] for row in rows]
 
     # -- workflows ---------------------------------------------------------------------
-    async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None:
+    async def save_workflow_state(
+        self,
+        workflow_id: str,
+        document: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
+        status = document.get("status", "running")
+        if expected_revision is not None:
+            payload = json.dumps({**document, "revision": expected_revision + 1}, default=str)
+            row = await self._fetchone(
+                """UPDATE tf_workflows SET document_json=%s::jsonb, status=%s,
+                   updated_at=(SELECT EXTRACT(EPOCH FROM now()))
+                   WHERE id=%s AND COALESCE((document_json->>'revision')::bigint, 0)=%s
+                   RETURNING id""",
+                (payload, status, workflow_id, expected_revision),
+            )
+            return row is not None
         await self._execute(
             """INSERT INTO tf_workflows (id, document_json, status, created_at, updated_at)
                VALUES (%s,%s::jsonb,%s,(SELECT EXTRACT(EPOCH FROM now())),(SELECT EXTRACT(EPOCH FROM now())))
-               ON CONFLICT (id) DO UPDATE SET document_json=EXCLUDED.document_json,
+               ON CONFLICT (id) DO UPDATE SET document_json=jsonb_set(
+                   EXCLUDED.document_json, '{revision}',
+                   to_jsonb(COALESCE((tf_workflows.document_json->>'revision')::bigint, 0) + 1)),
                status=EXCLUDED.status, updated_at=(SELECT EXTRACT(EPOCH FROM now()))""",
-            (workflow_id, json.dumps(document, default=str), document.get("status", "running")),
+            (workflow_id, json.dumps({**document, "revision": 1}, default=str), status),
         )
+        return True
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         row = await self._fetchone(

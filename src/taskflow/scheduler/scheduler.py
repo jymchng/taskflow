@@ -178,6 +178,7 @@ class Scheduler:
                     events=self.events,
                     clock=self.clock,
                     cancel=self.handle_cancel,
+                    recover_workflows=self._workflows.recover,
                     tick_interval=self.config.tick_interval,
                     misfire_grace_seconds=self.config.misfire_grace_seconds,
                     catchup_limit=self.config.misfire_catchup_limit,
@@ -465,6 +466,9 @@ class Scheduler:
         Reserved keyword arguments (``delay``, ``options``, ...) are taskflow
         options; if a task argument collides with one, pass the argument
         positionally or through ``options``. Returns a :class:`TaskHandle`.
+
+        ``options["invocation_id"]`` is reserved for the workflow runtime,
+        which saves the id before enqueuing.
         """
         await self._ensure_started()
         definition = self.registry.resolve(task)
@@ -491,7 +495,7 @@ class Scheduler:
         )
         now = await self.persistence.now()
         invocation = TaskInvocation(
-            id=new_id("inv"),
+            id=merged_options.get("invocation_id") or new_id("inv"),
             task_name=definition.name,
             args=args,
             kwargs=dict(call_kwargs),

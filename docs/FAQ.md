@@ -99,7 +99,7 @@ serializable DAG view.
 
 Only partially. Workflow coordination state is persisted, but continuation
 requires a running scheduler: a crash mid-advance is recovered by the next
-completion event or advance trigger. taskflow is an orchestration framework,
+completion event or the engine's periodic recovery. taskflow is an orchestration framework,
 not a Temporal-style durable-execution engine; durable execution is documented
 as planned.
 

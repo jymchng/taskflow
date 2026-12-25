@@ -15,6 +15,7 @@ critical claim/ack/transition operations.
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import heapq
 import itertools
@@ -850,9 +851,21 @@ class MemoryPersistence:
             return sorted(self._event_consumers.get(event_id, set()))
 
     # -- workflows -----------------------------------------------------------
-    async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None:
+    async def save_workflow_state(
+        self,
+        workflow_id: str,
+        document: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
+        # Copied in and out: callers edit documents before their save is decided.
+        document = copy.deepcopy(document)
         async with self._lock:
             existing = self._workflows.get(workflow_id)
+            if expected_revision is not None and (
+                existing is None or existing.revision != expected_revision
+            ):
+                return False
             self._workflows[workflow_id] = WorkflowRecord(
                 id=workflow_id,
                 definition=document.get("definition", {}),
@@ -860,19 +873,24 @@ class MemoryPersistence:
                 status=document.get("status", "running"),
                 created_at=existing.created_at if existing else utcnow(),
                 updated_at=utcnow(),
+                revision=(existing.revision if existing else 0) + 1,
             )
+            return True
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         async with self._lock:
             record = self._workflows.get(workflow_id)
             if record is None:
                 return None
-            return {
-                "id": workflow_id,
-                "definition": record.definition,
-                "state": record.state,
-                "status": record.status,
-            }
+            return copy.deepcopy(
+                {
+                    "id": workflow_id,
+                    "definition": record.definition,
+                    "state": record.state,
+                    "status": record.status,
+                    "revision": record.revision,
+                }
+            )
 
     async def list_workflows(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0
