@@ -161,7 +161,7 @@ within the grace window. Limits:
   dropped for good, not deferred to a later tick, and counted in the engine's
   `misfires` and `skipped_by_reason["misfire:fire_all"]`.
 - **`max_runs`**: catch-up only uses the runs that are left, on the latest fires.
-- **`end_at`**: fires after it are not caught up.
+- **`end_at`**: fires after it are not caught up (they never run, under any policy).
 
 Several schedulers do not repeat each other's catch-up: one claims the schedule
 and dispatches its backlog. If a dispatch fails, the retry continues from that

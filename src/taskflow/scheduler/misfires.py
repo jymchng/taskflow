@@ -76,7 +76,7 @@ def resolve_misfires(
     ``first_due`` is the schedule's persisted due time, ignored while it is in
     the future. It bounds the scan when ``last_run`` is ``None``, and always for
     ``fire_all``: fires before it are not owed (e.g. the schedule was paused).
-    ``end_at`` keeps ``fire_all`` from catching up on fires past the schedule's end.
+    Fires after ``end_at`` are never owed, under any policy.
     """
     now = to_utc(now)
     policy = MisfirePolicy(policy)
@@ -84,7 +84,7 @@ def resolve_misfires(
     effective_last_run = to_utc(last_run) if last_run is not None else None
 
     catch_up = policy is MisfirePolicy.FIRE_ALL
-    until = min(now, to_utc(end_at)) if catch_up and end_at is not None else now
+    until = min(now, to_utc(end_at)) if end_at is not None else now
     owed = to_utc(first_due) if first_due is not None and (last_run is None or catch_up) else None
     if owed is not None and owed > now:
         owed = None

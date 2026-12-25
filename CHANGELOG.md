@@ -287,6 +287,9 @@ versions follow [Semantic Versioning](https://semver.org).
   schedules in any other timezone.
 - Calendar rules no longer lose a fire when clocks go forward: with daily times
   02:15 and 03:00, the skipped 02:15 ran at 03:15 and 03:00 never ran.
+- A schedule no longer runs once after its `end_at`. This happened when the
+  first run was already past the end, or when `reschedule(end_at=...)` moved the
+  end before the next run. The schedule now completes without that run.
 - `misfire_policy="fire_all"` now runs the whole backlog when the latest missed
   fire is within the grace window; it used to run only that one. Fires beyond
   `misfire_catchup_limit` are counted as skipped, catch-up stops at `end_at`, and
