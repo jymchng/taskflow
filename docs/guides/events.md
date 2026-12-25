@@ -106,6 +106,9 @@ Event schedules are never time-claimed (`next_run_at` stays `None`); the
 engine fires them when a matching event is emitted, honoring their misfire
 and overlap settings with the event's arrival time as the fire time.
 
+`max_runs` is never exceeded, however many events arrive at once: a run is
+counted before it is dispatched, so one whose dispatch fails still counts.
+
 ## Workflow suspension (PRD 6.6)
 
 A workflow step that declares `wait_for_event="approval.received"` suspends

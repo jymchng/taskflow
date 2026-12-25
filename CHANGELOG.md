@@ -102,6 +102,10 @@ versions follow [Semantic Versioning](https://semver.org).
   the schedule stayed active without a next run.
 - The last run of a cron expression with a year field is no longer lost, nor is
   any due run whose trigger fails to compute the run after it.
+- Event-triggered schedules (`@schedule(on_event=...)`) stop at `max_runs` and keep
+  `run_count` and `last_run_at` right, also with simultaneous events and several
+  schedulers. They ran on every event, and SQLite and PostgreSQL logged "failed to
+  fire" for runs that were dispatched.
 - Resuming a schedule no longer skips its next run: each pause and resume of a
   daily 09:00 schedule moved it one more day ahead. The same happened on
   `reschedule()`, where a new trigger also started only after the next run of the

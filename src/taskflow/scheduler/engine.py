@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import heapq
 import logging
+import random
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -39,6 +41,7 @@ from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import Headers, TaskMessage
 from taskflow.core.states import ScheduleStatus, TaskState
 from taskflow.events.events import ScheduleFired, WorkerLost
+from taskflow.exceptions import TaskflowError
 from taskflow.persistence.protocols import InvocationFilter
 from taskflow.scheduler.event_trigger import event_type_matches
 from taskflow.scheduler.misfires import MisfirePolicy, resolve_misfires
@@ -63,6 +66,10 @@ _DUE_INDEX_PAGE = 500
 
 # How often a claim is released anew when edits keep changing its schedule.
 _RELEASE_ATTEMPTS = 5
+
+# Attempts to count one event's run. Losing one means another event was counted
+# or the schedule was edited, so running out means the backend is broken.
+_COUNT_ATTEMPTS = 100
 
 
 class SchedulerEngine:
@@ -765,37 +772,26 @@ class SchedulerEngine:
         for schedule_id, (pattern, _record) in list(self._event_schedules.items()):
             if not event_type_matches(pattern, event_type):
                 continue
-            fresh = await self._persistence.get_schedule(schedule_id)
-            if fresh is None or fresh.status is not ScheduleStatus.ACTIVE:
-                continue
             try:
-                await self._fire_event_schedule(fresh)
-                fired += 1
+                fired += await self._fire_event_schedule(schedule_id)
             except Exception:
                 logger.exception("event-triggered schedule %s failed to fire", schedule_id)
         return fired
 
-    async def _fire_event_schedule(self, schedule: Any) -> None:
-        now = await self._now()
-        fire_time = now
-        claimed_revision = schedule.revision
+    async def _fire_event_schedule(self, schedule_id: str) -> bool:
+        """Dispatch one run for an event; ``False`` when the schedule is not to fire.
+
+        No claim orders simultaneous events, so each run is counted before it is
+        dispatched: ``max_runs`` is never exceeded, and a run whose dispatch
+        fails stays counted.
+        """
+        schedule = await self._count_event_run(schedule_id)
+        if schedule is None:
+            return False
+        fire_time = schedule.last_run_at
         invocation, message = await self._build_fire(schedule, fire_time, None)
         await self._submit(invocation, message)
         self.fires_dispatched += 1
-        run_count = schedule.run_count + 1
-        released = await self._coordinator.release(
-            schedule.id,
-            next_run_at=None,  # event schedules stay event-driven, never time-claimed
-            run_count=run_count,
-            last_run_at=fire_time,
-            status=None,
-            expected_revision=claimed_revision,
-        )
-        if not released:
-            self.stale_revisions += 1
-            self.skipped_by_reason["stale_revision"] += 1
-        # Event schedules have no due time; they are never time-claimed.
-        self._due_remove(schedule.id)
         if self._events is not None:
             self._events.emit(
                 ScheduleFired(
@@ -805,6 +801,37 @@ class SchedulerEngine:
                     invocation_id=invocation.id,
                 )
             )
+        return True
+
+    async def _count_event_run(self, schedule_id: str) -> Any | None:
+        """Add a run to an active event schedule; ``None`` when it may not run.
+
+        Also completes the schedule when it reaches, or already is at, its limit.
+        """
+        for attempt in range(_COUNT_ATTEMPTS):
+            now = await self._now()
+            stored = await self._persistence.get_schedule(schedule_id)
+            if stored is None or stored.status is not ScheduleStatus.ACTIVE:
+                return None
+            limit = stored.max_runs
+            counted = dataclasses.replace(stored)  # the memory backend returns its own record
+            may_run = limit is None or stored.run_count < limit
+            if may_run:
+                counted.run_count += 1
+                counted.last_run_at = max(now, stored.last_run_at or now)
+            if limit is not None and counted.run_count >= limit:
+                counted.status = ScheduleStatus.COMPLETED
+            if await self._save_unchanged(counted, stored.revision):
+                return counted if may_run else None
+            await asyncio.sleep(random.uniform(0.0, min(0.1, 0.001 * 2 ** min(attempt, 7))))
+        raise TaskflowError(f"schedule {schedule_id} could not be saved: too many conflicts")
+
+    async def _save_unchanged(self, record: Any, revision: int) -> bool:
+        save = getattr(self._persistence, "compare_and_save_schedule", None)
+        if save is not None:
+            return bool(await save(record, expected_revision=revision))
+        await self._persistence.save_schedule(record)  # third-party backend: not atomic
+        return True
 
     async def preview_schedule(self, schedule: Any, *, occurrences: int = 5) -> list[datetime]:
         """Compute upcoming fire times for a schedule without dispatching (SCH-009)."""
