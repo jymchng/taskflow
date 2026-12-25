@@ -311,6 +311,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Performance
 
+- A stored workflow value whose class now refuses it (a stricter dataclass, or a
+  module that fails to import) no longer stops events, recovery and listings for
+  all other workflows. It stays plain, like a value whose class is missing.
 - Redis queue: claims read a per-queue priority index instead of scanning the
   whole keyspace, so their cost no longer grows with stored records (idle claim
   with 100,000 other keys: 163 ms -> 0.2 ms). Messages pushed by older versions
