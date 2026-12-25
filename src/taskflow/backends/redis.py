@@ -559,6 +559,16 @@ end
 return value
 """
 
+_LUA_SLIDING_WINDOW = """
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]))
+local count = redis.call('ZCARD', KEYS[1]) + 1
+local limit = tonumber(ARGV[5])
+if limit > 0 and count > limit then return count end
+redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), ARGV[3])
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
+return count
+"""
+
 _LUA_TOKEN_BUCKET = """
 local state = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
 local capacity = tonumber(ARGV[1])
@@ -2487,13 +2497,17 @@ class RedisCoordination(_RedisBase):
         events_key = self.key("events", key)
         now_ts = to_utc(now).timestamp()
         member = f"{now_ts}:{uuid.uuid4().hex[:8]}"
-        pipe = self.client.pipeline(transaction=True)
-        pipe.zremrangebyscore(events_key, "-inf", now_ts - window)
-        pipe.zadd(events_key, {member: now_ts})
-        pipe.zcard(events_key)
-        pipe.expire(events_key, int(window) + 1)
-        results = await pipe.execute()
-        return int(results[2])
+        result = await self._eval(
+            _LUA_SLIDING_WINDOW,
+            1,
+            events_key,
+            now_ts - window,
+            now_ts,
+            member,
+            int(window) + 1,
+            limit_hint,
+        )
+        return int(result)
 
     async def token_bucket_take(
         self, key: str, *, capacity: int, refill_rate: float, now: datetime, cost: int = 1

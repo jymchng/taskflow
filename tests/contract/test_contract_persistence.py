@@ -1027,6 +1027,24 @@ async def test_sliding_window_counts_are_isolated_per_key(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_sliding_window_does_not_record_refused_events(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+
+    async def record(limit: int) -> int:
+        now = await coordination.now()
+        return await coordination.record_and_count("s", window=3600, now=now, limit_hint=limit)
+
+    # Exactly the limit gets in, also when the calls are concurrent.
+    counts = await asyncio.gather(*(record(3) for _ in range(10)))
+    assert sorted(counts) == [1, 2, 3] + [4] * 7
+    assert await record(3) == 4
+    assert await record(5) == 4  # three events are in the window, plus this one
+    assert await record(0) == 5  # no limit: always recorded
+    assert await record(0) == 6
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_cleanup_keeps_events_inside_windows_over_an_hour(stack):
     persistence, _results, coordination = stack
     await persistence.connect()

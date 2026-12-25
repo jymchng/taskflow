@@ -102,3 +102,24 @@ async def test_sliding_window_counter():
     assert count3 == 1
 
 
+async def test_waiting_does_not_use_up_a_sliding_window():
+    """Polls of a waiting task must not keep the window full (#388)."""
+
+    class Clock(MemoryCoordination):
+        """Every look at the clock moves it on by 0.1 seconds."""
+
+        time = datetime(2026, 1, 1, tzinfo=UTC)
+
+        async def now(self):
+            self.time += timedelta(seconds=0.1)
+            return self.time
+
+    coordination = Clock()
+    limits = LimitsEnforcer(coordination=coordination, rate_wait_timeout=5.0, poll_interval=0)
+    definition = _definition(rate_limit=RateLimitSpec(limit=2, window=1.0, algorithm="sliding_window"))
+    admitted = []
+    for _ in range(6):
+        await limits.acquire_rate_token(definition)
+        admitted.append(coordination.time)
+    for first, third in zip(admitted, admitted[2:], strict=False):
+        assert timedelta(seconds=1) <= third - first <= timedelta(seconds=1.2)

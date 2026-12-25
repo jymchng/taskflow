@@ -57,6 +57,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- A `sliding_window` rate limit lets waiting tasks run once the window has room.
+  Their own polls counted as events, so at a short window none ever ran and each
+  failed with `RateLimitExceededError` after `rate_wait_timeout`. On PostgreSQL,
+  concurrent tasks can no longer exceed the limit. Custom coordination backends
+  should honour `limit_hint` in `record_and_count`.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.

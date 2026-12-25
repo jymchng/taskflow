@@ -171,7 +171,11 @@ class LimitsEnforcer:
             count = await self._coordination.incr_window_counter(key, window=spec.window, now=now)
             return count <= spec.limit
         if spec.algorithm == "sliding_window":
-            count = await self._coordination.record_and_count(key, window=spec.window, now=now)
+            # The hint keeps a refused call out of the window. Counting it would
+            # let waiting tasks fill the window with their own polls.
+            count = await self._coordination.record_and_count(
+                key, window=spec.window, now=now, limit_hint=spec.limit
+            )
             return count <= spec.limit
         if spec.algorithm == "token_bucket":
             rate = spec.limit / spec.window
