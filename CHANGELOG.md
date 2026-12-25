@@ -43,9 +43,19 @@ versions follow [Semantic Versioning](https://semver.org).
 - CLI: a config file whose `backend` is not `memory` or `sqlite` is rejected
   with exit code `1`, including by `config validate` and `doctor`. It silently
   ran on in-memory backends before, so `backend health` reported healthy.
+- `worker start` without `--queues` consumes the configured worker queues, else
+  `default_queue`, instead of always `default`.
 
 ### Fixed
 
+- CLI: `worker start` applies `[taskflow.worker]`, and every command that
+  builds a scheduler applies `TASKFLOW_*` environment variables; both were
+  ignored. Precedence is flag, environment, file, default. Concurrency above
+  `worker_concurrency` (default `10`) is no longer capped by the task executor.
+  See `docs/cli.md`.
+- `SchedulerConfig.from_env()` parses dict fields such as
+  `TASKFLOW_QUEUE_LIMITS` as JSON and rejects unrecognized booleans, which
+  were read as `false`. `WorkerConfig.from_env()` is new.
 - CLI with `backend = "sqlite"`: worker retries, `task retry`,
   `dead-letter retry` and schedule fires are dispatched to the configured
   database. They went to a discarded in-memory queue, which left invocations

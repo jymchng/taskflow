@@ -16,10 +16,20 @@ import json
 import os
 import platform
 import sys
+from dataclasses import dataclass, fields
 from typing import Any
 
 from taskflow._version import __version__
-from taskflow.config.settings import SchedulerConfig, WorkerConfig, load_config_file
+from taskflow.config.settings import (
+    ENV_PREFIX,
+    WORKER_ENV_PREFIX,
+    SchedulerConfig,
+    WorkerConfig,
+    check_types,
+    env_values,
+    load_config_file,
+)
+from taskflow.config.validation import valid_queue
 from taskflow.exceptions import (
     BackendUnavailableError,
     ConfigurationError,
@@ -103,7 +113,7 @@ def _build_parser() -> argparse.ArgumentParser:
     worker_sub = worker_parser.add_subparsers(dest="action", required=True)
     worker_start = worker_sub.add_parser("start", help="start a worker process")
     worker_start.add_argument("--app", help="module with @task() definitions to register", default=None)
-    worker_start.add_argument("--queues", default="default", help="comma-separated queue names")
+    worker_start.add_argument("--queues", default=None, help="comma-separated queue names")
     worker_start.add_argument("--concurrency", type=int, default=None, help="max concurrent tasks")
 
     # scheduler
@@ -322,11 +332,71 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_config(args: argparse.Namespace) -> SchedulerConfig:
-    if args.config:
-        data = load_config_file(args.config)
-        return SchedulerConfig.from_dict(data.get("scheduler", data))
-    return SchedulerConfig()
+@dataclass(slots=True)
+class _CliConfig:
+    """Effective configuration of one CLI invocation."""
+
+    scheduler: SchedulerConfig
+    worker: WorkerConfig
+    backend: str
+    sqlite_path: str
+
+
+def _load_config(
+    config_path: str | None, worker_flags: dict[str, Any] | None = None
+) -> _CliConfig:
+    """Resolve and validate the configuration every command shares.
+
+    Precedence: flag > ``TASKFLOW_*`` environment variable > file > default.
+    In the file, ``[taskflow.worker]`` wins over the equivalent ``worker_*``
+    keys of ``[taskflow]``.
+    """
+    data = load_config_file(config_path) if config_path else {}
+    scheduler_data = _table(data.get("scheduler", data), "scheduler")
+    worker_data = _table(data.get("worker", scheduler_data.get("worker", {})), "worker")
+    backend = _configured_backend(scheduler_data)
+    check_types(SchedulerConfig, scheduler_data)
+    check_types(WorkerConfig, worker_data)
+
+    config = SchedulerConfig.from_dict(
+        {**scheduler_data, **env_values(SchedulerConfig, ENV_PREFIX)}
+    )
+    config.builtin_worker = False  # CLI manages worker processes explicitly
+    # The worker_* scheduler fields that name a worker setting are its fallback.
+    shared = {
+        f.name: f"worker_{f.name}"
+        for f in fields(WorkerConfig)
+        if hasattr(config, f"worker_{f.name}")
+    }
+    worker = WorkerConfig.from_dict(
+        {
+            "queues": (config.default_queue,),
+            "heartbeat_interval": config.worker_heartbeat_timeout / 4,
+            **{name: getattr(config, field) for name, field in shared.items()},
+            **worker_data,
+            **env_values(WorkerConfig, WORKER_ENV_PREFIX),
+            **(worker_flags or {}),
+        }
+    )
+    worker.validate()
+    for queue in worker.queues:
+        valid_queue(worker, "queues", queue)
+    # One source of truth for `config show` and everything built from it.
+    for name, field in shared.items():
+        setattr(config, field, getattr(worker, name))
+    config.validate()
+    return _CliConfig(
+        scheduler=config,
+        worker=worker,
+        backend=backend,
+        sqlite_path=scheduler_data.get("sqlite_path", "taskflow.sqlite3"),
+    )
+
+
+def _table(value: Any, name: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ConfigurationError(f"config section {name!r} must be a table (got {value!r})")
+    return value
 
 
 def _configured_backend(scheduler_data: dict[str, Any]) -> str:
@@ -392,7 +462,10 @@ def _fail(message: str, *, hint: str | None = None, code: int = 1) -> int:
 def _hint_for(exc: BaseException) -> str | None:
     """Actionable next step for an expected error, or ``None`` if unknown."""
     if isinstance(exc, ConfigurationError):
-        return "check the config file (--config PATH), then run `taskflow --config PATH config validate`"
+        return (
+            "check the config file (--config PATH) and the TASKFLOW_* environment variables, "
+            "then run `taskflow --config PATH config validate`"
+        )
     if isinstance(exc, FileNotFoundError):
         return "check that the path exists and is readable"
     if isinstance(exc, NotFoundError):
@@ -433,19 +506,19 @@ def _collect_doctor_checks(config_path: str | None) -> dict[str, dict[str, Any]]
             "detail": purpose if available else f"{purpose} (not installed)",
             "hint": None if available else f"pip install 'taskflow[{extra}]'",
         }
-    if config_path:
-        try:
-            data = load_config_file(config_path)
-            scheduler_data = data.get("scheduler", data)
-            _configured_backend(scheduler_data)
-            SchedulerConfig.from_dict(scheduler_data).validate()
-        except Exception as exc:
-            checks["config"] = {
-                "status": "fail",
-                "detail": f"{config_path}: {exc}",
-                "hint": "fix the file, then check it with `taskflow --config PATH config show`",
-            }
-        else:
+    try:
+        _load_config(config_path)
+    except Exception as exc:
+        checks["config"] = {
+            "status": "fail",
+            "detail": f"{config_path or 'environment'}: {exc}",
+            "hint": (
+                "fix the file or the TASKFLOW_* variable, then check it with "
+                "`taskflow --config PATH config show`"
+            ),
+        }
+    else:
+        if config_path:
             checks["config"] = {"status": "ok", "detail": config_path, "hint": None}
     return checks
 
@@ -482,21 +555,19 @@ def _run_doctor(args: argparse.Namespace) -> int:
     return 0 if healthy else 1
 
 
-async def _build_scheduler(args: argparse.Namespace) -> Any:
-    from taskflow.config.settings import load_config_file as _load
+async def _build_scheduler(loaded: _CliConfig) -> Any:
+    from taskflow.execution.asyncio_executor import AsyncioExecutor
     from taskflow.scheduler.scheduler import Scheduler
 
-    if args.config:
-        data = _load(args.config)
-        scheduler_data = data.get("scheduler", data)
-    else:
-        scheduler_data = {}
-    backend = _configured_backend(scheduler_data)
-
-    config = SchedulerConfig.from_dict(scheduler_data) if scheduler_data else SchedulerConfig()
-    config.builtin_worker = False  # CLI manages worker processes explicitly
-    if backend != "sqlite":
-        return Scheduler(config=config)
+    config = loaded.scheduler
+    # The executor has its own cap: size it for the most the worker may run,
+    # or an adaptive worker could never grow past its starting concurrency.
+    limit = loaded.worker.concurrency
+    if loaded.worker.adaptive_concurrency:
+        limit = max(limit, loaded.worker.max_concurrency)
+    executor = AsyncioExecutor(concurrency=limit)
+    if loaded.backend != "sqlite":
+        return Scheduler(config=config, executor=executor)
 
     from taskflow.backends.sqlite import (
         SQLiteCoordination,
@@ -505,13 +576,13 @@ async def _build_scheduler(args: argparse.Namespace) -> Any:
         SQLiteResultStore,
     )
 
-    config.validate()  # before the backends open (and create) the database file
-    path = scheduler_data.get("sqlite_path", "taskflow.sqlite3")
+    path = loaded.sqlite_path
     # Inject backends at construction: the dispatcher and the limits enforcer
     # capture them there, so assigning attributes afterwards would leave
     # dispatches going to a discarded in-memory queue.
     return Scheduler(
         config=config,
+        executor=executor,
         queue=SQLiteQueue(path),
         persistence=SQLitePersistence(path),
         results=SQLiteResultStore(path),
@@ -540,17 +611,18 @@ async def _run_command(args: argparse.Namespace) -> int:
         return await _run_notify(args)
 
     if args.command == "worker" and args.action == "start":
+        flags: dict[str, Any] = {}
+        if args.queues is not None:
+            flags["queues"] = args.queues
+        if args.concurrency is not None:
+            flags["concurrency"] = args.concurrency
+        loaded = _load_config(args.config, flags)
         module = _import_app(args.app)
-        config = _load_config(args)
-        scheduler = await _build_scheduler(args)
+        scheduler = await _build_scheduler(loaded)
         if module is not None:
             scheduler.register_module(module)
         await scheduler.start()
-        worker_cfg = WorkerConfig(
-            queues=tuple(q.strip() for q in args.queues.split(",") if q.strip()),
-            concurrency=args.concurrency or config.worker_concurrency,
-        )
-        worker_cfg.validate()
+        worker_cfg = loaded.worker
         from taskflow.worker.worker import Worker
 
         worker = Worker(
@@ -558,7 +630,11 @@ async def _run_command(args: argparse.Namespace) -> int:
             queues=worker_cfg.queues,
             concurrency=worker_cfg.concurrency,
             adaptive=worker_cfg.adaptive_config(),
-            heartbeat_interval=config.worker_heartbeat_timeout / 4,
+            lease_seconds=worker_cfg.lease_seconds,
+            heartbeat_interval=worker_cfg.heartbeat_interval,
+            poll_timeout=worker_cfg.poll_timeout,
+            drain_grace=worker_cfg.drain_grace,
+            name=worker_cfg.name,
         )
         try:
             await worker.run()
@@ -567,8 +643,9 @@ async def _run_command(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "scheduler" and args.action == "start":
+        loaded = _load_config(args.config)
         module = _import_app(args.app)
-        scheduler = await _build_scheduler(args)
+        scheduler = await _build_scheduler(loaded)
         if module is not None:
             scheduler.register_module(module)
         import asyncio
@@ -583,7 +660,7 @@ async def _run_command(args: argparse.Namespace) -> int:
         await scheduler.stop(grace=10.0)
         return 0
 
-    scheduler = await _build_scheduler(args)
+    scheduler = await _build_scheduler(_load_config(args.config))
     app = _import_app(getattr(args, "app", None))
     if app is not None:
         scheduler.register_module(app)
