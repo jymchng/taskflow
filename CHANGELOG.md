@@ -57,6 +57,16 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- CLI: a command refuses or works, instead of doing half or ignoring an option.
+  `workflow retry` takes `--app` and, like `Scheduler.retry_workflow`, leaves the
+  workflow unchanged when a step it would enqueue has no registered task; it used
+  to stay `running` with nothing queued. `events replay` takes `--app` too, as it
+  could not reach any handler. `--json` before the subcommand works for every
+  command that prints data, `doctor` accepts `--config` after it, and `web serve`
+  honours `TASKFLOW_WEBADMIN_HOST` and `TASKFLOW_WEBADMIN_PORT`, which `--host` and
+  `--port` override.
+- Redis: a timeout or missing permission while connecting is reported as such, not
+  as "Lua scripting is not available".
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.

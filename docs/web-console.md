@@ -81,7 +81,7 @@ before serving traffic.
 # from an installed package
 python -m taskflow.webadmin
 
-# or through the taskflow CLI (same server; only --host/--port set the bind address)
+# or through the taskflow CLI (same server; --host/--port override the bind address)
 taskflow web serve --host 127.0.0.1 --port 8000
 
 # or with uvicorn directly (factory)

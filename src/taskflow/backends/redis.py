@@ -627,9 +627,11 @@ class _RedisBase:
         try:
             await self.client.eval(_LUA_CHECK, 0)
         except Exception as exc:
-            raise BackendUnavailableError(
-                "Redis Lua scripting is not available; the taskflow redis backend requires it"
-            ) from exc
+            if "unknown command" in str(exc).lower():
+                raise BackendUnavailableError(
+                    "Redis Lua scripting is not available; the taskflow redis backend requires it"
+                ) from exc
+            raise BackendUnavailableError(f"Redis failed the Lua scripting check: {exc}") from exc
 
     async def close(self) -> None:
         if self._owns_client and self._client is not None:

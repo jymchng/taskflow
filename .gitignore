@@ -29,4 +29,5 @@ htmlcov/
 
 # Local taskflow artifacts (demo SQLite databases, etc.)
 *.taskflow.sqlite3
+examples/distributed/distributed.sqlite3*
 *.db

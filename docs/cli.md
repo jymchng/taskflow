@@ -18,7 +18,7 @@ Global options go **before** the subcommand:
 | --- | --- |
 | `--version` | Print `taskflow <version>` and exit. |
 | `--config PATH`, `-c PATH` | Load `taskflow.toml`, `.json` or `.yaml` configuration. |
-| `--json` | Emit machine-readable JSON. Read-only and diagnostic subcommands have their own `--json`; for those, put it **after** the subcommand. |
+| `--json` | Emit machine-readable JSON. Also accepted by read-only/diagnostic subcommands. |
 | `--help`, `-h` | Show help, examples and exit codes. |
 
 ```bash
@@ -38,7 +38,8 @@ builds a scheduler. Any `SchedulerConfig` field can be set as
 `backend` and `sqlite_path` are read from the file only: these commands print a
 `warning:` on stderr when `TASKFLOW_BACKEND` or `TASKFLOW_SQLITE_PATH` is set.
 An invalid value, or an unknown key in `[taskflow]` or `[taskflow.worker]`,
-exits `1`. `--config` must precede the subcommand.
+exits `1`. `--config` must precede the subcommand, except for `doctor`,
+`web serve` and `notify`, which also accept it after.
 
 ## Exit codes
 
@@ -66,7 +67,7 @@ Every command group requires an action (`taskflow task --help` lists them).
 ### `version`, `doctor`
 
 - `taskflow version [--json]` prints the package version.
-- `taskflow [--config PATH] doctor [--json]` checks the local install and
+- `taskflow doctor [--json] [--config PATH]` checks the local install and
   exits `0` when the core is healthy, `1` on hard failures.
 
 `doctor` checks:
@@ -92,7 +93,7 @@ not remote services.
 
 ```bash
 taskflow doctor
-taskflow --config taskflow.toml doctor --json
+taskflow doctor --config taskflow.toml --json
 ```
 
 ### `worker start`
@@ -145,12 +146,12 @@ Starts the web console (the FastAPI app in `taskflow.webadmin`) with uvicorn,
 the same service `python -m taskflow.webadmin` runs. It requires the `web`
 extra; without it the command prints an `error:`/`hint:` pair and exits `1`.
 
-- `--host` binds the server (default `127.0.0.1`).
-- `--port` binds the server (default `8000`).
+- `--host` binds the server (default `TASKFLOW_WEBADMIN_HOST`, then
+  `127.0.0.1`).
+- `--port` binds the server (default `TASKFLOW_WEBADMIN_PORT`, then `8000`).
 - `--config PATH` is accepted for parity with the global option; the console
   itself reads its settings from `TASKFLOW_WEBADMIN_*` environment variables
-  (see [web-console.md](web-console.md)). `TASKFLOW_WEBADMIN_HOST` and
-  `TASKFLOW_WEBADMIN_PORT` apply to `python -m taskflow.webadmin` only.
+  (see [web-console.md](web-console.md)).
 
 The command runs until Ctrl+C, so it does not support `--json`. Remote clients
 can then submit work with `taskflow remote` (see below).
@@ -197,8 +198,12 @@ taskflow workflow list --status running
 taskflow workflow inspect WORKFLOW_ID
 taskflow workflow graph WORKFLOW_ID          # ASCII DAG; --json for the raw document
 taskflow workflow cancel WORKFLOW_ID
-taskflow workflow retry WORKFLOW_ID
+taskflow workflow retry WORKFLOW_ID --app myapp.tasks
 ```
+
+`workflow retry` enqueues the failed steps again, so it needs `--app`, the
+module that defines their tasks. Without it the command exits `1` and leaves
+the workflow as it was.
 
 ### `dead-letter`
 
@@ -226,8 +231,11 @@ taskflow diagnose --json
 ```bash
 taskflow audit list --action-filter task.retry --limit 50
 taskflow events list --type task.failed --dead
-taskflow events replay --type task.failed --dry-run
+taskflow events replay --type task.failed --dry-run --app myapp.tasks
 ```
+
+`events replay` calls the event handlers in the `--app` module. Without `--app`
+there are no handlers, so nothing is delivered.
 
 ### `config`
 
