@@ -356,7 +356,7 @@ async def test_stale_release_after_pause_and_resume_is_rejected(stack):
     now = datetime.now(tz=UTC)
     await persistence.save_schedule(_due_schedule("s", now - timedelta(seconds=5)))
     [claimed] = await persistence.claim_due_schedules(
-        now=now, scheduler_id="sched-a", lease_seconds=1.0, limit=5
+        now=now, scheduler_id="sched-a", lease_seconds=3600, limit=5
     )
     await persistence.update_schedule_status("s", ScheduleStatus.PAUSED)
     await persistence.update_schedule_status("s", ScheduleStatus.ACTIVE)
@@ -368,7 +368,9 @@ async def test_stale_release_after_pause_and_resume_is_rejected(stack):
     assert await persistence.claim_due_schedules(
         now=now, scheduler_id="sched-b", lease_seconds=60, limit=5
     ) == []
-    await asyncio.sleep(1.1)
+    leased = dataclasses.replace(await persistence.get_schedule("s"))
+    leased.lease_expires_at = now - timedelta(seconds=1)  # ended, without waiting for it
+    await persistence.save_schedule(leased)
     recovered = await persistence.claim_due_schedules(
         now=datetime.now(tz=UTC), scheduler_id="sched-b", lease_seconds=60, limit=5
     )
@@ -763,18 +765,18 @@ async def test_coordination_locks_with_fencing(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()
     now = await coordination.now()
-    token_a = await coordination.acquire_lock("leader", owner="a", ttl=5.0, now=now)
+    token_a = await coordination.acquire_lock("leader", owner="a", ttl=3600.0, now=now)
     assert token_a is not None and token_a.fence == 1
-    token_b = await coordination.acquire_lock("leader", owner="b", ttl=5.0, now=now)
+    token_b = await coordination.acquire_lock("leader", owner="b", ttl=3600.0, now=now)
     assert token_b is None  # held
     # renew keeps ownership
-    renewed = await coordination.renew_lock("leader", owner="a", fence=1, ttl=5.0, now=now)
+    renewed = await coordination.renew_lock("leader", owner="a", fence=1, ttl=3600.0, now=now)
     assert renewed is not None
     # wrong owner cannot release
     assert await coordination.release_lock("leader", owner="b", fence=1) is False
     assert await coordination.release_lock("leader", owner="a", fence=1) is True
     # next acquisition increments the fence (monotonic fencing tokens)
-    token_c = await coordination.acquire_lock("leader", owner="b", ttl=5.0, now=now)
+    token_c = await coordination.acquire_lock("leader", owner="b", ttl=3600.0, now=now)
     assert token_c is not None and token_c.fence == 2
 
 
