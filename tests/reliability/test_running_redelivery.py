@@ -48,9 +48,11 @@ async def scheduler(request, tmp_path):
 
 
 @contextlib.asynccontextmanager
-async def running_worker(scheduler, name, **options):
+async def running_worker(scheduler, name, *, renew_every=None, **options):
     options = {"lease_seconds": 10.0, "poll_timeout": 0.02, "heartbeat_interval": 1.0, **options}
     worker = Worker(scheduler=scheduler, name=name, **options)
+    if renew_every is not None:  # before the first renewal is due
+        worker._heartbeat._interval = renew_every  # below the public 1s minimum
     await worker.start()
     try:
         yield worker
@@ -89,6 +91,15 @@ async def crash(worker):
     worker._loop_task.cancel()
     await asyncio.gather(worker._loop_task, return_exceptions=True)
     await worker._heartbeat.stop()
+
+
+async def expire_leases(worker):
+    """End the leases a crashed worker holds now, without waiting for them."""
+    for claimed, _context, _lease, execution_id in worker._heartbeat._active.values():
+        await worker._scheduler.queue.renew_lease(claimed, lease_seconds=0.01)
+        assert await worker._scheduler.persistence.renew_execution_lease(
+            execution_id, fence=claimed.lease.fence, lease_seconds=0.01
+        )
 
 
 async def test_crash_while_running_is_redelivered(scheduler):
@@ -232,8 +243,7 @@ async def test_task_outliving_its_lease_runs_once(scheduler):
         return "finished"
 
     scheduler.register(body)
-    async with running_worker(scheduler, "a", lease_seconds=1.0) as worker:
-        worker._heartbeat._interval = 0.2  # below the public 1s minimum
+    async with running_worker(scheduler, "a", renew_every=0.2, lease_seconds=1.0) as worker:
         handle = await scheduler.enqueue(body)
         assert await handle.result(timeout=8) == "finished"
         await settled(worker)
@@ -254,8 +264,7 @@ async def test_crash_after_renewals_is_still_recovered(scheduler):
         return "recovered"
 
     scheduler.register(body)
-    async with running_worker(scheduler, "a", lease_seconds=0.6) as dead:
-        dead._heartbeat._interval = 0.1
+    async with running_worker(scheduler, "a", renew_every=0.1, lease_seconds=0.6) as dead:
         handle = await scheduler.enqueue(body)
         await asyncio.sleep(1.3)  # two leases: only renewals keep it owned
         record = await scheduler.persistence.get_invocation(handle.id)
@@ -277,7 +286,7 @@ async def test_stale_owner_cannot_settle_the_new_owners_claim(scheduler, ending)
     @task(
         name="redelivery.stale",
         retries=1 if ending == "retryable" else 0,
-        timeout=2.0 if ending == "timeout" else None,
+        timeout=4.0 if ending == "timeout" else None,
     )
     async def body() -> str:
         starts.append(1)
@@ -290,15 +299,19 @@ async def test_stale_owner_cannot_settle_the_new_owners_claim(scheduler, ending)
     async def second_attempt_started():
         return len(starts) == 2
 
+    async def released():  # by recovery; B would otherwise defer the message
+        return (await persistence.get_invocation(handle.id)).status is TaskState.QUEUED
+
     scheduler.register(body)
     persistence = scheduler.persistence
-    async with running_worker(scheduler, "a", lease_seconds=0.5) as stale:
+    async with running_worker(scheduler, "a") as stale:
         handle = await scheduler.enqueue(body)
         await eventually(lambda: asyncio.sleep(0, bool(starts)))
         await crash(stale)  # only stops claiming and heartbeats: the body lives on
         (attempt,) = stale._active
-        async with running_worker(scheduler, "b", lease_seconds=1.0) as owner:
-            owner._heartbeat._interval = 0.2
+        await expire_leases(stale)
+        await eventually(released)
+        async with running_worker(scheduler, "b") as owner:
             await eventually(second_attempt_started)
             if ending == "cancelled":
                 first = (await persistence.get_execution_history(handle.id)).items[0]
@@ -307,7 +320,7 @@ async def test_stale_owner_cannot_settle_the_new_owners_claim(scheduler, ending)
                 await stale.stop(grace=0)
             elif ending != "timeout":
                 release[1].set()
-            await asyncio.wait({attempt}, timeout=5)
+            await asyncio.wait({attempt}, timeout=8)
             assert attempt.done()
 
             record = await persistence.get_invocation(handle.id)
