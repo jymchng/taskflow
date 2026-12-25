@@ -87,7 +87,7 @@ def one_of(config: Any, field: str, value: str, allowed: tuple[str, ...]) -> str
 
 
 def valid_queue(config: Any, field: str, value: str) -> str:
-    if not _QUEUE_NAME.match(value or ""):
+    if not _QUEUE_NAME.fullmatch(value or ""):  # `$` alone allows a final newline
         raise ConfigurationError(
             f"{config.__class__.__name__}.{field} is not a valid queue name: {value!r}",
             hint="queue names may contain letters, digits, '_', '-' and '.' (1-100 chars)",
