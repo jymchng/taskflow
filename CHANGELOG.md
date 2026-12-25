@@ -229,6 +229,9 @@ versions follow [Semantic Versioning](https://semver.org).
   `docs/backends/postgres.md` before upgrading a large event log.
 - PostgreSQL: instances that start at the same moment no longer fail with
   `deadlock detected` while they create the tables.
+- Composite `and` triggers end when a member has no more fires. They raised
+  `AttributeError`, so the last fire was never dispatched and the engine retried
+  the schedule forever. Exclusions of a nested composite are now respected.
 
 ### Performance
 

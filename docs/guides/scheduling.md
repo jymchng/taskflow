@@ -194,6 +194,11 @@ Semantics: **OR** fires at the earliest member fire; **AND** fires only where
 every member fires simultaneously (jittered members are rejected); an
 optional `exclude=[...]` skips instants matched by the listed triggers.
 
+When a member has no more fires (for example a calendar rule whose dates have
+passed), an **AND** ends and its schedule is marked `completed`. An **OR**
+continues with its remaining members. Composites can be nested, also inside
+`exclude`; a nested composite's own exclusions apply.
+
 ### Event-driven schedules
 
 ```python
