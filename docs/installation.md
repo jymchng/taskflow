@@ -144,8 +144,11 @@ pip install -e ".[all]"              # every runtime integration
 Without a checkout, install a release by its tag:
 
 ```bash
-pip install "taskflow[web] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"
+pip install "taskflow[redis] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"
 ```
+
+The web console, remote submission and notifications came after 0.3.0, so they
+need a checkout.
 
 > **Do not run `pip install taskflow` in a new environment.** That name on PyPI
 > is OpenStack's unrelated TaskFlow library. Once this project is installed,

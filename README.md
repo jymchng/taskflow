@@ -150,7 +150,8 @@ pip install -e ".[dev]"              # tests, linting and type checking
 **This project is not on PyPI.** `taskflow` there is OpenStack's unrelated
 library, so do not `pip install taskflow`. To install a release without a
 checkout, name its tag:
-`pip install "taskflow[web] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"`.
+`pip install "taskflow[redis] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"`.
+The web console and remote submission came after 0.3.0, so they need a checkout.
 
 The installer's flags, what it puts where, and uninstall steps are documented
 in [docs/installation.md](docs/installation.md).
