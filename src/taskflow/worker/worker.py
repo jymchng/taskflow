@@ -496,7 +496,8 @@ class Worker:
                 await self._hand_back(claimed, execution_id)
                 raise
             except _ClaimLostError:
-                self._discard_stale(message.invocation_id)
+                if not await self._settle_cancelled(claimed, execution_id):
+                    self._discard_stale(message.invocation_id)
                 return
             except Exception as exc:
                 outcome = ExecutionOutcome(status="failed", exception=exc)
@@ -581,6 +582,24 @@ class Worker:
     def _discard_stale(self, invocation_id: str) -> None:
         logger.warning("lost ownership of invocation %s; discarding local result", invocation_id)
         self.counts["skipped_stale"] += 1
+
+    async def _settle_cancelled(self, claimed: ClaimedMessage, execution_id: str) -> bool:
+        """Finish an attempt whose task was cancelled before its body started."""
+        persistence = self._scheduler.persistence
+        invocation = await persistence.get_invocation(claimed.message.invocation_id)
+        if invocation is None or invocation.status is not TaskState.CANCELLED:
+            return False
+        await persistence.complete_execution(
+            execution_id,
+            fence=claimed.lease.fence,
+            status=ExecutionStatus.FAILED,
+            error="cancelled",
+            exc_type="TaskCancelledError",
+            finished_at=utcnow(),
+        )
+        await self._safe_ack(claimed)
+        self.counts["cancelled"] += 1
+        return True
 
     async def _settle_unclaimable(self, claimed: ClaimedMessage) -> None:
         """Ack a stale duplicate, or defer a message that is still needed."""

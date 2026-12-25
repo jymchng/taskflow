@@ -214,6 +214,8 @@ A run that fails again after a manual retry gets another one. Two exceptions:
   The same holds for a one-off run (`schedule_once`) cancelled as it fires.
   Workers of earlier versions, and backends without the `transition_effects`
   capability, can still undo a cancel at that moment.
+- Claimed, for example waiting for a concurrency slot: CAS to `CANCELLED` too,
+  from any process. The worker then cannot start the task and acks its message.
 - Running: cooperative, and only in the process that runs the attempt. Its
   executor cancels the asyncio task (async kinds) or signals the context
   (thread/process kinds). `cancel()` returns `True` once the attempt was asked
