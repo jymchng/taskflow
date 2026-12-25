@@ -99,6 +99,7 @@ EOF
 # ---------------------------------------------------------------------------
 # argument parsing (manual, so GNU and BSD shells behave the same)
 # ---------------------------------------------------------------------------
+ORIGINAL_ARGS=("$@") # the loop consumes "$@"; --system passes these to sudo
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
@@ -185,7 +186,7 @@ if [ "$SYSTEM_INSTALL" -eq 1 ]; then
         fi
         if command -v sudo >/dev/null 2>&1; then
             step "Re-running with sudo for a system-wide install"
-            exec sudo -E env "PATH=$PATH" TASKFLOW_INSTALLER_SYSTEM=1 "$0" "$@"
+            exec sudo -E env "PATH=$PATH" TASKFLOW_INSTALLER_SYSTEM=1 "$0" "${ORIGINAL_ARGS[@]}"
         fi
         die "--system needs root or sudo; rerun as root or install sudo"
     fi
