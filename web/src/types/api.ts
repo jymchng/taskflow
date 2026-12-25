@@ -221,6 +221,21 @@ export type SubmissionFilters = NonNullable<
   paths["/api/submissions"]["get"]["parameters"]["query"]
 >;
 
+/** One workflow execution in the list (`GET /api/workflows`). */
+export type WorkflowInfo = Schemas["WorkflowInfo"];
+
+export type WorkflowPage = Schemas["WorkflowPage"];
+
+/** One execution's DAG: steps with their state, and dependency edges. */
+export type WorkflowGraph = Schemas["WorkflowGraphInfo"];
+export type WorkflowGraphNode = Schemas["WorkflowGraphNode"];
+export type WorkflowGraphEdge = Schemas["WorkflowGraphEdge"];
+
+/** Query parameters accepted by GET /api/workflows (status, limit, offset). */
+export type WorkflowFilters = NonNullable<
+  paths["/api/workflows"]["get"]["parameters"]["query"]
+>;
+
 export interface ApiErrorShape {
   code: string;
   message: string;

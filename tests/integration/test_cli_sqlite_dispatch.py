@@ -171,7 +171,7 @@ async def test_scheduler_components_share_the_configured_backends(cli_env: CliEn
     cli_env.write_config(
         queue_limits="{ reports = 2 }", global_concurrency=3, rate_wait_timeout=1.5
     )
-    scheduler = await cli_module._build_scheduler(cli_env.args("task", "list"))
+    scheduler = await cli_module._build_scheduler(cli_module._load_config(str(cli_env.config)))
     try:
         assert scheduler.dispatcher._queue is scheduler.queue
         assert scheduler.dispatcher._persistence is scheduler.persistence

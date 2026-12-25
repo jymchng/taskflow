@@ -124,7 +124,7 @@ applicable to this delivery.
 
 | Feature | Status | Note |
 |---|---|---|
-| Web dashboard / workflow visualizer UI | NOT IMPLEMENTED | `workflow_graph()` JSON + CLI ASCII rendering provide the data layer; UI is roadmap (ADR 0006 pattern) |
+| Web dashboard / workflow visualizer UI | DELIVERED AFTER 0.3.0 (read-only visualizer) | web console `/workflows` and `/workflows/:id` over `GET /api/workflows` and `/graph`; tests in `web/src/features/workflows/`. Workflow actions from the console are not implemented |
 | Redis/PostgreSQL-backed *new* v2 record types in production guides | PARTIAL | implementations exist and follow the same protocol; the v2 contract suite runs on memory + sqlite (the only backends testable without external services in this environment) |
 | Kafka / SQS / PubSub / RabbitMQ brokers | NOT IMPLEMENTED | queue protocol + conformance suite provided; see ADR 0006 |
 | Distributed (backend-shared) circuit breaker state | NOT IMPLEMENTED | process-local by design (ADR 0007); state core pluggable |

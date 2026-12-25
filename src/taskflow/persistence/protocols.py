@@ -189,6 +189,16 @@ class PersistenceBackend(Protocol):
         supplied fence does not match the current claim (stale owner)."""
         ...
 
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        """Extend the lease of a running execution, in one atomic operation.
+
+        Returns ``False``, changing nothing, when the execution is no longer
+        running or *fence* does not match: the caller has lost ownership.
+        """
+        ...
+
     async def get_execution_history(
         self, invocation_id: str, *, limit: int = 50, offset: int = 0
     ) -> Page: ...
@@ -321,7 +331,13 @@ class PersistenceBackend(Protocol):
     # -- workflows -------------------------------------------------------
     async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None: ...
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None: ...
-    async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page: ...
+    async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page:
+        """One page of workflow documents.
+
+        Items are the same ``dict`` documents ``get_workflow_state`` returns,
+        never backend-specific record objects.
+        """
+        ...
 
     # -- outbox ----------------------------------------------------------
     async def consume_outbox(

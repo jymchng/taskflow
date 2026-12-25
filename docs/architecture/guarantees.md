@@ -52,10 +52,19 @@ B's result is authoritative.
 ## Leases and heartbeats
 
 - Queue claims carry a visibility lease (`lease_seconds`, default 300s).
-- Workers renew leases of in-flight messages every `heartbeat_interval`
-  (default 30s) alongside worker heartbeats.
-- Lease renewal failure (lost connectivity, expired lease) marks the execution
-  context cancelled so the task stops committing work it no longer owns.
+- The execution record carries a lease of the same length. Recovery requeues
+  an invocation when this one expires.
+- Workers renew both leases of every in-flight task each `heartbeat_interval`
+  (default 30s), so a task may run for longer than `lease_seconds`. Keep
+  `heartbeat_interval` well below `lease_seconds`: a lease that expires between
+  two heartbeats is treated as a crash.
+- The record lease is renewed by one atomic operation that requires the attempt
+  to be running under the worker's own fence. If it is refused, the worker has
+  lost ownership: it cancels the context and stops renewing the message too.
+- Any other renewal failure (lost connectivity, expired message lease) also
+  marks the execution context cancelled so the task can stop early.
+- A third-party persistence backend without `renew_execution_lease` keeps the
+  old behaviour: tasks longer than `lease_seconds` are requeued while running.
 - Recovery (`queue.recover_expired` + `persistence.requeue_expired_claims`)
   runs on every engine tick (default every 5s).
 

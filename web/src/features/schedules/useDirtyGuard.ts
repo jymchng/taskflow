@@ -1,10 +1,14 @@
 import { useCallback, useEffect } from "react";
 
+import { addLeaveGuard, confirmLeave } from "@/lib/navigation-guard";
+
 /**
  * Guard for unsaved form state. Covers:
  * - full page unloads (reload, close tab) through `beforeunload`;
  * - in-app link navigation through a capture-phase click listener, which
- *   stops the router's link handler when the user keeps editing.
+ *   stops the router's link handler when the user keeps editing;
+ * - the command palette, which navigates without a link and asks the shared
+ *   leave guard registered here.
  *
  * Browser back/forward inside the SPA is not intercepted - callers should also
  * confirm from their own Cancel button via `confirmDiscard`.
@@ -51,19 +55,17 @@ export function useDirtyGuard(dirty: boolean): {
         return;
       }
 
-      if (
-        !window.confirm(
-          "You have unsaved changes. Leave this page and discard them?",
-        )
-      ) {
+      if (!confirmLeave()) {
         event.preventDefault();
         event.stopPropagation();
       }
     };
 
+    const removeLeaveGuard = addLeaveGuard();
     window.addEventListener("beforeunload", onBeforeUnload);
     document.addEventListener("click", onClick, true);
     return () => {
+      removeLeaveGuard();
       window.removeEventListener("beforeunload", onBeforeUnload);
       document.removeEventListener("click", onClick, true);
     };

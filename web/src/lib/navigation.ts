@@ -5,6 +5,7 @@ import {
   Plus,
   Send,
   Settings2,
+  Workflow,
   type LucideIcon,
 } from "lucide-react";
 
@@ -37,6 +38,12 @@ export const primaryNav: NavItem[] = [
     label: "Runs",
     description: "Executions and their outcomes",
     icon: History,
+  },
+  {
+    to: "/workflows",
+    label: "Workflows",
+    description: "Workflow executions and their step graphs",
+    icon: Workflow,
   },
   {
     to: "/submissions",

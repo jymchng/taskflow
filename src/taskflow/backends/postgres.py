@@ -843,8 +843,12 @@ class PostgresPersistence(_PGBase):
 
         async def txn(cursor: Any) -> TaskInvocation | None:
             await cursor.execute(
-                """INSERT INTO tf_idempotency (key, invocation_id, expires_at) VALUES (%s,%s,%s)
-                   ON CONFLICT (key) DO NOTHING""",
+                # Take the key when it is free or expired. The row lock makes
+                # concurrent callers re-check the expiry after the winner commits.
+                """INSERT INTO tf_idempotency AS k (key, invocation_id, expires_at) VALUES (%s,%s,%s)
+                   ON CONFLICT (key) DO UPDATE SET invocation_id=EXCLUDED.invocation_id,
+                       expires_at=EXCLUDED.expires_at
+                   WHERE k.expires_at <= (SELECT EXTRACT(EPOCH FROM now()))""",
                 (key, invocation.id, to_utc(expires_at).timestamp()),
             )
             if cursor.rowcount == 0:
@@ -930,6 +934,17 @@ class PostgresPersistence(_PGBase):
             ),
         )
         return _update_count(status_msg) > 0
+
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        status = await self._execute(
+            """UPDATE tf_executions
+               SET lease_expires=(SELECT EXTRACT(EPOCH FROM now())) + %s
+               WHERE id=%s AND fence=%s AND status='running'""",
+            (lease_seconds, execution_id, fence),
+        )
+        return _update_count(status) > 0
 
     async def get_execution_history(
         self, invocation_id: str, *, limit: int = 50, offset: int = 0

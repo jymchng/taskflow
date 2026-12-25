@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import time
+from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+
+from taskflow.config.settings import SchedulerConfig
+from taskflow.scheduler.scheduler import Scheduler
+from taskflow.webadmin import create_app
+from taskflow.webadmin.settings import Settings
 
 
 def _document(
@@ -219,3 +226,35 @@ def test_workflow_invalid_status_and_pagination(client: TestClient) -> None:
 
     assert client.get("/api/workflows", params={"limit": 0}).status_code == 422
     assert client.get("/api/workflows", params={"offset": -1}).status_code == 422
+
+
+def test_workflow_responses_match_on_memory_and_sqlite(client: TestClient, tmp_path: Path) -> None:
+    """The memory backend serves the same workflow pages as SQLite."""
+    memory_app = create_app(
+        Settings(data_dir=tmp_path / "memory"),
+        scheduler=Scheduler(config=SchedulerConfig(builtin_worker=False)),
+    )
+    with TestClient(memory_app, raise_server_exceptions=False) as memory_client:
+        for document in (_running(), _completed(), _failed()):
+            _seed(client, document)
+            _seed(memory_client, document)
+            time.sleep(0.01)  # distinct SQLite creation times
+        for target in (client, memory_client):
+            _seed(target, _running())  # an update keeps the position
+
+        listed = memory_client.get("/api/workflows")
+        assert listed.status_code == 200, listed.text
+        assert [item["id"] for item in listed.json()["data"]] == [
+            "wf_failed",
+            "wf_completed",
+            "wf_running",
+        ]
+        for path in (
+            "/api/workflows",
+            "/api/workflows?status=completed",
+            "/api/workflows?limit=1&offset=1",
+            "/api/workflows/wf_running",
+            "/api/workflows/wf_running/graph",
+        ):
+            memory, sqlite = memory_client.get(path), client.get(path)
+            assert (memory.status_code, memory.json()) == (sqlite.status_code, sqlite.json()), path

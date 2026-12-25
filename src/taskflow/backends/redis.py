@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timedelta
@@ -74,28 +75,40 @@ for _, member in ipairs(due) do
   local ok, payload = pcall(cjson.decode, member)
   local prio = 0
   if ok and payload.priority then prio = tonumber(payload.priority) end
-  redis.call('LPUSH', KEYS[2] .. ':' .. tostring(prio), member)
+  local label = string.format('%.0f', prio)
+  redis.call('LPUSH', KEYS[2] .. ':' .. label, member)
+  redis.call('ZADD', KEYS[3], prio, label)
   redis.call('ZREM', KEYS[1], member)
   moved = moved + 1
 end
 return moved
 """
 
+# KEYS[3] is the queue's priority index: a sorted set of the priorities that may
+# have ready messages, kept up to date by every push. Priority 0 is always tried
+# because versions without the index push there most. Exhausted priorities stay
+# listed (cheap, and it helps those versions) until there are more than 64.
 _LUA_CLAIM = """
 local processing = KEYS[1]
 local now = tonumber(ARGV[1])
 local lease = tonumber(ARGV[2])
-for i = 3, #ARGV do
-  local ready_key = ARGV[i]
-  local member = redis.call('RPOP', ready_key)
+redis.call('ZADD', KEYS[3], 'NX', 0, '0')
+local priorities = redis.call('ZREVRANGE', KEYS[3], 0, -1)
+for _, priority in ipairs(priorities) do
+  local member = redis.call('RPOP', KEYS[2] .. ':' .. priority)
   if member then
     local fence = redis.call('INCR', processing .. ':fence')
     redis.call('ZADD', processing, now + lease, member)
     return {member, fence}
   end
+  if #priorities > 64 then redis.call('ZREM', KEYS[3], priority) end
 end
 return nil
 """
+
+# Seconds between keyspace scans for messages pushed by versions without the
+# priority index (rolling upgrades). One client per interval scans for all.
+_PRIORITY_SCAN_INTERVAL = 10.0
 
 _LUA_RECOVER = """
 local recovered = 0
@@ -104,7 +117,9 @@ for _, member in ipairs(expired) do
   local ok, payload = pcall(cjson.decode, member)
   local prio = 0
   if ok and payload.priority then prio = tonumber(payload.priority) end
-  redis.call('LPUSH', KEYS[2] .. ':' .. tostring(prio), member)
+  local label = string.format('%.0f', prio)
+  redis.call('LPUSH', KEYS[2] .. ':' .. label, member)
+  redis.call('ZADD', KEYS[3], prio, label)
   redis.call('ZREM', KEYS[1], member)
   recovered = recovered + 1
 end
@@ -122,6 +137,19 @@ return nil
 _LUA_ACK = """
 local n = redis.call('ZREM', KEYS[1], ARGV[1])
 return n
+"""
+
+# Reserves an idempotency key together with its invocation record, so a reserved
+# key always leads to a readable record. Returns the existing invocation id, or
+# nil when this call took the key.
+_LUA_RESERVE_IDEMPOTENT = """
+local existing = redis.call('GET', KEYS[1])
+if existing and redis.call('EXISTS', KEYS[2] .. ':' .. existing) == 1 then return existing end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
+redis.call('SADD', KEYS[4], ARGV[1])
+redis.call('HSET', KEYS[2] .. ':' .. ARGV[1], unpack(ARGV, 4))
+return nil
 """
 
 _LUA_CAS = """
@@ -146,6 +174,22 @@ for i = 4, #ARGV do
   end
 end
 return 0
+"""
+
+# Execution hash fields hold JSON, so a running status is stored quoted.
+_LUA_RENEW_EXECUTION = """
+if redis.call('HGET', KEYS[1], 'status') ~= '"running"' then return 0 end
+if redis.call('HGET', KEYS[1], 'fence') ~= ARGV[1] then return 0 end
+redis.call('HSET', KEYS[1], 'lease_expires', ARGV[2])
+return 1
+"""
+
+_LUA_EXPIRE_EXECUTION = """
+if redis.call('HGET', KEYS[1], 'status') ~= '"running"' then return 0 end
+local lease = tonumber(redis.call('HGET', KEYS[1], 'lease_expires') or '')
+if not lease or lease > tonumber(ARGV[1]) then return 0 end
+redis.call('HSET', KEYS[1], 'status', '"lost"', 'finished_at', ARGV[1])
+return 1
 """
 
 # Due entries one claim script call may examine on top of its claim limit.
@@ -369,6 +413,7 @@ class RedisQueue(_RedisBase):
         self._lease = default_lease_seconds
         self._serializer = JSONSerializer(allow_all=True)
         self._recover_limit = 200
+        self._next_priority_scan = 0.0
 
     def capabilities(self) -> QueueCapabilities:
         return QueueCapabilities(
@@ -391,6 +436,16 @@ class RedisQueue(_RedisBase):
     # -- helpers ----------------------------------------------------------
     def _ready_key(self, queue: str, priority: int | str) -> str:
         return self.key("q", queue, "ready", str(priority))
+
+    def _priorities_key(self, queue: str) -> str:
+        return self.key("q", queue, "priorities")
+
+    async def _push_ready(self, queue: str, priority: int, raw: str) -> None:
+        """Push a ready message and index its priority in one transaction."""
+        pipe = self.client.pipeline(transaction=True)
+        pipe.zadd(self._priorities_key(queue), {str(priority): priority})
+        pipe.lpush(self._ready_key(queue, priority), raw)
+        await pipe.execute()
 
     def _delayed_key(self, queue: str) -> str:
         return self.key("q", queue, "delayed")
@@ -457,7 +512,7 @@ class RedisQueue(_RedisBase):
         if ready_at is not None and ready_at > utcnow():
             await self.client.zadd(self._delayed_key(queue), {raw: ready_at.timestamp()})
         else:
-            await self.client.lpush(self._ready_key(queue, message.priority), raw)
+            await self._push_ready(queue, message.priority, raw)
 
     async def dequeue(
         self,
@@ -482,26 +537,28 @@ class RedisQueue(_RedisBase):
     async def _try_claim(
         self, queues: list[str] | tuple[str, ...], lease_seconds: float
     ) -> ClaimedMessage | None:
+        await self._index_unlisted_priorities()
         now = await self.now()
         for queue in queues:
             if await self.client.get(self._paused_key(queue)):
                 continue
             await self._eval(
                 _LUA_PROMOTE,
-                2,
+                3,
                 self._delayed_key(queue),
                 self.key("q", queue, "ready"),
+                self._priorities_key(queue),
                 now.timestamp(),
                 self._recover_limit,
             )
-            ready_keys = []
-            async for priority in self._priorities(queue):
-                ready_keys.append(self._ready_key(queue, priority))
-            if not ready_keys:
-                continue
-            args = [now.timestamp(), lease_seconds, *ready_keys]
             result = await self._eval(
-                _LUA_CLAIM, 1, self._processing_key(queue), *args
+                _LUA_CLAIM,
+                3,
+                self._processing_key(queue),
+                self.key("q", queue, "ready"),
+                self._priorities_key(queue),
+                now.timestamp(),
+                lease_seconds,
             )
             if result:
                 message = self._decode_message(result[0])
@@ -519,22 +576,45 @@ class RedisQueue(_RedisBase):
                 return ClaimedMessage(message=message, lease=lease)
         return None
 
-    async def _priorities(self, queue: str) -> Any:
-        """Yield known priorities for a queue, highest first."""
-        pattern = self._ready_key(queue, "*")
-        priorities: list[int] = []
+    async def _priorities(self, queue: str) -> list[int]:
+        """Priorities that may have ready messages, highest first."""
+        await self._index_unlisted_priorities()
+        return [int(p) for p in await self.client.zrevrange(self._priorities_key(queue), 0, -1)]
+
+    async def _index_unlisted_priorities(self, *, force: bool = False) -> None:
+        """Index ready lists created by versions that do not maintain the index.
+
+        At most one client per ``_PRIORITY_SCAN_INTERVAL`` walks the keyspace, on
+        behalf of every queue and instance; claims otherwise never scan.
+        """
+        if not force:
+            if time.monotonic() < self._next_priority_scan:
+                return
+            interval = _PRIORITY_SCAN_INTERVAL
+            # Set before awaiting, so concurrent claims do not queue up here.
+            self._next_priority_scan = time.monotonic() + interval
+            won = await self.client.set(
+                self.key("priority-scan"), "1", nx=True, px=max(1, int(interval * 1000))
+            )
+            if not won:
+                # Someone else scanned; look again soon in case they go away.
+                self._next_priority_scan = time.monotonic() + interval / 10
+                return
+        queue_prefix = self.key("q", "")
         cursor = 0
         while True:
-            cursor, keys = await self.client.scan(cursor=cursor, match=pattern, count=100)
+            cursor, keys = await self.client.scan(
+                cursor=cursor, match=self._ready_key("*", "*"), count=1000
+            )
             for key in keys:
+                queue, _, label = key.removeprefix(queue_prefix).rpartition(":ready:")
                 try:
-                    priorities.append(int(key.rsplit(":", 1)[-1]))
+                    priority = int(label)
                 except ValueError:
                     continue
+                await self.client.zadd(self._priorities_key(queue), {label: priority})
             if cursor == 0:
-                break
-        for priority in sorted(set(priorities), reverse=True):
-            yield priority
+                return
 
     async def renew_lease(self, claimed: ClaimedMessage, *, lease_seconds: float) -> datetime:
         raw = await self._find_member(claimed.message.queue, claimed.message.id)
@@ -588,7 +668,7 @@ class RedisQueue(_RedisBase):
                 self._delayed_key(queue), {target: (utcnow() + timedelta(seconds=delay)).timestamp()}
             )
         else:
-            await self.client.lpush(self._ready_key(queue, message.priority), target)
+            await self._push_ready(queue, message.priority, target)
 
     async def recover_expired(self) -> int:
         """Recover expired leases on every queue seen by this deployment."""
@@ -604,9 +684,10 @@ class RedisQueue(_RedisBase):
         now = await self.now()
         result = await self._eval(
             _LUA_RECOVER,
-            2,
+            3,
             self._processing_key(queue),
             self.key("q", queue, "ready"),
+            self._priorities_key(queue),
             now.timestamp(),
             self._recover_limit,
         )
@@ -616,7 +697,8 @@ class RedisQueue(_RedisBase):
         count = 0
         count += await self.client.zcard(self._delayed_key(queue))
         count += await self.client.zcard(self._processing_key(queue))
-        async for priority in self._priorities(queue):
+        await self._index_unlisted_priorities(force=True)
+        for priority in await self._priorities(queue):
             count += await self.client.llen(self._ready_key(queue, priority))
             await self.client.delete(self._ready_key(queue, priority))
         await self.client.delete(self._delayed_key(queue))
@@ -631,7 +713,7 @@ class RedisQueue(_RedisBase):
 
     async def stats(self, queue: str) -> QueueStats:
         ready = 0
-        async for priority in self._priorities(queue):
+        for priority in await self._priorities(queue):
             ready += await self.client.llen(self._ready_key(queue, priority))
         delayed = await self.client.zcard(self._delayed_key(queue))
         in_flight = await self.client.zcard(self._processing_key(queue))
@@ -702,13 +784,9 @@ class RedisPersistence(_RedisBase):
         return json.loads(raw)
 
     # -- invocations --------------------------------------------------------
-    async def save_invocation(
-        self, invocation: TaskInvocation, *, dispatch: TaskMessage | None = None
-    ) -> None:
-        from taskflow.dispatcher.dispatcher import message_to_json
-
-        key = self._inv_key(invocation.id)
-        mapping = {
+    @staticmethod
+    def _invocation_mapping(invocation: TaskInvocation) -> dict[str, Any]:
+        return {
             "id": invocation.id,
             "task_name": invocation.task_name,
             "args": list(invocation.args),
@@ -739,6 +817,14 @@ class RedisPersistence(_RedisBase):
             "last_error": invocation.last_error,
             "result_id": invocation.result_id,
         }
+
+    async def save_invocation(
+        self, invocation: TaskInvocation, *, dispatch: TaskMessage | None = None
+    ) -> None:
+        from taskflow.dispatcher.dispatcher import message_to_json
+
+        key = self._inv_key(invocation.id)
+        mapping = self._invocation_mapping(invocation)
         created = mapping["created_at"]
         pipe = self.client.pipeline(transaction=True)
         pipe.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
@@ -886,14 +972,23 @@ class RedisPersistence(_RedisBase):
         self, invocation: TaskInvocation, *, key: str, expires_at: datetime
     ) -> TaskInvocation | None:
         ttl_ms = max(1000, int((to_utc(expires_at) - utcnow()).total_seconds() * 1000))
-        created = await self.client.set(self.key("idem", key), invocation.id, nx=True, px=ttl_ms)
-        if not created:
-            existing_id = await self.client.get(self.key("idem", key))
-            if existing_id:
-                return await self.get_invocation(existing_id)
-            return None
-        await self.save_invocation(invocation)
-        return None
+        mapping = self._invocation_mapping(invocation)
+        fields = [
+            part for k, v in mapping.items() for part in (k, json.dumps(v, default=str))
+        ]
+        existing_id = await self._eval(
+            _LUA_RESERVE_IDEMPOTENT,
+            4,
+            self.key("idem", key),
+            self.key("inv"),
+            self.key("idx", "inv", "created"),
+            self.key("idx", "inv", "status", invocation.status.value),
+            invocation.id,
+            ttl_ms,
+            mapping["created_at"],
+            *fields,
+        )
+        return await self.get_invocation(existing_id) if existing_id else None
 
     async def get_idempotent_invocation(self, key: str) -> TaskInvocation | None:
         existing_id = await self.client.get(self.key("idem", key))
@@ -957,6 +1052,15 @@ class RedisPersistence(_RedisBase):
         )
         return True
 
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        expires = (await self.now()).timestamp() + lease_seconds
+        key = self.key("exe", execution_id)
+        return bool(
+            await self._eval(_LUA_RENEW_EXECUTION, 1, key, json.dumps(fence), json.dumps(expires))
+        )
+
     async def get_execution_history(
         self, invocation_id: str, *, limit: int = 50, offset: int = 0
     ) -> Page:
@@ -1018,10 +1122,12 @@ class RedisPersistence(_RedisBase):
                     continue
                 if float(json.loads(lease)) > to_utc(now).timestamp():
                     continue
+                # Re-checked atomically: the owner may have renewed since the read.
+                if not await self._eval(_LUA_EXPIRE_EXECUTION, 1, key, json.dumps(now.timestamp())):
+                    continue
                 record = self._to_execution(mapping)
                 record.status = ExecutionStatus.LOST
                 record.finished_at = now
-                await self.client.hset(key, mapping={"status": json.dumps("lost"), "finished_at": json.dumps(now.timestamp())})
                 await self.transition_invocation(
                     record.invocation_id,
                     to_status=TaskState.QUEUED,
@@ -1790,25 +1896,32 @@ class RedisResultStore(_RedisBase):
             "format": record.format,
             "result_type": record.result_type,
             "created_at": (record.created_at or utcnow()).timestamp(),
+            "expires_at": to_utc(record.expires_at).timestamp() if record.expires_at else None,
         }
-        await self.client.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
-        if record.expires_at is not None:
-            ttl = (to_utc(record.expires_at) - utcnow()).total_seconds()
-            if ttl > 0:
-                await self.client.expire(key, int(ttl) + 1)
+        ttl = (to_utc(record.expires_at) - utcnow()).total_seconds() if record.expires_at else 0
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
+        if ttl > 0:
+            pipe.expire(key, int(ttl) + 1)
+        else:
+            pipe.persist(key)  # do not inherit the TTL of an overwritten result
+        await pipe.execute()
 
     async def get_result(self, invocation_id: str) -> ResultRecord | None:
         mapping = await self.client.hgetall(self.key("res", invocation_id))
         if not mapping:
             return None
-        created = json.loads(mapping.get("created_at", "null"))
+        # Every field is JSON-encoded, as in the persistence hashes. Results of
+        # older versions have no ``expires_at``.
+        values = {name: json.loads(raw) for name, raw in mapping.items()}
+        created, expires = values.get("created_at"), values.get("expires_at")
         return ResultRecord(
             invocation_id=invocation_id,
-            payload=base64.b64decode(mapping["payload"]),
-            format=mapping["format"],
-            result_type=mapping["result_type"],
+            payload=base64.b64decode(values["payload"]),
+            format=values["format"],
+            result_type=values["result_type"],
             created_at=from_epoch(created) if created else None,
-            expires_at=None,
+            expires_at=from_epoch(expires) if expires else None,
         )
 
     async def delete_result(self, invocation_id: str) -> None:

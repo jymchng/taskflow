@@ -973,8 +973,9 @@ class SQLitePersistence:
                     f"INSERT OR REPLACE INTO invocations ({columns}) VALUES ({marks})",
                     dict(row),
                 )
+                # Any entry still present has expired (checked above): replace it.
                 conn.execute(
-                    "INSERT INTO idempotency (key, invocation_id, expires_at) VALUES (?, ?, ?)",
+                    "INSERT OR REPLACE INTO idempotency (key, invocation_id, expires_at) VALUES (?, ?, ?)",
                     (key, invocation.id, to_utc(expires_at).timestamp()),
                 )
                 return None
@@ -1053,6 +1054,22 @@ class SQLitePersistence:
                         execution_id,
                         fence,
                     ),
+                )
+                return cursor.rowcount > 0
+
+            return self._db.transaction(txn)
+
+        return await self._db.run(_write)
+
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        def _write() -> bool:
+            def txn(conn: sqlite3.Connection) -> bool:
+                cursor = conn.execute(
+                    """UPDATE executions SET lease_expires=?
+                       WHERE id=? AND fence=? AND status='running'""",
+                    (_db_now(conn) + lease_seconds, execution_id, fence),
                 )
                 return cursor.rowcount > 0
 

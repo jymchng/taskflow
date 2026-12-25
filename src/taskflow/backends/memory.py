@@ -350,6 +350,16 @@ class MemoryQueue:
 # ====================================================================== #
 # Persistence
 # ====================================================================== #
+def _workflow_document(record: WorkflowRecord) -> dict[str, Any]:
+    """The backend-neutral document form of a stored workflow."""
+    return {
+        "id": record.id,
+        "definition": record.definition,
+        "state": record.state,
+        "status": record.status,
+    }
+
+
 class MemoryPersistence:
     """Dict-backed persistence implementing the full persistence protocol."""
 
@@ -539,6 +549,20 @@ class MemoryPersistence:
             record.duration = duration
             record.result_ref = result_ref
             record.finished_at = finished_at or utcnow()
+            return True
+
+    async def renew_execution_lease(
+        self, execution_id: str, *, fence: int, lease_seconds: float
+    ) -> bool:
+        async with self._lock:
+            record = self._executions.get(execution_id)
+            if (
+                record is None
+                or record.fence != fence
+                or record.status is not ExecutionStatus.RUNNING
+            ):
+                return False
+            record.lease_expires_at = utcnow() + timedelta(seconds=lease_seconds)
             return True
 
     async def get_execution_history(
@@ -865,22 +889,21 @@ class MemoryPersistence:
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         async with self._lock:
             record = self._workflows.get(workflow_id)
-            if record is None:
-                return None
-            return {
-                "id": workflow_id,
-                "definition": record.definition,
-                "state": record.state,
-                "status": record.status,
-            }
+            return None if record is None else _workflow_document(record)
 
     async def list_workflows(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0
     ) -> Page:
         async with self._lock:
-            records = [w for w in self._workflows.values() if status is None or w.status == status]
-        total = len(records)
-        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+            # Updates keep a workflow's position, so reversed insertion order is
+            # newest first, like the SQLite backend.
+            records = [
+                w
+                for w in reversed(self._workflows.values())
+                if status is None or w.status == status
+            ]
+            items = [_workflow_document(w) for w in records[offset : offset + limit]]
+        return Page(items=items, total=len(records), offset=offset, limit=limit)
 
     # -- outbox ---------------------------------------------------------------
     async def consume_outbox(

@@ -41,7 +41,6 @@ from taskflow.events.events import (
     WorkflowStepStarted,
     WorkflowStepSucceeded,
 )
-from taskflow.exceptions import TaskflowError
 from taskflow.workflow.graph import validate_dependency_graph
 from taskflow.workflow.workflow import (
     Step,
@@ -90,7 +89,7 @@ class WorkflowRuntime:
             "status": "running",
         }
         await self._scheduler.persistence.save_workflow_state(workflow_id, document)
-        await self._enqueue_ready(workflow_id)
+        await self.advance(workflow_id)
         return WorkflowHandle(self._scheduler, workflow_id)
 
     async def add_step(self, workflow_id: str, step: Step) -> bool:
@@ -164,13 +163,14 @@ class WorkflowRuntime:
         if document["status"] == "compensating":
             await self._scheduler.persistence.save_workflow_state(workflow_id, document)
             return
+        self._settle_empty_maps(workflow_id, steps, step_state)
         await self._skip_unsatisfiable_steps(workflow_id, steps, step_state)
         await self._suspend_on_wait_steps(document, steps, step_state)
         if document["status"] == "suspended":
             await self._scheduler.persistence.save_workflow_state(workflow_id, document)
             return
         if document["status"] == "running":
-            await self._enqueue_ready(workflow_id, document=document)
+            await self._enqueue_ready(workflow_id, document)
             await self._maybe_complete(document, step_state)
         await self._scheduler.persistence.save_workflow_state(workflow_id, document)
 
@@ -506,19 +506,33 @@ class WorkflowRuntime:
         elif statuses and all(s in _TERMINAL_STEP_STATUSES for s in statuses):
             info["status"] = "failed"
 
-    async def _enqueue_ready(
+    def _settle_empty_maps(
         self,
         workflow_id: str,
-        *,
-        document: dict[str, Any] | None = None,
+        steps: list[dict[str, Any]],
+        step_state: dict[str, dict[str, Any]],
     ) -> None:
-        if document is None:
-            document = await self._scheduler.persistence.get_workflow_state(workflow_id)
-            if document is None:
-                raise TaskflowError(f"workflow {workflow_id} has no state")
+        """Succeed ready map steps without items: no invocation will ever do it."""
+        settled = True
+        while settled:  # one empty map can make another one ready
+            settled = False
+            for step in steps:
+                info = step_state[step["name"]]
+                if (
+                    step.get("map_over") != []
+                    or info["status"] != "pending"
+                    or step.get("wait_for_event")
+                    or not self._deps_satisfied(step, step_state)
+                ):
+                    continue
+                info["status"] = "succeeded"
+                self._emit_step_transition(workflow_id, step, info, "pending")
+                settled = True
+
+    async def _enqueue_ready(self, workflow_id: str, document: dict[str, Any]) -> None:
+        """Enqueue every ready step; the caller persists the document."""
         steps = document["definition"]["steps"]
         step_state = document["state"]["steps"]
-        changed = False
         for step in steps:
             info = step_state[step["name"]]
             if info["status"] != "pending" or info.get("invocation_id"):
@@ -534,12 +548,16 @@ class WorkflowRuntime:
                         task_name=step.get("task") or "",
                     )
                 )
-                changed = True
                 continue
             succeeded_parents = [
-                (dep, step_state[dep]["invocation_id"])
+                step_state[dep]
                 for dep in step.get("depends_on", ())
-                if step_state[dep]["status"] == "succeeded" and step_state[dep].get("invocation_id")
+                if step_state[dep]["status"] == "succeeded"
+            ]
+            parent_ids = [
+                parent["invocation_id"]
+                for parent in succeeded_parents
+                if parent.get("invocation_id")
             ]
             kwargs = dict(step.get("kwargs") or {})
             args = list(step.get("args") or ())
@@ -550,20 +568,19 @@ class WorkflowRuntime:
                     # return value; a join (multiple dependencies) receives the
                     # ordered list of all parent results.
                     if len(succeeded_parents) == 1:
-                        parent_result = await self._parent_result(succeeded_parents[0][1])
+                        parent_result = await self._step_result(succeeded_parents[0])
                         if parent_result is not None:
                             args = [parent_result]
                     else:
                         parent_results = [
-                            await self._parent_result(parent_id)
-                            for _dep, parent_id in succeeded_parents
+                            await self._step_result(parent) for parent in succeeded_parents
                         ]
                         args = [parent_results]
                 elif not step.get("depends_on"):
                     args = list(document["definition"].get("inputs") or [])
             invoke_kwargs: dict[str, Any] = {
                 "workflow_id": workflow_id,
-                "parent_task_id": succeeded_parents[-1][1] if succeeded_parents else None,
+                "parent_task_id": parent_ids[-1] if parent_ids else None,
             }
             if step.get("queue"):
                 invoke_kwargs["queue"] = step["queue"]
@@ -580,9 +597,6 @@ class WorkflowRuntime:
                     invocation_id=handle.id,
                 )
             )
-            changed = True
-        if changed:
-            await self._scheduler.persistence.save_workflow_state(workflow_id, document)
 
     async def _enqueue_map_step(
         self,
@@ -606,6 +620,14 @@ class WorkflowRuntime:
             member["invocation_id"] = handle.id
             member["status"] = "running"
         info["status"] = "running"
+
+    async def _step_result(self, info: dict[str, Any]) -> Any:
+        """A succeeded step's result: map list, event payload or return value."""
+        if "result_payload" in info:
+            return info["result_payload"]
+        if "fanout" in info:
+            return [await self._parent_result(m["invocation_id"]) for m in info["fanout"]]
+        return await self._parent_result(info["invocation_id"])
 
     async def _parent_result(self, invocation_id: str) -> Any:
         """Fetch a parent step's return value from the result store."""

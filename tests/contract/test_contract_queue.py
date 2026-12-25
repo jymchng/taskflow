@@ -226,3 +226,108 @@ async def test_reject_with_delay_redelivers_only_after_the_delay(queue):
     assert again is not None
     assert again.message.id == claimed.message.id
     await queue.acknowledge(again.message.id, queue="q")
+
+
+# -- Redis priority index ---------------------------------------------------
+REDIS_BACKENDS = ["redis", pytest.param("redis-live", marks=pytest.mark.redis)]
+
+
+async def _push_like_older_version(queue, message: TaskMessage) -> None:
+    """Older versions push without recording the priority in the index."""
+    await queue.client.lpush(
+        queue.key("q", message.queue, "ready", str(message.priority)), queue._encode_message(message)
+    )
+
+
+@pytest.mark.parametrize("queue", REDIS_BACKENDS, indirect=True)
+async def test_redis_claim_cost_is_independent_of_other_keys(queue, monkeypatch):
+    calls: list[str] = []
+    original = queue.client.execute_command
+
+    async def counting(*args, **kwargs):
+        calls.append(str(args[0]))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(queue.client, "execute_command", counting)
+
+    async def claim_commands() -> int:
+        calls.clear()
+        assert await queue.dequeue(queues=["q"], timeout=0) is None
+        return len(calls)
+
+    await claim_commands()  # first use looks for messages of older versions
+    empty = await claim_commands()
+    for start in range(0, 5000, 1000):
+        pipe = queue.client.pipeline(transaction=False)
+        for index in range(start, start + 1000):
+            pipe.set(queue.key("inv", str(index)), "x")
+        await pipe.execute()
+    assert await claim_commands() == empty
+    assert "SCAN" not in calls
+
+
+@pytest.mark.parametrize("queue", REDIS_BACKENDS, indirect=True)
+async def test_redis_finds_messages_pushed_by_older_versions(queue, monkeypatch):
+    from taskflow.backends import redis as redis_backend
+
+    monkeypatch.setattr(redis_backend, "_PRIORITY_SCAN_INTERVAL", 0.3, raising=False)
+    # Already waiting before this instance first claims.
+    await _push_like_older_version(queue, make_message("before", priority=4))
+    claimed = await queue.dequeue(queues=["q"], timeout=0)
+    assert claimed is not None and claimed.message.id == "before"
+    # The default priority and known priorities are found right away.
+    for message_id, priority in (("default", 0), ("known", 4)):
+        await _push_like_older_version(queue, make_message(message_id, priority=priority))
+        claimed = await queue.dequeue(queues=["q"], timeout=0)
+        assert claimed is not None and claimed.message.id == message_id
+    # An unknown priority is found by the next periodic scan, on any queue.
+    await _push_like_older_version(queue, make_message("unknown", queue="a:b", priority=-7))
+    claimed = await queue.dequeue(queues=["a:b"], timeout=3.0)
+    assert claimed is not None and claimed.message.id == "unknown"
+
+
+@pytest.mark.parametrize("queue", REDIS_BACKENDS, indirect=True)
+async def test_redis_requeue_paths_record_the_priority(queue, monkeypatch):
+    """Without any scan: enqueue, promotion, recovery and reject index the message."""
+
+    async def no_scan(*args, **kwargs):
+        raise AssertionError("unexpected SCAN")
+
+    assert await queue.dequeue(queues=["q"], timeout=0) is None
+    monkeypatch.setattr(queue.client, "scan", no_scan)
+    index_key = queue.key("q", "q", "priorities")
+
+    async def forget_then_claim(lease_seconds: float = 30.0):
+        claimed = await queue.dequeue(queues=["q"], timeout=2.0, lease_seconds=lease_seconds)
+        assert claimed is not None and claimed.message.priority == 10**15
+        await queue.client.delete(index_key)
+
+    await queue.enqueue(make_message("m", priority=10**15, delay=0.2))
+    await forget_then_claim(lease_seconds=0.1)  # promoted from the delayed set
+    await asyncio.sleep(0.2)
+    assert await queue.recover_expired() == 1
+    await forget_then_claim()
+    await queue.reject("m", queue="q", requeue=True)
+    await forget_then_claim()
+    assert (await queue.stats("q")).in_flight == 1
+
+
+@pytest.mark.parametrize("queue", REDIS_BACKENDS, indirect=True)
+async def test_redis_priority_index_stays_bounded(queue):
+    for priority in range(1, 101):
+        await queue.enqueue(make_message(f"m{priority}", priority=priority))
+    seen = []
+    while (claimed := await queue.dequeue(queues=["q"], timeout=0)) is not None:
+        seen.append(claimed.message.priority)
+        await queue.acknowledge(claimed.message.id, queue="q")
+    assert seen == list(range(100, 0, -1))
+    assert await queue.client.zcard(queue.key("q", "q", "priorities")) <= 64
+
+
+@pytest.mark.parametrize("queue", REDIS_BACKENDS, indirect=True)
+async def test_redis_purge_drops_messages_of_older_versions(queue):
+    assert await queue.dequeue(queues=["q"], timeout=0) is None
+    await queue.enqueue(make_message("new", priority=1))
+    await _push_like_older_version(queue, make_message("old", priority=6))
+    assert await queue.purge("q") == 2
+    assert await queue.client.exists(queue.key("q", "q", "ready", "6")) == 0
