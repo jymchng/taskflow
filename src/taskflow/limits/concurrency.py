@@ -33,6 +33,11 @@ logger = logging.getLogger("taskflow.limits")
 __all__ = ["HeldSlots", "LimitsEnforcer", "RateLimitExceededError", "SlotNotAcquiredError"]
 
 
+# A slot whose holder died comes free after this time, or after the worker's
+# claim lease if that is longer.
+_MIN_SLOT_TTL = 300.0
+
+
 class SlotNotAcquiredError(RuntimeError):
     """A concurrency slot could not be acquired within the wait budget."""
 
@@ -104,11 +109,37 @@ class LimitsEnforcer:
         self._rate_wait_timeout = rate_wait_timeout
         self._poll = poll_interval
         self._local_semaphores: dict[str, asyncio.Semaphore] = {}
+        # Distributed slots held right now, as (lease set, execution id).
+        self._leases: set[tuple[str, str]] = set()
+        self._slot_ttl = _MIN_SLOT_TTL
 
     # ------------------------------------------------------------------ #
     def slots(self, execution_id: str) -> HeldSlots:
         """Slots for one attempt, released together however far it got."""
         return HeldSlots(self, execution_id)
+
+    def keep_slots_for(self, lease_seconds: float) -> None:
+        """Make slots last at least as long as a worker's claims."""
+        self._slot_ttl = max(self._slot_ttl, lease_seconds)
+
+    async def renew_slots(self) -> None:
+        """Extend the lease of every distributed slot held through this object.
+
+        One backend call, however many there are. A slot released meanwhile is
+        not taken again.
+        """
+        if not self._leases:
+            return
+        renew = getattr(self._coordination, "lease_set_renew", None)
+        if renew is None:  # third-party backend predating slot renewal
+            return
+        leases = sorted(self._leases)
+        await renew(leases, ttl=self._slot_ttl, now=await self._coordination_now())
+
+    async def _drop_lease(self, key: str, execution_id: str) -> None:
+        assert self._coordination is not None
+        self._leases.discard((key, execution_id))
+        await self._coordination.lease_set_remove(key, execution_id)
 
     def _semaphore(self, key: str, limit: int) -> asyncio.Semaphore:
         semaphore = self._local_semaphores.get(key)
@@ -133,7 +164,7 @@ class LimitsEnforcer:
         try:
             await semaphore.acquire()
         except BaseException:
-            await _finish(self._coordination.lease_set_remove(key, execution_id))
+            await _finish(self._drop_lease(key, execution_id))
             raise
 
     async def release_task_slot(self, definition: TaskDefinition, execution_id: str) -> None:
@@ -145,7 +176,7 @@ class LimitsEnforcer:
         if semaphore is not None:
             semaphore.release()
         if self._distributed and self._coordination is not None:
-            await self._coordination.lease_set_remove(f"taskflow:conc:task:{definition.name}", execution_id)
+            await self._drop_lease(f"taskflow:conc:task:{definition.name}", execution_id)
 
     async def acquire_queue_slot(self, queue: str, execution_id: str) -> None:
         limit = self._queue_limits.get(queue)
@@ -163,7 +194,7 @@ class LimitsEnforcer:
             return
         key = f"taskflow:conc:queue:{queue}"
         if self._distributed and self._coordination is not None:
-            await self._coordination.lease_set_remove(key, execution_id)
+            await self._drop_lease(key, execution_id)
         else:
             semaphore = self._local_semaphores.get(key)
             if semaphore is not None:
@@ -183,7 +214,7 @@ class LimitsEnforcer:
             return
         key = "taskflow:conc:global"
         if self._distributed and self._coordination is not None:
-            await self._coordination.lease_set_remove(key, execution_id)
+            await self._drop_lease(key, execution_id)
         else:
             semaphore = self._local_semaphores.get(key)
             if semaphore is not None:
@@ -253,20 +284,22 @@ class LimitsEnforcer:
                 # Cancelling a backend call does not undo it, so wait for the
                 # answer before removing the entry.
                 if await _finish(self._try_lease_set(key, limit, execution_id, now)):
+                    self._leases.add((key, execution_id))
                     return
             except BaseException:
-                await _finish(self._coordination.lease_set_remove(key, execution_id))
+                await _finish(self._drop_lease(key, execution_id))
                 raise
             await asyncio.sleep(self._poll)
             now = await self._coordination_now()
 
     async def _try_lease_set(self, key: str, limit: int, execution_id: str, now: Any) -> bool:
         assert self._coordination is not None
-        if not await self._coordination.lease_set_add(key, execution_id, ttl=300.0, now=now):
+        ttl = self._slot_ttl
+        if not await self._coordination.lease_set_add(key, execution_id, ttl=ttl, now=now):
             return False
         if await self._coordination.lease_set_count(key, now=now) <= limit:
             return True
-        await self._coordination.lease_set_remove(key, execution_id)
+        await self._drop_lease(key, execution_id)
         return False
 
 

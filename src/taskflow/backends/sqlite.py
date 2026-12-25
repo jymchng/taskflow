@@ -2169,6 +2169,21 @@ class SQLiteCoordination:
 
         return await self._db.run(_write)
 
+    async def lease_set_renew(
+        self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
+    ) -> None:
+        def _write() -> None:
+            def txn(conn: sqlite3.Connection) -> None:
+                expires = _db_now(conn) + ttl
+                conn.executemany(
+                    "UPDATE lease_sets SET expires=? WHERE key=? AND member=?",
+                    [(expires, key, member) for key, member in leases],
+                )
+
+            self._db.transaction(txn)
+
+        await self._db.run(_write)
+
     async def lease_set_count(self, key: str, *, now: datetime) -> int:
         def _read() -> int:
             def txn(conn: sqlite3.Connection) -> int:

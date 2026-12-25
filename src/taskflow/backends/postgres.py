@@ -1964,6 +1964,26 @@ class PostgresCoordination(_PGBase):
         )
         return _update_count(status) > 0
 
+    async def lease_set_renew(
+        self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
+    ) -> None:
+        # Locked in one order, so that two workers renewing together cannot deadlock.
+        await self._execute(
+            """WITH held AS (
+                   SELECT s.key, s.member FROM tf_lease_sets s
+                   JOIN unnest(%s::text[], %s::text[]) AS l(key, member)
+                     ON s.key = l.key AND s.member = l.member
+                   ORDER BY s.key, s.member FOR UPDATE OF s
+               )
+               UPDATE tf_lease_sets SET expires = %s
+               WHERE (key, member) IN (SELECT key, member FROM held)""",
+            (
+                [key for key, _ in leases],
+                [member for _, member in leases],
+                to_utc(now).timestamp() + ttl,
+            ),
+        )
+
     async def lease_set_count(self, key: str, *, now: datetime) -> int:
         row = await self._fetchone(
             """SELECT COUNT(*) AS n FROM tf_lease_sets WHERE key=%s AND expires > %s""",

@@ -602,10 +602,32 @@ redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', now)
 return {allowed, wait}
 """
 
-_LUA_LEASE_SET_ADD = """
+# Members can have leases of different lengths; the key must outlive the longest.
+_LUA_LEASE_SET_EXPIRE_FN = """
+local function expire_with_last(key, now)
+  local last = redis.call('ZRANGE', key, -1, -1, 'WITHSCORES')
+  if last[2] then
+    redis.call('EXPIRE', key, math.max(1, math.ceil(tonumber(last[2]) - now) + 1))
+  end
+end
+"""
+
+_LUA_LEASE_SET_RENEW = (
+    _LUA_LEASE_SET_EXPIRE_FN
+    + """
+for i, key in ipairs(KEYS) do
+  redis.call('ZADD', key, 'XX', tonumber(ARGV[2]), ARGV[i + 2])
+  expire_with_last(key, tonumber(ARGV[1]))
+end
+return 1
+"""
+)
+
+_LUA_LEASE_SET_ADD = _LUA_LEASE_SET_EXPIRE_FN + """
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[2]))
 if redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
 redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), ARGV[1])
+expire_with_last(KEYS[1], tonumber(ARGV[2]))
 return 1
 """
 
@@ -2562,11 +2584,23 @@ class RedisCoordination(_RedisBase):
         result = await self._eval(
             _LUA_LEASE_SET_ADD, 1, set_key, member, now_ts, now_ts + ttl
         )
-        await self.client.expire(set_key, int(ttl) + 1)
         return bool(int(result or 0))
 
     async def lease_set_remove(self, key: str, member: str) -> bool:
         return bool(await self.client.zrem(self.key("lset", key), member))
+
+    async def lease_set_renew(
+        self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
+    ) -> None:
+        now_ts = to_utc(now).timestamp()
+        await self._eval(
+            _LUA_LEASE_SET_RENEW,
+            len(leases),
+            *(self.key("lset", key) for key, _ in leases),
+            now_ts,
+            now_ts + ttl,
+            *(member for _, member in leases),
+        )
 
     async def lease_set_count(self, key: str, *, now: datetime) -> int:
         set_key = self.key("lset", key)
