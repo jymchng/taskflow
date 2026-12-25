@@ -13,6 +13,7 @@ __all__ = [
     "CheckpointRecord",
     "DeadLetterRecord",
     "EventRecord",
+    "ExecutionClaim",
     "ExecutionRecord",
     "OutboxRecord",
     "ScheduleRecord",
@@ -40,6 +41,18 @@ class ExecutionRecord:
     # Fencing: incremented on every claim; result writes must match.
     fence: int = 0
     lease_expires_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionClaim:
+    """Proof of ownership: the execution a worker started, and its fence.
+
+    The claim holds while that execution is running. It ends when recovery
+    marks the execution lost or another execution of the invocation starts.
+    """
+
+    execution_id: str
+    fence: int
 
 
 @dataclass(slots=True)

@@ -39,6 +39,7 @@ from taskflow.persistence.models import (
     CheckpointRecord,
     DeadLetterRecord,
     EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -259,6 +260,28 @@ return 0
 """
 
 # Execution hash fields hold JSON, so a running status is stored quoted.
+# The fence is the last argument; it can never equal a quoted state name, so
+# the expected-state loop of _LUA_CAS skips it.
+_LUA_CAS_OWNED = (
+    """
+if redis.call('HGET', KEYS[3], 'status') ~= '"running"' then return 0 end
+if redis.call('HGET', KEYS[3], 'fence') ~= ARGV[#ARGV] then return 0 end
+"""
+    + _LUA_CAS
+)
+
+_LUA_START_EXECUTION = """
+for _, id in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
+  local earlier = ARGV[1] .. id
+  if redis.call('HGET', earlier, 'status') == '"running"' then
+    redis.call('HSET', earlier, 'status', '"lost"', 'finished_at', ARGV[3])
+  end
+end
+redis.call('HSET', KEYS[1], unpack(ARGV, 4))
+redis.call('RPUSH', KEYS[2], ARGV[2])
+return 1
+"""
+
 _LUA_RENEW_EXECUTION = """
 if redis.call('HGET', KEYS[1], 'status') ~= '"running"' then return 0 end
 if redis.call('HGET', KEYS[1], 'fence') ~= ARGV[1] then return 0 end
@@ -885,6 +908,7 @@ class RedisPersistence(_RedisBase):
             json_queries=False,
             dead_letter=True,
             idempotency=True,
+            fenced_transitions=True,
         )
 
     # -- helpers ----------------------------------------------------------
@@ -1019,6 +1043,7 @@ class RedisPersistence(_RedisBase):
         next_retry_at: datetime | None = None,
         last_error: str | None = None,
         result_id: str | None = None,
+        owner: ExecutionClaim | None = None,
     ) -> TaskInvocation | None:
         updates: dict[str, Any] = {"status": to_status.value}
         if worker_id is not None:
@@ -1044,7 +1069,11 @@ class RedisPersistence(_RedisBase):
             # hash values are JSON-encoded; expected states must match exactly
             *[json.dumps(state.value) for state in expected_from],
         ]
-        result = await self._eval(_LUA_CAS, 2, *args)
+        if owner is None:
+            result = await self._eval(_LUA_CAS, 2, *args)
+        else:
+            args.insert(2, self.key("exe", owner.execution_id))
+            result = await self._eval(_LUA_CAS_OWNED, 3, *args, json.dumps(owner.fence))
         if not int(result or 0):
             return None
         return await self.get_invocation(invocation_id)
@@ -1133,12 +1162,17 @@ class RedisPersistence(_RedisBase):
             "fence": record.fence,
             "lease_expires": record.lease_expires_at.timestamp() if record.lease_expires_at else None,
         }
-        pipe = self.client.pipeline(transaction=True)
-        pipe.hset(
-            self.key("exe", record.id), mapping={k: json.dumps(v, default=str) for k, v in mapping.items()}
+        fields = [part for k, v in mapping.items() for part in (k, json.dumps(v, default=str))]
+        await self._eval(
+            _LUA_START_EXECUTION,
+            2,
+            self.key("exe", record.id),
+            self.key("idx", "exe", record.invocation_id),
+            self.key("exe", ""),
+            record.id,
+            json.dumps((await self.now()).timestamp()),
+            *fields,
         )
-        pipe.rpush(self.key("idx", "exe", record.invocation_id), record.id)
-        await pipe.execute()
 
     async def complete_execution(
         self,

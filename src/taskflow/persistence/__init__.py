@@ -2,6 +2,7 @@
 
 from taskflow.persistence.models import (
     DeadLetterRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -17,6 +18,7 @@ from taskflow.persistence.protocols import (
 
 __all__ = [
     "DeadLetterRecord",
+    "ExecutionClaim",
     "ExecutionRecord",
     "InvocationFilter",
     "OutboxRecord",

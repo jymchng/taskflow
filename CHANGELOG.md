@@ -79,6 +79,13 @@ versions follow [Semantic Versioning](https://semver.org).
   starve due ones. The due set now holds active schedules only and each claim
   call examines a bounded number of entries; sets filled by earlier versions
   drain by themselves.
+- A worker that lost its lease can no longer overwrite the outcome, ack the
+  message or requeue the task of the worker that took over. Worker transitions
+  are checked against the running execution and its fence through the new
+  `transition_invocation(owner=...)` and `fenced_transitions` capability.
+  Custom persistence backends without it keep the old behaviour and log a
+  warning. An attempt that dies while recording its final failure is now
+  recovered. See `docs/architecture/guarantees.md` for rolling upgrades.
 - Tasks that run longer than `lease_seconds` (default 300 s) are no longer
   marked lost and re-executed while healthy. Heartbeats now renew the lease on
   the execution record as well as the message, through the new

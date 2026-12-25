@@ -35,6 +35,7 @@ from taskflow.persistence.models import (
     CheckpointRecord,
     DeadLetterRecord,
     EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -671,6 +672,7 @@ class PostgresPersistence(_PGBase):
             json_queries=True,
             dead_letter=True,
             idempotency=True,
+            fenced_transitions=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -724,6 +726,7 @@ class PostgresPersistence(_PGBase):
         next_retry_at: datetime | None = None,
         last_error: str | None = None,
         result_id: str | None = None,
+        owner: ExecutionClaim | None = None,
     ) -> TaskInvocation | None:
         expected = sorted(state.value for state in expected_from)
         sets: list[str] = ["status=%s", "updated_at=(SELECT EXTRACT(EPOCH FROM now()))"]
@@ -750,12 +753,25 @@ class PostgresPersistence(_PGBase):
             sets.append("result_id=%s")
             params.append(result_id)
 
+        owned = ""
+        owner_params: tuple[Any, ...] = ()
+        if owner is not None:
+            owned = """AND EXISTS (SELECT 1 FROM tf_executions
+                       WHERE id=%s AND fence=%s AND status='running')"""
+            owner_params = (owner.execution_id, owner.fence)
+
         async def txn(cursor: Any) -> TaskInvocation | None:
+            if owner is not None:
+                # Lock first: the UPDATE then reads the execution in a fresh
+                # snapshot, after any concurrent claim or recovery committed.
+                await cursor.execute(
+                    "SELECT 1 FROM tf_invocations WHERE id=%s FOR UPDATE", (invocation_id,)
+                )
             await cursor.execute(
                 f"""UPDATE tf_invocations SET {', '.join(sets)}
-                    WHERE id=%s AND status = ANY(%s)
+                    WHERE id=%s AND status = ANY(%s) {owned}
                     RETURNING *""",
-                (*params, invocation_id, expected),
+                (*params, invocation_id, expected, *owner_params),
             )
             row = await cursor.fetchone()
             return _row_to_invocation(_describe(cursor, row), self._serializer) if row else None
@@ -880,29 +896,42 @@ class PostgresPersistence(_PGBase):
 
     # -- executions ----------------------------------------------------------
     async def start_execution(self, record: ExecutionRecord) -> None:
-        await self._execute(
-            """INSERT INTO tf_executions
-               (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
-                result_ref, error, exc_type, traceback, fence, lease_expires)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (id) DO NOTHING""",
-            (
-                record.id,
-                record.invocation_id,
-                record.attempt,
-                record.status.value,
-                record.worker_id,
-                record.started_at.timestamp() if record.started_at else None,
-                record.finished_at.timestamp() if record.finished_at else None,
-                record.duration,
-                record.result_ref,
-                record.error,
-                record.exc_type,
-                record.traceback,
-                record.fence,
-                record.lease_expires_at.timestamp() if record.lease_expires_at else None,
-            ),
-        )
+        async def txn(cursor: Any) -> None:
+            # Serializes concurrent starts, so each one sees the previous claim.
+            await cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (record.invocation_id,)
+            )
+            await cursor.execute(
+                """UPDATE tf_executions
+                   SET status='lost', finished_at=(SELECT EXTRACT(EPOCH FROM now()))
+                   WHERE invocation_id=%s AND status='running' AND id<>%s""",
+                (record.invocation_id, record.id),
+            )
+            await cursor.execute(
+                """INSERT INTO tf_executions
+                   (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
+                    result_ref, error, exc_type, traceback, fence, lease_expires)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (id) DO NOTHING""",
+                (
+                    record.id,
+                    record.invocation_id,
+                    record.attempt,
+                    record.status.value,
+                    record.worker_id,
+                    record.started_at.timestamp() if record.started_at else None,
+                    record.finished_at.timestamp() if record.finished_at else None,
+                    record.duration,
+                    record.result_ref,
+                    record.error,
+                    record.exc_type,
+                    record.traceback,
+                    record.fence,
+                    record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+                ),
+            )
+
+        await self._transaction(txn)
 
     async def complete_execution(
         self,

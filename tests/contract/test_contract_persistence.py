@@ -17,6 +17,7 @@ from taskflow.core.invocation import TaskInvocation
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
 from taskflow.persistence.models import (
     DeadLetterRecord,
+    ExecutionClaim,
     ExecutionRecord,
     ScheduleRecord,
     WorkerRecord,
@@ -926,3 +927,76 @@ async def test_redis_recovery_does_not_expire_a_lease_renewed_meanwhile(monkeypa
     assert await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0) == []
     monkeypatch.undo()
     assert (await persistence.get_invocation("inv-lease")).status is TaskState.RUNNING
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_owned_transition_requires_the_running_execution(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    assert persistence.capabilities().fenced_transitions
+    await _running_execution(persistence, expires_in=-5)
+
+    async def succeed(execution_id: str, fence: int):
+        return await persistence.transition_invocation(
+            "inv-lease",
+            to_status=TaskState.SUCCEEDED,
+            expected_from=frozenset({TaskState.RUNNING, TaskState.QUEUED}),
+            owner=ExecutionClaim(execution_id, fence),
+        )
+
+    assert await succeed("missing", 7) is None
+    assert await succeed("exe-lease", 6) is None
+    assert (await persistence.get_invocation("inv-lease")).status is TaskState.RUNNING
+    # Recovery ends the claim even though the status is still an expected one.
+    await persistence.requeue_expired_claims(now=datetime.now(tz=UTC), lease_seconds=0)
+    assert await succeed("exe-lease", 7) is None
+    assert (await persistence.get_invocation("inv-lease")).status is TaskState.QUEUED
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_owned_transition_succeeds_for_the_owner(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=60)
+    owner = ExecutionClaim("exe-lease", 7)
+    wrong_state = await persistence.transition_invocation(
+        "inv-lease",
+        to_status=TaskState.SUCCEEDED,
+        expected_from=frozenset({TaskState.CLAIMED}),
+        owner=owner,
+    )
+    assert wrong_state is None
+    updated = await persistence.transition_invocation(
+        "inv-lease",
+        to_status=TaskState.SUCCEEDED,
+        expected_from=frozenset({TaskState.RUNNING}),
+        owner=owner,
+    )
+    assert updated is not None and updated.status is TaskState.SUCCEEDED
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_starting_an_execution_ends_earlier_claims(stack):
+    persistence, _, _ = stack
+    await persistence.connect()
+    await _running_execution(persistence, expires_in=60)
+
+    def successor(number: int) -> ExecutionRecord:
+        now = datetime.now(tz=UTC)
+        return ExecutionRecord(
+            id=f"exe-{number}",
+            invocation_id="inv-lease",
+            attempt=1,
+            started_at=now,
+            fence=number,
+            lease_expires_at=now + timedelta(seconds=60),
+        )
+
+    await asyncio.gather(*(persistence.start_execution(successor(n)) for n in range(10, 18)))
+
+    history = (await persistence.get_execution_history("inv-lease")).items
+    assert len(history) == 9
+    running = [item for item in history if item.status is ExecutionStatus.RUNNING]
+    assert len(running) == 1 and running[0].id != "exe-lease"
+    assert {item.status for item in history if item is not running[0]} == {ExecutionStatus.LOST}
+    assert not await persistence.renew_execution_lease("exe-lease", fence=7, lease_seconds=60)
