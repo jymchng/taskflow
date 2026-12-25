@@ -15,6 +15,41 @@ handle = await scheduler.enqueue_at(report_task, datetime=datetime(...), report_
 — durable across restarts, with misfire policy applied if the time passes
 while the scheduler is down.
 
+A `run_at` that has already passed runs at once. The misfire policy applies here
+too: with `misfire_policy="skip"`, a `run_at` older than `misfire_grace_seconds`
+is dropped and the invocation becomes `cancelled`. Naive datetimes are read as
+UTC, not local time.
+
+### One-shot runs stuck since an earlier version
+
+Earlier versions never ran a one-shot whose `run_at` had passed when it was
+stored, or that was paused and resumed, or rescheduled without a later time. Its
+schedule stayed `active` without a next run and its invocation `scheduled`. They
+are not run automatically after an upgrade, because the work may be long out of
+date. Decide for each one:
+
+```python
+offset = 0
+while (page := await scheduler.list_schedules(status="active", offset=offset)).items:
+    for record in page.items:
+        if (
+            record.trigger.get("type") == "once"
+            and record.next_run_at is None
+            and record.last_run_at is None
+            and "invocation_id" in record.options
+        ):
+            print(record.id, record.task_name, record.trigger["run_at"])
+            # Run it now (once, also with several schedulers; "skip" cancels it):
+            #   await scheduler.resume_schedule(record.id)
+            # Or drop it:
+            #   await scheduler.task_handle(record.options["invocation_id"]).cancel()
+            #   await scheduler.delete_schedule(record.id)
+    offset += len(page.items)
+```
+
+`taskflow schedule resume <id>` does the same. In the web console, pause the
+schedule first, then resume it.
+
 ## Intervals: fixed-rate vs fixed-delay
 
 ```python

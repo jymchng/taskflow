@@ -1418,7 +1418,7 @@ class RedisPersistence(_RedisBase):
             max_runs=intval("max_runs"),
             start_at=from_epoch(start) if start else None,
             end_at=from_epoch(end) if end else None,
-            next_run_at=from_epoch(next_run) if next_run else None,
+            next_run_at=from_epoch(next_run) if next_run is not None else None,
             last_run_at=from_epoch(last_run) if last_run else None,
             run_count=intval("run_count", 0) or 0,
             locked_by=text("locked_by"),

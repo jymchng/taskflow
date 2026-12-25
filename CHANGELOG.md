@@ -52,6 +52,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- One-shot runs (`schedule_once`, `enqueue_at`, `once` schedules in the web
+  console) are no longer lost when `run_at` has passed or passes while they are
+  saved: they run at once, subject to the misfire policy. Pausing and resuming,
+  or rescheduling, a pending one-shot no longer loses it either. Runs already
+  stuck stay as they are; see "One-shot runs stuck since an earlier version" in
+  `docs/guides/scheduling.md`.
 - `handle.result()` no longer loses the error type and traceback of a task that
   failed a moment earlier: it waits up to one second for the stored error. A
   timed-out task without a stored error raises `TaskTimeoutError`.
