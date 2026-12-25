@@ -269,6 +269,17 @@ end
 return 1
 """
 
+# Compares the raw document text: decoding it here would turn empty JSON arrays
+# into objects. KEYS: document, ids, new status set, old status set.
+_LUA_SAVE_WORKFLOW = """
+if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2])
+redis.call('SADD', KEYS[2], ARGV[3])
+redis.call('SREM', KEYS[4], ARGV[3])
+redis.call('SADD', KEYS[3], ARGV[3])
+return 1
+"""
+
 _LUA_LOCK_ACQUIRE = """
 local lock_key = KEYS[1]
 local fence_key = lock_key .. ':fence'
@@ -1717,12 +1728,34 @@ class RedisPersistence(_RedisBase):
         return sorted(str(m) for m in members)
 
     # -- workflows ---------------------------------------------------------------------
-    async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None:
-        await self.client.set(self.key("wf", workflow_id), json.dumps(document, default=str))
-        await self.client.sadd(self.key("wf", "ids"), workflow_id)
-        await self.client.sadd(
-            self.key("wf", "status", document.get("status", "running")), workflow_id
-        )
+    async def save_workflow_state(
+        self,
+        workflow_id: str,
+        document: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
+        key = self.key("wf", workflow_id)
+        status = document.get("status", "running")
+        while True:
+            raw = await self.client.get(key)
+            stored = json.loads(raw) if raw else {}
+            revision = int(stored.get("revision") or 0)
+            if expected_revision is not None and (not raw or revision != expected_revision):
+                return False
+            saved = await self._eval(
+                _LUA_SAVE_WORKFLOW,
+                4,
+                key,
+                self.key("wf", "ids"),
+                self.key("wf", "status", status),
+                self.key("wf", "status", stored.get("status", status)),
+                raw or "",
+                json.dumps({**document, "revision": revision + 1}, default=str),
+                workflow_id,
+            )
+            if int(saved or 0):
+                return True
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         raw = await self.client.get(self.key("wf", workflow_id))

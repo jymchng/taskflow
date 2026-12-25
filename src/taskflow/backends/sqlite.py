@@ -1655,29 +1655,42 @@ class SQLitePersistence:
         return await self._db.run(_read)
 
     # -- workflows ------------------------------------------------------------------
-    async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None:
-        def _write() -> None:
-            def txn(conn: sqlite3.Connection) -> None:
+    async def save_workflow_state(
+        self,
+        workflow_id: str,
+        document: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
+        def _write() -> bool:
+            def txn(conn: sqlite3.Connection) -> bool:
                 now_ts = _db_now(conn)
                 existing = conn.execute(
-                    "SELECT created_at FROM workflows WHERE id=?", (workflow_id,)
+                    "SELECT created_at, document_json FROM workflows WHERE id=?", (workflow_id,)
                 ).fetchone()
+                stored = json.loads(existing["document_json"]) if existing is not None else {}
+                revision = int(stored.get("revision") or 0)
+                if expected_revision is not None and (
+                    existing is None or revision != expected_revision
+                ):
+                    return False
                 created = existing["created_at"] if existing is not None else now_ts
                 conn.execute(
                     """INSERT OR REPLACE INTO workflows (id, document_json, status, created_at, updated_at)
                        VALUES (?,?,?,?,?)""",
                     (
                         workflow_id,
-                        json.dumps(document, default=str),
+                        json.dumps({**document, "revision": revision + 1}, default=str),
                         document.get("status", "running"),
                         created,
                         now_ts,
                     ),
                 )
+                return True
 
-            self._db.transaction(txn)
+            return bool(self._db.transaction(txn))
 
-        await self._db.run(_write)
+        return bool(await self._db.run(_write))
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         def _read() -> dict[str, Any] | None:

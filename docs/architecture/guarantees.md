@@ -144,12 +144,42 @@ enqueue and mark-sent can duplicate a *delivery* (not an execution) — handled
 by duplicate-delivery protection. Redis uses an atomic list relay with the
 same documented caveat.
 
+## Workflow transitions
+
+A workflow document changes only by compare-and-set on its `revision`. A
+transition is computed on a private copy, saved, and only then are its events,
+cancellations and enqueues performed; a process that loses the save reloads and
+starts over. Concurrent completions on any number of schedulers therefore
+enqueue each step, map member and compensation once per attempt.
+
+Steps are **reserved, then enqueued**: the winning save already contains the
+invocation id.
+
+- Crash before the save: nothing happened; the next advance repeats the work.
+- Crash after the save, before the enqueue: the reservation has no invocation
+  record. When it is 60 seconds old, the next advance enqueues it under the
+  same id and logs a warning.
+- The next advance comes from another step's completion or from the engine,
+  which advances unfinished workflows every `cleanup_interval` (60 s), up to
+  100 running and 100 compensating ones per pass. Without a running engine only
+  completion events recover a workflow.
+
+This is at-least-once, not exactly-once. A step can be enqueued twice if one
+enqueue call stalls for more than 30 seconds and then still succeeds. Backends
+without the outbox capability, and schedulers with the engine disabled, save
+the invocation and send its message separately: a crash between those two loses
+the message, as for any other task.
+
+Documents without a `revision` (written by 0.3.0 and earlier) count as revision
+0 and are upgraded by their next save. Older processes save without comparing,
+so duplicates remain possible until every scheduler and worker is upgraded.
+
 ## What is NOT guaranteed
 
 - Exactly-once execution (see above).
 - Durable workflow execution across scheduler crashes — workflow state is
-  persisted, but continuation depends on a running scheduler; a crash
-  mid-advance is recovered by the next completion event. **Planned**: durable
+  persisted and a crash mid-advance is recovered (see above), but
+  continuation depends on a running scheduler. **Planned**: durable
   execution engines (ADR 0006).
 - Hard termination of running threads/processes on shutdown — after the
   grace period, tasks are cancelled cooperatively; blocking code that ignores

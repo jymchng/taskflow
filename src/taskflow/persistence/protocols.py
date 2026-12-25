@@ -329,7 +329,25 @@ class PersistenceBackend(Protocol):
     async def list_event_consumers(self, event_id: str) -> list[str]: ...
 
     # -- workflows -------------------------------------------------------
-    async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None: ...
+    async def save_workflow_state(
+        self,
+        workflow_id: str,
+        document: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
+        """Store a workflow document; every save bumps its ``revision``.
+
+        The stored document carries the new number under ``"revision"``,
+        whatever *document* holds. A document stored without one (written
+        before revisions existed) counts as revision ``0``.
+
+        With ``expected_revision`` the save is an atomic compare-and-set: it
+        returns ``False`` and writes nothing when the workflow is missing or
+        its stored revision differs. Without it the save is unconditional.
+        """
+        ...
+
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None: ...
     async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page:
         """One page of workflow documents.

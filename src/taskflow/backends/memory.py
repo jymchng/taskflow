@@ -15,6 +15,7 @@ critical claim/ack/transition operations.
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import heapq
 import itertools
@@ -351,13 +352,19 @@ class MemoryQueue:
 # Persistence
 # ====================================================================== #
 def _workflow_document(record: WorkflowRecord) -> dict[str, Any]:
-    """The backend-neutral document form of a stored workflow."""
-    return {
-        "id": record.id,
-        "definition": record.definition,
-        "state": record.state,
-        "status": record.status,
-    }
+    """The backend-neutral document form of a stored workflow.
+
+    A copy: callers edit documents before their save is decided.
+    """
+    return copy.deepcopy(
+        {
+            "id": record.id,
+            "definition": record.definition,
+            "state": record.state,
+            "status": record.status,
+            "revision": record.revision,
+        }
+    )
 
 
 class MemoryPersistence:
@@ -874,9 +881,21 @@ class MemoryPersistence:
             return sorted(self._event_consumers.get(event_id, set()))
 
     # -- workflows -----------------------------------------------------------
-    async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None:
+    async def save_workflow_state(
+        self,
+        workflow_id: str,
+        document: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
+        # Copied in and out: callers edit documents before their save is decided.
+        document = copy.deepcopy(document)
         async with self._lock:
             existing = self._workflows.get(workflow_id)
+            if expected_revision is not None and (
+                existing is None or existing.revision != expected_revision
+            ):
+                return False
             self._workflows[workflow_id] = WorkflowRecord(
                 id=workflow_id,
                 definition=document.get("definition", {}),
@@ -884,7 +903,9 @@ class MemoryPersistence:
                 status=document.get("status", "running"),
                 created_at=existing.created_at if existing else utcnow(),
                 updated_at=utcnow(),
+                revision=(existing.revision if existing else 0) + 1,
             )
+            return True
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         async with self._lock:

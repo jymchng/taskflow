@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -514,6 +515,87 @@ async def test_workflow_documents(stack):
     assert page.total >= 1
 
 
+async def _store_without_revision(persistence, workflow_id: str) -> None:
+    """Rewrite a stored workflow the way versions before revisions wrote it."""
+    document = await persistence.get_workflow_state(workflow_id)
+    document.pop("revision")
+    kind = type(persistence).__name__
+    if kind == "MemoryPersistence":
+        persistence._workflows[workflow_id].revision = 0
+    elif kind == "SQLitePersistence":
+        persistence._db.execute(
+            "UPDATE workflows SET document_json=? WHERE id=?", (json.dumps(document), workflow_id)
+        )
+    elif kind == "RedisPersistence":
+        await persistence.client.set(persistence.key("wf", workflow_id), json.dumps(document))
+    else:
+        await persistence._execute(
+            "UPDATE tf_workflows SET document_json=%s::jsonb WHERE id=%s",
+            (json.dumps(document), workflow_id),
+        )
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_saves_are_compare_and_set(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    save = persistence.save_workflow_state
+    document = {
+        "id": "wf1", "definition": {"steps": []}, "state": {"steps": {}, "n": None}, "status": "running",
+    }
+    # A compare-and-set never creates; the unconditional save does.
+    assert await save("wf1", document, expected_revision=0) is False
+    assert await persistence.get_workflow_state("wf1") is None
+    assert await save("wf1", document) is True
+    assert await persistence.get_workflow_state("wf1") == {**document, "revision": 1}
+
+    def attempt(n):
+        return save("wf1", {**document, "state": {"steps": {}, "n": n}}, expected_revision=1)
+
+    outcomes = await asyncio.gather(*(attempt(n) for n in range(8)))
+    assert sorted(outcomes) == [False] * 7 + [True]
+    loaded = await persistence.get_workflow_state("wf1")
+    assert loaded["revision"] == 2
+    assert loaded["state"] == {"steps": {}, "n": outcomes.index(True)}  # losers wrote nothing
+
+    # An unconditional save also invalidates what others have read.
+    assert await save("wf1", document) is True
+    assert await save("wf1", document, expected_revision=2) is False
+    assert (await persistence.get_workflow_state("wf1"))["revision"] == 3
+
+    # Editing a loaded document changes nothing until it is saved.
+    loaded = await persistence.get_workflow_state("wf1")
+    loaded["definition"]["steps"].append("draft")
+    assert (await persistence.get_workflow_state("wf1"))["definition"] == {"steps": []}
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_stored_without_revision_counts_as_zero(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    document = {"id": "wf1", "definition": {"steps": []}, "state": {}, "status": "running"}
+    await persistence.save_workflow_state("wf1", document)
+    await _store_without_revision(persistence, "wf1")
+    assert await persistence.save_workflow_state("wf1", document, expected_revision=1) is False
+    assert await persistence.save_workflow_state("wf1", document, expected_revision=0) is True
+    assert (await persistence.get_workflow_state("wf1"))["revision"] == 1
+    await _store_without_revision(persistence, "wf1")
+    assert await persistence.save_workflow_state("wf1", document) is True
+    assert (await persistence.get_workflow_state("wf1"))["revision"] == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_is_listed_under_its_current_status_only(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    document = {"id": "wf1", "definition": {"steps": []}, "state": {}, "status": "running"}
+    await persistence.save_workflow_state("wf1", document)
+    finished = {**document, "status": "completed"}
+    assert await persistence.save_workflow_state("wf1", finished, expected_revision=1)
+    assert (await persistence.list_workflows(status="running")).total == 0
+    assert (await persistence.list_workflows(status="completed")).total == 1
+
+
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_workflow_list_returns_documents(stack):
     """Listed items are the plain documents ``get_workflow_state`` returns."""
@@ -530,6 +612,7 @@ async def test_workflow_list_returns_documents(stack):
     }
     for workflow_id, document in documents.items():
         await persistence.save_workflow_state(workflow_id, document)
+        document["revision"] = 1  # added by the first save
 
     page = await persistence.list_workflows()
     assert page.total == 2

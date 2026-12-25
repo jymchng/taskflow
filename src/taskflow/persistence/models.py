@@ -154,6 +154,7 @@ class WorkflowRecord:
     status: str = "running"
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    revision: int = 0
 
 
 @dataclass(slots=True)

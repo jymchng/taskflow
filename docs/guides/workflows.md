@@ -148,9 +148,10 @@ workflow = Workflow(steps=[Step(task=resize, map_over=[640, 1280, 1920])])
 
 - Member tasks follow normal at-least-once delivery; make steps idempotent
   (or use idempotency keys) exactly as with standalone tasks.
-- A scheduler crash mid-advance is recovered by the next step-completion
-  event; workflows whose steps all finished while no scheduler was running are
-  finalized on the next advance trigger.
+- A scheduler crash mid-advance is recovered by the next step-completion event
+  or by the engine's periodic recovery, usually within two minutes. The same
+  recovery finalizes workflows whose steps all finished while no scheduler was
+  running. See [guarantees](../architecture/guarantees.md#workflow-transitions).
 - Runtime step mutation is append-only: steps can be added to a live workflow
   (WF-009), but existing steps cannot be edited or removed.
 - Not supported: DAG conditional branching beyond step conditions, and durable
