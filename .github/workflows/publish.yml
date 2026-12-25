@@ -36,6 +36,18 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@v4
+      - name: Point the README's relative links at this tag
+        # The README is the project page on PyPI, where they would lead nowhere.
+        shell: python3 {0}
+        run: |
+          import os, re
+          repo, tag = "https://github.com/jymchng/taskflow", os.environ["TAG"]
+          local = r"(?!https?://|#|mailto:)"
+          text = open("README.md", encoding="utf-8").read()
+          text = re.sub(rf"\]\({local}([^)\s]+)\)", rf"]({repo}/blob/{tag}/\1)", text)
+          text = re.sub(rf'\bhref="{local}([^"]+)"', rf'href="{repo}/blob/{tag}/\1"', text)
+          text = re.sub(rf'\b(src|srcset)="{local}([^"]+)"', rf'\1="{repo}/raw/{tag}/\2"', text)
+          open("README.md", "w", encoding="utf-8").write(text)
       - name: Build sdist and wheel
         run: |
           uv venv
