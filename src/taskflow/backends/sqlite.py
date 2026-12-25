@@ -2081,17 +2081,19 @@ class SQLiteCoordination:
             def txn(conn: sqlite3.Connection) -> int:
                 now_ts = _db_now(conn)
                 conn.execute(
-                    "INSERT INTO rate_events (name, ts, expires) VALUES (?,?,?)",
-                    (key, now_ts, now_ts + window),
-                )
-                conn.execute(
                     "DELETE FROM rate_events WHERE name=? AND ts <= ?", (key, now_ts - window)
                 )
                 row = conn.execute(
                     "SELECT COUNT(*) AS n FROM rate_events WHERE name=? AND ts > ?",
                     (key, now_ts - window),
                 ).fetchone()
-                return int(row["n"])
+                count = int(row["n"]) + 1
+                if not 0 < limit_hint < count:
+                    conn.execute(
+                        "INSERT INTO rate_events (name, ts, expires) VALUES (?,?,?)",
+                        (key, now_ts, now_ts + window),
+                    )
+                return count
 
             return self._db.transaction(txn)
 

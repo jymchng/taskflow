@@ -81,7 +81,7 @@ before serving traffic.
 # from an installed package
 python -m taskflow.webadmin
 
-# or through the taskflow CLI (same server; --host/--port override the bind address)
+# or through the taskflow CLI (same server; only --host/--port set the bind address)
 taskflow web serve --host 127.0.0.1 --port 8000
 
 # or with uvicorn directly (factory)
@@ -92,7 +92,7 @@ In development the frontend dev server usually proxies `/api` here; in
 production build the SPA and point the service at it:
 
 ```bash
-npm run build                       # writes web/dist
+npm --prefix web run build          # writes web/dist
 TASKFLOW_WEBADMIN_WEB_DIST=web/dist python -m taskflow.webadmin
 ```
 
@@ -137,7 +137,7 @@ OpenAPI document: `/api/openapi.json`.
 | PATCH | `/api/schedules/{id}` | Update trigger/queue/description/limits/enabled |
 | DELETE | `/api/schedules/{id}` | Delete (`204`) |
 | POST | `/api/schedules/{id}/pause` | Pause |
-| POST | `/api/schedules/{id}/resume` | Resume and recompute the next fire |
+| POST | `/api/schedules/{id}/resume` | Resume from the next fire that is still ahead |
 | POST | `/api/schedules/{id}/run-now` | Dispatch immediately (`202`, returns the run) |
 | GET | `/api/runs?schedule_id=&status=&limit=&offset=` | One page of runs, newest first |
 | GET | `/api/runs/{id}` | One run, enriched with its latest execution |
@@ -146,7 +146,7 @@ OpenAPI document: `/api/openapi.json`.
 | GET | `/api/workflows/{id}/graph` | Serializable workflow DAG (nodes, edges, statuses) |
 | GET | `/api/stats` | Schedule/run counters and upcoming fires |
 | POST | `/api/submissions` | Submit a task remotely (`201`; see [remote-submission.md](remote-submission.md)) |
-| GET | `/api/submissions?status=&task=&limit=` | Recent submissions, newest first |
+| GET | `/api/submissions?status=&task=&limit=&offset=` | Recent submissions, newest first |
 | GET | `/api/submissions/{id}` | One submission with result/error and timestamps |
 | DELETE | `/api/submissions/{id}` | Cancel a pending submission |
 | GET | `/api/scheduler` | Engine counters, tick timing and effective tuning knobs |
@@ -415,7 +415,7 @@ Every failure uses one envelope with an appropriate HTTP status:
 
 | Status | Codes |
 |---|---|
-| 404 | `schedule_not_found`, `run_not_found`, `task_not_found`, `not_found` |
+| 404 | `schedule_not_found`, `run_not_found`, `workflow_not_found`, `task_not_found`, `not_found` |
 | 405 | `method_not_allowed` |
 | 409 | `task_not_registered`, `scheduler_not_running` |
 | 422 | `validation_error`, `unknown_task`, `invalid_trigger`, `invalid_status`, `payload_too_large` |

@@ -3,7 +3,7 @@
 ## In-memory (fastest loop)
 
 ```bash
-pip install taskflow
+pip install -e .                  # from a checkout
 python -m examples.basic.basic    # or paste the quick start from README
 ```
 

@@ -24,7 +24,7 @@ DB_PATH = Path(__file__).parent / "distributed.sqlite3"
 
 def build_scheduler(**config_overrides):
     """Same wiring the worker CLI uses (backend = sqlite)."""
-    config = {"tick_interval": 0.1, "engine_enabled": True, **config_overrides}
+    config = {"tick_interval": 0.1, "builtin_worker": False, **config_overrides}
     return Scheduler(
         config=config,
         queue=SQLiteQueue(DB_PATH),

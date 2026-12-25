@@ -120,12 +120,13 @@ Response `201` (or `200` on an idempotent replay):
   "queue": "reports",
   "priority": 5,
   "submitted_at": "2026-12-21T17:15:00Z",
-  "scheduled_at": "2026-12-21T17:15:00Z",
+  "scheduled_at": null,
   "started_at": null,
   "finished_at": null,
   "attempts": 0,
   "result": null,
-  "error": null
+  "error": null,
+  "arguments_error": null
 }
 ```
 
@@ -151,10 +152,11 @@ Cancels a submission that has not started (`pending`/`scheduled`/`queued`/
 invocation is running it is a cooperative cancel; terminal invocations return
 `409 not_cancellable`.
 
-### `GET /api/submissions?status=&task=&limit=`
+### `GET /api/submissions?status=&task=&limit=&offset=`
 
 Recent submissions, newest first, tagged as submissions. `status` is an
-invocation state, `task` is a task name, `limit` is `1..500` (default `50`).
+invocation state, `task` is a task name, `limit` is `1..500` (default `50`),
+`offset` skips that many (default `0`).
 Invalid filters are `422`.
 
 ### Errors
@@ -217,10 +219,11 @@ taskflow remote cancel inv_123 --url http://127.0.0.1:8000
 ```
 
 `--url` and `--token` default to `TASKFLOW_REMOTE_URL` and
-`TASKFLOW_REMOTE_TOKEN`. The global `--json` flag prints machine-readable
-output for every remote command. `remote cancel` prints the updated submission
-and exits `1` with the service hint when the submission is no longer
-cancellable (already running or terminal); usage errors exit `2`.
+`TASKFLOW_REMOTE_TOKEN`. `--json` after any remote command prints
+machine-readable output. `remote cancel` prints the updated submission. A
+running submission is cancelled cooperatively, so its status may still be
+`running`. A finished one is not cancellable: the command exits `1` with the
+service hint. Usage errors exit `2`.
 
 ## Topologies
 

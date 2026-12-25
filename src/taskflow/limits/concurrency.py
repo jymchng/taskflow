@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,7 +30,7 @@ from taskflow.limits.rate_limit import RateLimitExceededError
 
 logger = logging.getLogger("taskflow.limits")
 
-__all__ = ["LimitsEnforcer", "RateLimitExceededError", "SlotNotAcquiredError"]
+__all__ = ["HeldSlots", "LimitsEnforcer", "RateLimitExceededError", "SlotNotAcquiredError"]
 
 
 class SlotNotAcquiredError(RuntimeError):
@@ -40,6 +41,47 @@ class SlotNotAcquiredError(RuntimeError):
 class _LimitSpec:
     key: str
     limit: int
+
+
+class HeldSlots:
+    """The concurrency slots of one attempt.
+
+    A local slot is a semaphore, so giving back one that was never taken would
+    raise the limit. This remembers which ones were.
+    """
+
+    def __init__(self, limits: LimitsEnforcer, execution_id: str) -> None:
+        self._limits = limits
+        self._execution_id = execution_id
+        self._releases: list[Callable[[], Awaitable[None]]] = []
+
+    async def acquire(
+        self, definition: TaskDefinition, *, queue: str, grouping_key: str | None = None
+    ) -> None:
+        """Wait for the queue, global and task slots and a rate-limit token.
+
+        May raise or be cancelled part-way: call :meth:`release` in any case.
+        """
+        limits, execution_id = self._limits, self._execution_id
+        await limits.acquire_queue_slot(queue, execution_id)
+        self._releases.append(lambda: limits.release_queue_slot(queue, execution_id))
+        await limits.acquire_global_slot(execution_id)
+        self._releases.append(lambda: limits.release_global_slot(execution_id))
+        await limits.acquire_rate_token(definition, grouping_key=grouping_key)
+        await limits.acquire_task_slot(definition, execution_id)
+        self._releases.append(lambda: limits.release_task_slot(definition, execution_id))
+
+    async def release(self) -> None:
+        """Give back the slots taken so far. Never raises for a failing backend."""
+        await _finish(self._release_all())
+
+    async def _release_all(self) -> None:
+        while self._releases:
+            release = self._releases.pop()
+            try:
+                await release()
+            except Exception:
+                logger.exception("failed to release a concurrency slot of %s", self._execution_id)
 
 
 class LimitsEnforcer:
@@ -64,6 +106,10 @@ class LimitsEnforcer:
         self._local_semaphores: dict[str, asyncio.Semaphore] = {}
 
     # ------------------------------------------------------------------ #
+    def slots(self, execution_id: str) -> HeldSlots:
+        """Slots for one attempt, released together however far it got."""
+        return HeldSlots(self, execution_id)
+
     def _semaphore(self, key: str, limit: int) -> asyncio.Semaphore:
         semaphore = self._local_semaphores.get(key)
         if semaphore is None:
@@ -84,17 +130,22 @@ class LimitsEnforcer:
         # Distributed: lease set + local guard combined.
         key = f"taskflow:conc:task:{definition.name}"
         await self._wait_for_lease_set(key, limit, execution_id)
-        await semaphore.acquire()
+        try:
+            await semaphore.acquire()
+        except BaseException:
+            await _finish(self._coordination.lease_set_remove(key, execution_id))
+            raise
 
     async def release_task_slot(self, definition: TaskDefinition, execution_id: str) -> None:
         limit = definition.max_concurrency
         if limit is None:
             return
-        if self._distributed and self._coordination is not None:
-            await self._coordination.lease_set_remove(f"taskflow:conc:task:{definition.name}", execution_id)
+        # The local part first: it cannot fail.
         semaphore = self._local_semaphores.get(f"task:{definition.name}")
         if semaphore is not None:
             semaphore.release()
+        if self._distributed and self._coordination is not None:
+            await self._coordination.lease_set_remove(f"taskflow:conc:task:{definition.name}", execution_id)
 
     async def acquire_queue_slot(self, queue: str, execution_id: str) -> None:
         limit = self._queue_limits.get(queue)
@@ -171,7 +222,11 @@ class LimitsEnforcer:
             count = await self._coordination.incr_window_counter(key, window=spec.window, now=now)
             return count <= spec.limit
         if spec.algorithm == "sliding_window":
-            count = await self._coordination.record_and_count(key, window=spec.window, now=now)
+            # The hint keeps a refused call out of the window. Counting it would
+            # let waiting tasks fill the window with their own polls.
+            count = await self._coordination.record_and_count(
+                key, window=spec.window, now=now, limit_hint=spec.limit
+            )
             return count <= spec.limit
         if spec.algorithm == "token_bucket":
             rate = spec.limit / spec.window
@@ -194,14 +249,35 @@ class LimitsEnforcer:
         assert self._coordination is not None
         now = await self._coordination_now()
         while True:
-            added = await self._coordination.lease_set_add(key, execution_id, ttl=300.0, now=now)
-            if added:
-                count = await self._coordination.lease_set_count(key, now=now)
-                if count <= limit:
+            try:
+                # Cancelling a backend call does not undo it, so wait for the
+                # answer before removing the entry.
+                if await _finish(self._try_lease_set(key, limit, execution_id, now)):
                     return
-                await self._coordination.lease_set_remove(key, execution_id)
+            except BaseException:
+                await _finish(self._coordination.lease_set_remove(key, execution_id))
+                raise
             await asyncio.sleep(self._poll)
             now = await self._coordination_now()
+
+    async def _try_lease_set(self, key: str, limit: int, execution_id: str, now: Any) -> bool:
+        assert self._coordination is not None
+        if not await self._coordination.lease_set_add(key, execution_id, ttl=300.0, now=now):
+            return False
+        if await self._coordination.lease_set_count(key, now=now) <= limit:
+            return True
+        await self._coordination.lease_set_remove(key, execution_id)
+        return False
+
+
+async def _finish[T](call: Coroutine[Any, Any, T]) -> T:
+    """Await *call* to its end; a cancellation is raised only after that."""
+    task = asyncio.ensure_future(call)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 def _normalize_limit(value: int) -> int:

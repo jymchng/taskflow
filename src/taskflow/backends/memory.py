@@ -1293,6 +1293,8 @@ class MemoryCoordination:
             now_ts = now.timestamp()
             cutoff = now_ts - window
             events[:] = [ts for ts in events if ts > cutoff]
+            if 0 < limit_hint <= len(events):
+                return len(events) + 1
             events.append(now_ts)
             return len(events)
 
