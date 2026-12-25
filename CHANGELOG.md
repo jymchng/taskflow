@@ -24,9 +24,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   plugins: `taskflow` on PyPI is OpenStack's unrelated library.
 - **Six-field cron expressions change their fire times** for schedules in a timezone
   other than UTC; see Scheduling below.
-- **Composite triggers with a `ZoneInfo` on a cron or calendar member** now use it. An
-  `@schedule()` declaration with one gets a second schedule next to the stored one, which
-  you must delete; see the upgrade guide.
+- **Composite triggers with a `ZoneInfo` on a cron or calendar member** change their fire
+  times; see Scheduling below.
 - **Configuration that was ignored now applies**, or stops the process if it is
   invalid; see Configuration and command line below.
 - **Custom persistence backends must implement** `expected_revision` and the return
@@ -204,8 +203,10 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   whose trigger fails to compute the run after it. A schedule whose next run cannot be
   computed is `paused` with an error in the log, instead of being retried forever.
 - A cron or calendar member of a composite trigger keeps its timezone when it is given as a
-  `ZoneInfo`. It ran in UTC, and schedules that are already stored keep doing so. A
-  `tzinfo` without a name raises `ValueError`.
+  `ZoneInfo`. It ran in UTC. The schedule that 0.3.0 stored for such an `@schedule()`
+  declaration gets the timezone on the first start, with a warning in the log. If it cannot
+  be told apart from others, nothing changes and the warning names them. A `tzinfo` without
+  a name raises `ValueError`.
 - A long exclusion in a composite trigger, such as twelve days of a schedule that runs
   every minute, no longer ends the schedule for good.
 - Calendar rules with explicit dates more than five years ahead run.

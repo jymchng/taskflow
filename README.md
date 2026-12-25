@@ -148,9 +148,10 @@ pip install -e ".[dev]"              # tests, linting and type checking
 `sqlite` is an (empty) extra because SQLite ships with Python.
 
 **The package is named `aiotaskflow`**; you still `import taskflow` and run
-`taskflow`. It is not on PyPI yet, and `taskflow` there is OpenStack's unrelated
-library, so do not `pip install taskflow`. To install a release without a
-checkout, name its tag:
+`taskflow`. Do not `pip install taskflow`: on PyPI that is OpenStack's unrelated
+library. Releases from 0.4.0 on are published there as `aiotaskflow`:
+`pip install "aiotaskflow[web]"`. If pip does not find it yet, install the release
+from GitHub by its tag:
 `pip install "aiotaskflow[web] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.4.0.tar.gz"`.
 
 The installer's flags, what it puts where, and uninstall steps are documented

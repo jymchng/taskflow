@@ -157,11 +157,11 @@ Scheduling:
   expressions already did this. The next run that 0.3.0 has stored stays at its old
   time; `taskflow schedule recalc <id>` moves it as well.
 - **Composite triggers** whose cron or calendar member has a `ZoneInfo` ran that member in
-  UTC. Stored schedules keep doing so. An `@schedule()` declaration like this no longer
-  matches its stored schedule: the first start adds a second one in the right timezone,
-  without a warning, and **both fire**. `taskflow schedule list` then shows the task twice:
-  delete the schedule whose next run is at the old UTC time, with `taskflow schedule
-  delete <id> --yes`. A timezone given as a name is not affected.
+  UTC. The first start gives the stored schedule of an `@schedule()` declaration its
+  timezone and logs a warning with the next run; id, run count and pause stay. If several
+  stored schedules fit, or two declarations of the task differ only in that timezone,
+  nothing changes: they go on in UTC, and a warning names them and says which to delete.
+  A timezone given as a name is not affected.
 - A schedule whose next run cannot be computed is `paused`, with an error in the log. It
   was retried forever without running. Correct it, then resume it.
 - When clocks go back, periodic expressions such as `*/30 * * * *` also run in the
