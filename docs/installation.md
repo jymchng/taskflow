@@ -42,9 +42,12 @@ With the default prefix (`~/.local`):
 | taskflow tool environment | `~/.local/share/uv/tools/taskflow/` |
 | `taskflow` executable | `~/.local/bin/taskflow` |
 
+With `--no-uv` and no `uv`, the environment is a virtualenv in
+`~/.local/share/taskflow/venv/` instead.
+
 The installer is idempotent: re-running it reuses or upgrades the existing
-tool instead of creating duplicates, and it only ever touches the
-`taskflow` tool directory inside the prefix.
+tool instead of creating duplicates. It replaces a broken virtualenv only if it
+made that one itself; otherwise it stops and names the directory.
 
 ## Options
 
@@ -76,11 +79,13 @@ exist elsewhere on `PATH`.
 
 The default install writes only inside your home directory and never calls
 `sudo`. If you point `--prefix` at a directory you cannot write to, the
-installer stops with an explanation instead of half-installing.
+installer stops with an explanation before it downloads anything.
 
 `--system` is the explicit opt-in for a machine-wide install. It re-runs the
-script through `sudo` (or requires root), defaults the prefix to
-`/usr/local`, and may use the system package manager. Use it for a shared
+script through `sudo` (or requires root) and defaults the prefix to
+`/usr/local`. Every user can run the result: a Python inside a private home
+directory is not used, and a uv-managed one goes to `<prefix>/share/taskflow/`.
+If `uv` is missing it goes to root's home directory. Use `--system` for a shared
 server or a container image; use the default for your own account.
 
 ## PATH setup
@@ -112,6 +117,10 @@ or simply remove the two paths:
 ```bash
 rm -rf "$HOME/.local/share/uv/tools/taskflow" "$HOME/.local/bin/taskflow"
 ```
+
+After a `--system` install, run these as root with `/usr/local` (or your prefix)
+in place of `$HOME/.local`, and also remove `/usr/local/share/taskflow`, which
+holds the managed Python if one was needed.
 
 If the installer fell back to pip (only possible with `--no-uv` and no `uv`),
 remove the dedicated virtual environment instead:

@@ -330,6 +330,13 @@ versions follow [Semantic Versioning](https://semver.org).
   on GitHub for `--version`; copied out of a checkout, it needs one of
   `--version` and `--from-source`. The documentation no longer says to
   `pip install taskflow`.
+- `scripts/install.sh --system` gives an install that every user can run. It put
+  the managed Python in root's home directory, or used one in the caller's, and
+  followed a private umask. It also no longer writes to the caller's home
+  directory as root.
+- `scripts/install.sh` checks the prefix before it downloads anything, downloads
+  nothing with `--dry-run`, and with `--no-uv` no longer leaves a broken
+  virtualenv that made every later run fail.
 
 ### Performance
 
