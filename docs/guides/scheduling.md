@@ -278,7 +278,7 @@ delete the others:
 
 ```bash
 taskflow schedule list --json
-taskflow schedule delete <schedule-id>
+taskflow schedule delete <schedule-id> --yes
 ```
 
 The console and `scheduler.delete_schedule(id)` do the same, also for Redis and

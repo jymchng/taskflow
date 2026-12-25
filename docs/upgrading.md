@@ -110,11 +110,12 @@ its table while it is built (0.6 s for 100,000 invocations).
    declaration on every scheduler start, and all copies fire. 0.4.0 stops adding
    them but never deletes any. If a scheduler warns that a declaration "was not
    applied", keep one of the listed schedules, delete the others with
-   `taskflow schedule delete <id>`, and restart one scheduler. Until then all
-   copies keep running. See [Copies left by earlier
+   `taskflow schedule delete <id> --yes`, and restart one scheduler. Until then
+   all copies keep running. See [Copies left by earlier
    versions](guides/scheduling.md#copies-left-by-earlier-versions).
-2. **Do not change a declaration in the same release.** An edited one cannot be
-   matched to its old copies, so one more schedule is added.
+2. **Do not change a declaration in the same release.** One with a new trigger cannot
+   be matched to its old copies, so one more schedule is added and the old ones keep
+   firing.
 3. Look at failed tasks and dead letters: `taskflow task list --status failed` and
    `taskflow dead-letter list`. Payloads that are too large and arguments that
    cannot be read now show up there.
@@ -153,10 +154,14 @@ Scheduling:
 
 - **Six-field cron expressions** follow the schedule's timezone. They were
   evaluated in UTC, so their runs move for every other timezone. Five-field
-  expressions already did this.
+  expressions already did this. The next run that 0.3.0 has stored stays at its old
+  time; `taskflow schedule recalc <id>` moves it as well.
 - **Composite triggers** whose cron or calendar member has a `ZoneInfo` ran that member in
-  UTC. Stored schedules keep doing so until they are stored again, for example by a
-  changed declaration; then their runs move.
+  UTC. Stored schedules keep doing so. An `@schedule()` declaration like this no longer
+  matches its stored schedule: the first start adds a second one in the right timezone,
+  without a warning, and **both fire**. `taskflow schedule list` then shows the task twice:
+  delete the schedule whose next run is at the old UTC time, with `taskflow schedule
+  delete <id> --yes`. A timezone given as a name is not affected.
 - A schedule whose next run cannot be computed is `paused`, with an error in the log. It
   was retried forever without running. Correct it, then resume it.
 - When clocks go back, periodic expressions such as `*/30 * * * *` also run in the

@@ -24,8 +24,9 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   plugins: `taskflow` on PyPI is OpenStack's unrelated library.
 - **Six-field cron expressions change their fire times** for schedules in a timezone
   other than UTC; see Scheduling below.
-- **Composite triggers with a `ZoneInfo` on a cron or calendar member** change their fire
-  times once the schedule is stored again; see Scheduling below.
+- **Composite triggers with a `ZoneInfo` on a cron or calendar member** now use it. An
+  `@schedule()` declaration with one gets a second schedule next to the stored one, which
+  you must delete; see the upgrade guide.
 - **Configuration that was ignored now applies**, or stops the process if it is
   invalid; see Configuration and command line below.
 - **Custom persistence backends must implement** `expected_revision` and the return
@@ -42,7 +43,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   the JSON API behind them with an OpenAPI document. With
   `TASKFLOW_WEBADMIN_API_TOKEN` set, every change needs the token; viewing schedules,
   runs and workflows does not. An edit keeps a paused schedule paused, and
-  `"max_runs": null` in a `PATCH` clears the limit. See `docs/web-console.md`.
+  `"max_runs": null` in a `PATCH` clears the limit. The package and the Docker image
+  hold the API only; build the pages from `web/`. See `docs/web-console.md`.
 - Remote submission: `RemoteClient` and `taskflow remote` submit tasks to a running
   console over HTTP, follow them and cancel pending ones. See
   `docs/remote-submission.md`.
@@ -77,7 +79,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   which consecutive failures count as identical. See
   `docs/guides/advanced-reliability.md`.
 - `Scheduler.get_engine_stats()` and `Scheduler.health()` report tick timing and the
-  reasons for skipped and late runs, and each tick writes one structured log line.
+  reasons for skipped and late runs, and each tick writes one structured log line (at
+  `DEBUG` when it did nothing).
 - `SchedulerConfig.dispatch_batch_size` (default `100`): how many due schedules one
   tick claims.
 - `WorkerConfig.from_env()`.
@@ -201,8 +204,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   whose trigger fails to compute the run after it. A schedule whose next run cannot be
   computed is `paused` with an error in the log, instead of being retried forever.
 - A cron or calendar member of a composite trigger keeps its timezone when it is given as a
-  `ZoneInfo`. It ran in UTC. Stored schedules keep running in UTC until they are stored
-  again. A `tzinfo` without a name raises `ValueError`.
+  `ZoneInfo`. It ran in UTC, and schedules that are already stored keep doing so. A
+  `tzinfo` without a name raises `ValueError`.
 - A long exclusion in a composite trigger, such as twelve days of a schedule that runs
   every minute, no longer ends the schedule for good.
 - Calendar rules with explicit dates more than five years ahead run.
@@ -252,7 +255,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   can be saved. The checkpoint and event JSON columns become `TEXT` on the first
   connect; see `docs/backends/postgres.md` before upgrading a large event log.
 - A coordination lock or `token_bucket` rate limit that several processes use for the
-  first time at the same moment works. All of them got the lock, or the full capacity.
+  first time at the same moment works. More than one could get the lock, and together they
+  could take more than the capacity.
 - Starting an instance no longer fails with `deadlock detected`, or makes others fail,
   while they start or work. On an up-to-date database it takes no table locks.
 
@@ -307,13 +311,13 @@ optional, and without it a backend keeps the gaps of 0.3.0. See
   CPU with 1,000 schedules. Changes by other processes are picked up within
   `SchedulerConfig.due_index_refresh_interval` (default `5.0` s).
 - Redis: an idle claim no longer scans the keyspace: 163 ms -> 0.2 ms with 100,000 other
-  keys.
+  keys. One claim every 10 seconds still does, for messages of earlier versions.
 - Redis: lists of invocations, events, dead letters and schedules are read in pipelines. A
   page out of 100,000 invocations took 100,002 round trips and takes 3 without a filter.
 - The check behind `overlap_policy` reads unfinished runs only, so it no longer slows down
   with every finished task.
-- Redis: recovery of crashed workers looks up unfinished tasks only. It read every stored
-  execution every 5 seconds.
+- Redis: recovery of crashed workers looks up unfinished tasks and a limited number of
+  other keys per pass. It read every stored execution every 5 seconds.
 - PostgreSQL: `overlap_policy` looks up the runs of a schedule by index instead of
   scanning all invocations twice on every fire. The first start builds the index.
 - Starting a workflow takes one write transaction less.
