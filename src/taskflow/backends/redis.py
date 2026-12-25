@@ -324,13 +324,24 @@ redis.call('HSET', KEYS[1], 'lease_expires', ARGV[2])
 return 1
 """
 
-_LUA_EXPIRE_EXECUTION = """
-if redis.call('HGET', KEYS[1], 'status') ~= '"running"' then return 0 end
-local lease = tonumber(redis.call('HGET', KEYS[1], 'lease_expires') or '')
+# Requeues the invocation in the same step: an execution that is no longer
+# running is not looked at again. Takes the arguments of _LUA_CAS and the
+# execution (KEYS[3]).
+_LUA_EXPIRE_EXECUTION = (
+    """
+if redis.call('HGET', KEYS[3], 'status') ~= '"running"' then return 0 end
+local lease = tonumber(redis.call('HGET', KEYS[3], 'lease_expires') or '')
 if not lease or lease > tonumber(ARGV[1]) then return 0 end
-redis.call('HSET', KEYS[1], 'status', '"lost"', 'finished_at', ARGV[1])
+redis.call('HSET', KEYS[3], 'status', '"lost"', 'finished_at', ARGV[1])
+local function requeue()
+"""
+    + _LUA_CAS
+    + """
+end
+requeue()
 return 1
 """
+)
 
 # Due entries one claim script call may examine on top of its claim limit.
 _CLAIM_SCAN_BUDGET = 1000
@@ -1392,17 +1403,23 @@ class RedisPersistence(_RedisBase):
                 if float(json.loads(lease)) > to_utc(now).timestamp():
                     continue
                 # Re-checked atomically: the owner may have renewed since the read.
-                if not await self._eval(_LUA_EXPIRE_EXECUTION, 1, key, json.dumps(now.timestamp())):
-                    continue
                 record = self._to_execution(mapping)
+                expired = await self._eval(
+                    _LUA_EXPIRE_EXECUTION,
+                    3,
+                    self._inv_key(record.invocation_id),
+                    self.key("idx", "inv", "status"),
+                    key,
+                    now.timestamp(),
+                    json.dumps({"status": TaskState.QUEUED.value, "worker_id": None}),
+                    record.invocation_id,
+                    json.dumps(TaskState.CLAIMED.value),
+                    json.dumps(TaskState.RUNNING.value),
+                )
+                if not expired:
+                    continue
                 record.status = ExecutionStatus.LOST
                 record.finished_at = now
-                await self.transition_invocation(
-                    record.invocation_id,
-                    to_status=TaskState.QUEUED,
-                    expected_from=frozenset({TaskState.CLAIMED, TaskState.RUNNING}),
-                    worker_id=None,
-                )
                 lost.append(record)
             if cursor == 0:
                 break

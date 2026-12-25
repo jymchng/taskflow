@@ -497,7 +497,7 @@ class Worker:
         finally:
             if soft_timeout_task is not None:
                 soft_timeout_task.cancel()
-            self._heartbeat.untrack(message.id)
+            self._heartbeat.untrack(execution_id)
             if slots_acquired:
                 await self._release_slots(definition, invocation, execution_id)
 
@@ -647,7 +647,7 @@ class Worker:
             )
             return
         finally:
-            self._heartbeat.untrack(message.id)
+            self._heartbeat.untrack(execution_id)
         try:
             await persistence.complete_execution(
                 execution_id,

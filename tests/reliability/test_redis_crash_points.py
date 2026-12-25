@@ -15,9 +15,10 @@ from taskflow.backends import redis as redis_backend
 from taskflow.backends.redis import RedisPersistence, RedisQueue
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import TaskMessage
-from taskflow.core.states import TaskState
+from taskflow.core.states import ExecutionStatus, TaskState
 from taskflow.dispatcher.dispatcher import Dispatcher
 from taskflow.exceptions import QueueError
+from taskflow.persistence.models import ExecutionRecord
 
 
 class Crash(Exception):
@@ -216,3 +217,56 @@ async def test_orphans_of_older_versions_are_relayed(redis_client, monkeypatch):
     assert await persistence.consume_outbox(limit=10) == []
     await asyncio.sleep(0.15)
     assert [r.id for r in await persistence.consume_outbox(limit=10)] == ["m"]
+
+
+@pytest.mark.parametrize("status", [TaskState.CLAIMED, TaskState.RUNNING])
+async def test_recovery_never_strands_an_expired_invocation(redis_client, status):
+    """An execution marked lost is not looked at again, so its invocation must
+    already be back in the queue at that moment."""
+    client, prefix = redis_client
+    persistence = RedisPersistence(client=client, prefix=prefix)
+    now = datetime.now(tz=UTC)
+
+    async def recover(_commands: int) -> None:
+        await persistence.requeue_expired_claims(now=now, lease_seconds=0)
+
+    async def expired_claim() -> None:
+        await persistence.save_invocation(
+            TaskInvocation(
+                id="inv",
+                task_name="demo",
+                queue="q",
+                status=status,
+                worker_id="dead",
+                created_at=now,
+            )
+        )
+        await persistence.start_execution(
+            ExecutionRecord(
+                id="exe",
+                invocation_id="inv",
+                attempt=1,
+                worker_id="dead",
+                started_at=now,
+                fence=1,
+                lease_expires_at=now - timedelta(seconds=5),
+            )
+        )
+
+    async def check(commands: int) -> None:
+        again = RedisPersistence(client=client, prefix=prefix)
+        await again.requeue_expired_claims(now=now, lease_seconds=0)
+        record = await again.get_invocation("inv")
+        assert record.status is TaskState.QUEUED, f"crash point {commands}"
+        [execution, *_] = (await again.get_execution_history("inv")).items
+        assert execution.status is ExecutionStatus.LOST
+        for state in TaskState:  # the status index moved along
+            ids = await client.smembers(f"{prefix}:idx:inv:status:{state.value}")
+            assert ids == ({"inv"} if state is TaskState.QUEUED else set())
+        await expired_claim()
+
+    await expired_claim()
+    assert await until_complete(client, recover, check) >= 1
+    # As on the other backends, a requeued invocation has no worker.
+    await recover(0)
+    assert (await persistence.get_invocation("inv")).worker_id is None

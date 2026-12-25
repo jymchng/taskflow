@@ -69,6 +69,12 @@ versions follow [Semantic Versioning](https://semver.org).
   take a claimed task from a live worker. Together these could run a task twice
   or leave it waiting for its lease. Custom persistence backends should
   implement `claim_invocation`; see `docs/development/custom_backend.md`.
+- Redis: recovery of a task whose worker died now marks the attempt lost and
+  requeues the task in one atomic step. A recovery interrupted between the two
+  left the task `RUNNING` forever.
+- A worker that claims one of its own messages again after losing the lease
+  keeps renewing the new attempt when the old one ends. The new attempt could
+  lose its lease while running, and the task then ran again.
 - `handle.result()` no longer loses the error type and traceback of a task that
   failed a moment earlier: it waits up to one second for the stored error. A
   timed-out task without a stored error raises `TaskTimeoutError`.
