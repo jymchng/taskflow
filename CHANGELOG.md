@@ -79,6 +79,10 @@ versions follow [Semantic Versioning](https://semver.org).
   for example) no longer makes `GET /api/submissions` and
   `GET /api/submissions/{id}` return 500. The result is returned in its stored
   tagged form; see `docs/remote-submission.md`.
+- SQLite and PostgreSQL sliding-window rate limits are isolated per key: a short
+  window on one task no longer erases the history of others, and cleanup keeps
+  events that are still inside a window longer than an hour. SQLite databases
+  migrate to schema version 3 on connect (additive).
 
 ### Performance
 

@@ -470,8 +470,6 @@ async def test_coordination_lock_expiry_steal(stack):
     await coordination.connect()
     now = await coordination.now()
     await coordination.acquire_lock("exp", owner="a", ttl=0.2, now=now)
-    import asyncio
-
     await asyncio.sleep(0.3)
     stolen = await coordination.acquire_lock("exp", owner="b", ttl=5.0, now=await coordination.now())
     assert stolen is not None
@@ -509,3 +507,90 @@ async def test_coordination_lease_sets(stack):
     assert await coordination.lease_set_has("conc", "e1", now=now)
     await coordination.lease_set_remove("conc", "e1")
     assert await coordination.lease_set_count("conc", now=now) == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_sliding_window_counts_are_isolated_per_key(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    for expected in (1, 2, 3):
+        assert await coordination.record_and_count(
+            "slow", window=60, now=await coordination.now()
+        ) == expected
+    await asyncio.sleep(0.1)
+    # A short window on another key must only prune that key's events.
+    assert await coordination.record_and_count(
+        "fast", window=0.05, now=await coordination.now()
+    ) == 1
+    assert await coordination.record_and_count(
+        "slow", window=60, now=await coordination.now()
+    ) == 4
+    await asyncio.sleep(0.1)
+    assert await coordination.record_and_count(
+        "fast", window=0.05, now=await coordination.now()
+    ) == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_cleanup_keeps_events_inside_windows_over_an_hour(stack):
+    persistence, _results, coordination = stack
+    await persistence.connect()
+    await coordination.connect()
+    now = await coordination.now()
+    await coordination.record_and_count("daily", window=86_400, now=now)
+    for backend in (persistence, coordination):
+        await backend.cleanup(now=now + timedelta(hours=2))
+    assert await coordination.record_and_count(
+        "daily", window=86_400, now=await coordination.now()
+    ) == 2
+
+
+async def _rate_event_names(coordination) -> list[str]:
+    if hasattr(coordination, "_db"):
+        rows = coordination._db.query("SELECT name FROM rate_events ORDER BY name")
+    else:
+        rows = await coordination._fetchall("SELECT name FROM tf_rate_events ORDER BY name")
+    return [row["name"] for row in rows]
+
+
+SQL_BACKENDS = ["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)]
+
+
+@pytest.mark.parametrize("stack", SQL_BACKENDS, indirect=True)
+async def test_cleanup_removes_rate_events_once_their_window_passed(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    now = await coordination.now()
+    await coordination.record_and_count("minute", window=60, now=now)
+    await coordination.record_and_count("daily", window=86_400, now=now)
+    await coordination.cleanup(now=now + timedelta(minutes=2))
+    assert await _rate_event_names(coordination) == ["daily"]
+    await coordination.cleanup(now=now + timedelta(days=2))
+    assert await _rate_event_names(coordination) == []
+
+
+@pytest.mark.parametrize("stack", SQL_BACKENDS, indirect=True)
+async def test_rate_events_table_from_older_schema_is_upgraded(stack, tmp_path):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    now = (await coordination.now()).timestamp()
+    if hasattr(coordination, "_db"):
+        from taskflow.backends.sqlite import SQLiteCoordination
+
+        db = coordination._db
+        db.execute("DROP TABLE rate_events")
+        db.execute("CREATE TABLE rate_events (name TEXT NOT NULL, ts REAL NOT NULL)")
+        db.execute("INSERT INTO rate_events (name, ts) VALUES ('old', ?), ('stale', ?)", (now, now - 7200))
+        db.execute("PRAGMA user_version = 2")
+        await coordination.close()
+        coordination = SQLiteCoordination(tmp_path / "contract.sqlite3")
+    else:
+        await coordination._execute("ALTER TABLE tf_rate_events DROP COLUMN IF EXISTS expires")
+        await coordination._execute(
+            "INSERT INTO tf_rate_events (name, ts) VALUES ('old', %s), ('stale', %s)", (now, now - 7200)
+        )
+        await coordination.connect()
+    await coordination.cleanup(now=await coordination.now())
+    assert await _rate_event_names(coordination) == ["old"]
+    assert await coordination.record_and_count("old", window=60, now=await coordination.now()) == 2
+    await coordination.close()

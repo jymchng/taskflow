@@ -301,8 +301,11 @@ CREATE TABLE IF NOT EXISTS tf_counters (
 
 CREATE TABLE IF NOT EXISTS tf_rate_events (
     name TEXT NOT NULL,
-    ts DOUBLE PRECISION NOT NULL
+    ts DOUBLE PRECISION NOT NULL,
+    expires DOUBLE PRECISION
 );
+-- Additive migration: the end of each event's own window (NULL in older rows).
+ALTER TABLE tf_rate_events ADD COLUMN IF NOT EXISTS expires DOUBLE PRECISION;
 CREATE INDEX IF NOT EXISTS tf_rate_events_idx ON tf_rate_events (name, ts);
 
 CREATE TABLE IF NOT EXISTS tf_token_buckets (
@@ -1676,8 +1679,13 @@ class PostgresCoordination(_PGBase):
     ) -> int:
         now_ts = to_utc(now).timestamp()
         async def txn(cursor: Any) -> int:
-            await cursor.execute("INSERT INTO tf_rate_events (name, ts) VALUES (%s,%s)", (key, now_ts))
-            await cursor.execute("DELETE FROM tf_rate_events WHERE ts <= %s", (now_ts - window,))
+            await cursor.execute(
+                "INSERT INTO tf_rate_events (name, ts, expires) VALUES (%s,%s,%s)",
+                (key, now_ts, now_ts + window),
+            )
+            await cursor.execute(
+                "DELETE FROM tf_rate_events WHERE name=%s AND ts <= %s", (key, now_ts - window)
+            )
             await cursor.execute(
                 "SELECT COUNT(*) AS n FROM tf_rate_events WHERE name=%s AND ts > %s",
                 (key, now_ts - window),
@@ -1753,7 +1761,10 @@ class PostgresCoordination(_PGBase):
         await self._execute("DELETE FROM tf_lease_sets WHERE expires <= %s", (to_utc(now).timestamp(),))
         await self._execute("DELETE FROM tf_counters WHERE expires <= %s", (to_utc(now).timestamp(),))
         await self._execute(
-            "DELETE FROM tf_rate_events WHERE ts <= %s", (to_utc(now).timestamp() - 3600,)
+            # Rows without an expiry come from older versions; keep the former rule.
+            """DELETE FROM tf_rate_events
+               WHERE expires <= %s OR (expires IS NULL AND ts <= %s)""",
+            (to_utc(now).timestamp(), to_utc(now).timestamp() - 3600),
         )
         return {"cleaned": 3}
 
