@@ -30,11 +30,24 @@ from taskflow.persistence.models import (
 )
 
 __all__ = [
+    "FINISHED_STATES",
+    "FINISHED_WORKFLOWS",
     "InvocationFilter",
     "Page",
     "PersistenceBackend",
     "PersistenceCapabilities",
 ]
+
+
+# What ``delete_finished_invocations`` may delete: invocations in these states,
+# unless their workflow has a status other than these.
+FINISHED_STATES = (
+    TaskState.SUCCEEDED,
+    TaskState.FAILED,
+    TaskState.CANCELLED,
+    TaskState.TIMED_OUT,
+)
+FINISHED_WORKFLOWS = ("completed", "failed", "cancelled", "compensated")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +69,8 @@ class PersistenceCapabilities:
     # ``transition_invocation`` takes ``headers``, ``scheduled_at``, ``dispatch``
     # and ``dead_letter``, and writes them in the same atomic operation.
     transition_effects: bool = False
+    # ``delete_finished_invocations`` is implemented (``retention_days``).
+    retention: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +85,7 @@ class PersistenceCapabilities:
             "idempotency": self.idempotency,
             "fenced_transitions": self.fenced_transitions,
             "transition_effects": self.transition_effects,
+            "retention": self.retention,
         }
 
 
@@ -470,5 +486,29 @@ class PersistenceBackend(Protocol):
         """Expire idempotency keys, purge old outbox rows, prune counters.
 
         Returns counts of removed rows per category (observability).
+        """
+        ...
+
+    async def delete_finished_invocations(
+        self, *, before: datetime, limit: int = 200, cursor: str | None = None
+    ) -> tuple[list[str], str | None]:
+        """Delete old finished invocations among the next *limit* or so records.
+
+        Called only on backends that declare the ``retention`` capability.
+        Deletes an invocation with its executions and checkpoint (and its result,
+        if this backend also holds the results) when its state is one of
+        ``FINISHED_STATES`` and it was last changed before *before*. It stays
+        while any of these needs it:
+
+        - an unresolved dead letter, archived or not;
+        - its workflow, unless that has one of the ``FINISHED_WORKFLOWS`` statuses;
+        - a schedule that is neither completed nor deleted and names it in
+          ``options["invocation_id"]``;
+        - an idempotency key that has not expired.
+
+        The state is checked in the same atomic operation that deletes, so an
+        invocation retried meanwhile stays. Returns the deleted ids and the
+        cursor for the next call, ``None`` after the last record. Several
+        schedulers may call it at the same time.
         """
         ...

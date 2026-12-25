@@ -42,7 +42,13 @@ from taskflow.persistence.models import (
     ScheduleRecord,
     WorkerRecord,
 )
-from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.protocols import (
+    FINISHED_STATES,
+    FINISHED_WORKFLOWS,
+    InvocationFilter,
+    Page,
+    PersistenceCapabilities,
+)
 from taskflow.persistence.workflow_documents import (
     dump_workflow_document,
     load_workflow_document,
@@ -429,6 +435,22 @@ class _PGBase:
         return _make
 
 
+# Finished invocations of one range of ids that nothing needs any more, except that
+# workflows are checked separately. GREATEST: a cancel does not set finished_at, and
+# a retried invocation keeps the old one until it finishes again.
+_SELECT_DELETABLE = """SELECT i.id, i.workflow_id FROM tf_invocations i
+    WHERE i.id > %s AND i.id <= %s AND i.status = ANY(%s)
+      AND GREATEST(i.finished_at, i.updated_at, i.created_at) < %s
+      AND NOT EXISTS (SELECT 1 FROM tf_idempotency k
+                      WHERE k.key = i.idempotency_key AND k.invocation_id = i.id
+                        AND k.expires_at > (SELECT EXTRACT(EPOCH FROM now())))
+      AND NOT EXISTS (SELECT 1 FROM tf_dead_letters d
+                      WHERE d.invocation_id = i.id AND NOT d.resolved)
+      AND NOT EXISTS (SELECT 1 FROM tf_schedules s
+                      WHERE s.options_json ->> 'invocation_id' = i.id
+                        AND s.status NOT IN ('completed', 'deleted'))
+    FOR UPDATE OF i SKIP LOCKED"""
+
 # How long an upgrade waits for a table that others use, in seconds. Everybody else
 # who needs the table waits behind it, so the start fails rather than going on.
 _TABLE_WAIT_SECONDS = 30
@@ -773,6 +795,7 @@ class PostgresPersistence(_PGBase):
             idempotency=True,
             fenced_transitions=True,
             transition_effects=True,
+            retention=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -1725,6 +1748,54 @@ class PostgresPersistence(_PGBase):
         )
         return {"idempotency_keys": len(keys)}
 
+    async def delete_finished_invocations(
+        self, *, before: datetime, limit: int = 200, cursor: str | None = None
+    ) -> tuple[list[str], str | None]:
+        after = cursor or ""
+
+        async def txn(db: Any) -> tuple[list[str], str | None]:
+            await db.execute(
+                "SELECT id FROM tf_invocations WHERE id > %s ORDER BY id LIMIT %s", (after, limit)
+            )
+            page = [_describe(db, row)["id"] for row in await db.fetchall()]
+            if not page:
+                return [], None
+            following = page[-1] if len(page) == limit else None
+            await db.execute(
+                _SELECT_DELETABLE,
+                (
+                    after,
+                    page[-1],
+                    [state.value for state in FINISHED_STATES],
+                    to_utc(before).timestamp(),
+                ),
+            )
+            rows = [_describe(db, row) for row in await db.fetchall()]
+            workflows = list({row["workflow_id"] for row in rows if row["workflow_id"]})
+            if workflows:
+                # Locked until the commit, so that no retry reopens them meanwhile.
+                await db.execute(
+                    """SELECT id FROM tf_workflows WHERE id = ANY(%s) AND status = ANY(%s)
+                       FOR SHARE SKIP LOCKED""",
+                    (workflows, list(FINISHED_WORKFLOWS)),
+                )
+                finished = {_describe(db, row)["id"] for row in await db.fetchall()}
+                await db.execute("SELECT id FROM tf_workflows WHERE id = ANY(%s)", (workflows,))
+                needed = {_describe(db, row)["id"] for row in await db.fetchall()} - finished
+                rows = [row for row in rows if row["workflow_id"] not in needed]
+            ids = [row["id"] for row in rows]
+            if ids:
+                for table, column in (
+                    ("tf_executions", "invocation_id"),
+                    ("tf_checkpoints", "invocation_id"),
+                    ("tf_results", "invocation_id"),
+                    ("tf_invocations", "id"),
+                ):
+                    await db.execute(f"DELETE FROM {table} WHERE {column} = ANY(%s)", (ids,))
+            return ids, following
+
+        return await self._transaction(txn)
+
 
 # ====================================================================== #
 # Results
@@ -1777,6 +1848,11 @@ class PostgresResultStore(_PGBase):
 
     async def delete_result(self, invocation_id: str) -> None:
         await self._execute("DELETE FROM tf_results WHERE invocation_id=%s", (invocation_id,))
+
+    async def delete_results(self, invocation_ids: Sequence[str]) -> None:
+        await self._execute(
+            "DELETE FROM tf_results WHERE invocation_id = ANY(%s)", (list(invocation_ids),)
+        )
 
     async def purge_expired(self, now: datetime) -> int:
         status = await self._execute(

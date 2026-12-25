@@ -42,6 +42,8 @@ from taskflow.persistence.models import (
     WorkflowRecord,
 )
 from taskflow.persistence.protocols import (
+    FINISHED_STATES,
+    FINISHED_WORKFLOWS,
     InvocationFilter,
     Page,
     PersistenceCapabilities,
@@ -420,6 +422,7 @@ class MemoryPersistence:
             idempotency=True,
             fenced_transitions=True,
             transition_effects=True,
+            retention=True,
         )
 
     # Test/introspection helper: raw schedule record (same object the engine mutates).
@@ -1119,6 +1122,58 @@ class MemoryPersistence:
                 del self._outbox[oid]
             return {"idempotency_keys": len(expired_keys), "outbox_rows": len(sent_ids)}
 
+    async def delete_finished_invocations(
+        self, *, before: datetime, limit: int = 200, cursor: str | None = None
+    ) -> tuple[list[str], str | None]:
+        start = int(cursor or 0)
+        async with self._lock:
+            batch = list(itertools.islice(self._invocations.values(), start, start + limit))
+            old = [
+                invocation
+                for invocation in batch
+                if invocation.status in FINISHED_STATES
+                and max(
+                    (
+                        to_utc(at)
+                        for at in (
+                            invocation.finished_at,
+                            invocation.updated_at,
+                            invocation.created_at,
+                        )
+                        if at is not None
+                    ),
+                    default=before,
+                )
+                < before
+            ]
+            deleted: list[str] = []
+            if old:
+                needed = {
+                    letter.invocation_id
+                    for letter in self._dead_letters.values()
+                    if not letter.resolved
+                }
+                needed.update(
+                    str((schedule.options or {}).get("invocation_id"))
+                    for schedule in self._schedules.values()
+                    if schedule.status not in (ScheduleStatus.COMPLETED, ScheduleStatus.DELETED)
+                )
+                now = utcnow()
+                needed.update(owner for owner, expires in self._idempotency.values() if expires > now)
+                for invocation in old:
+                    workflow = self._workflows.get(invocation.workflow_id or "")
+                    if invocation.id in needed or (
+                        workflow is not None and workflow.status not in FINISHED_WORKFLOWS
+                    ):
+                        continue
+                    del self._invocations[invocation.id]
+                    for execution_id in self._executions_by_invocation.pop(invocation.id, ()):
+                        self._executions.pop(execution_id, None)
+                    self._checkpoints.pop(invocation.id, None)
+                    deleted.append(invocation.id)
+        following = str(start + len(batch) - len(deleted)) if len(batch) == limit else None
+        return deleted, following
+
 
 def _schedule_sort_key(schedule: ScheduleRecord) -> float:
     return schedule.next_run_at.timestamp() if schedule.next_run_at else float("inf")
@@ -1194,6 +1249,11 @@ class MemoryResultStore:
     async def delete_result(self, invocation_id: str) -> None:
         async with self._lock:
             self._results.pop(invocation_id, None)
+
+    async def delete_results(self, invocation_ids: Sequence[str]) -> None:
+        async with self._lock:
+            for invocation_id in invocation_ids:
+                self._results.pop(invocation_id, None)
 
     async def purge_expired(self, now: datetime) -> int:
         async with self._lock:

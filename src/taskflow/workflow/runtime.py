@@ -59,7 +59,7 @@ from taskflow.events.events import (
     WorkflowStepStarted,
     WorkflowStepSucceeded,
 )
-from taskflow.exceptions import PayloadTooLargeError, TaskflowError
+from taskflow.exceptions import ConfigurationError, PayloadTooLargeError, TaskflowError
 from taskflow.workflow.graph import validate_dependency_graph
 from taskflow.workflow.workflow import (
     Step,
@@ -827,6 +827,7 @@ class WorkflowRuntime:
             if document.get("status") not in ("failed", "compensated"):
                 return False
             step_state = document["state"]["steps"]
+            await self._require_kept_steps(workflow_id, step_state)
             for step in document["definition"]["steps"]:
                 info = step_state[step["name"]]
                 if info["status"] in ("failed", "skipped", "cancelled"):
@@ -849,6 +850,24 @@ class WorkflowRuntime:
         return True
 
     # ------------------------------------------------------------------ #
+    async def _require_kept_steps(self, workflow_id: str, step_state: dict[str, Any]) -> None:
+        """Refuse a retry whose steps would silently get ``None`` for a deleted result."""
+        for name, info in step_state.items():
+            if info["status"] != "succeeded":
+                continue
+            for slot in info.get("fanout") or (info,):
+                invocation_id = slot.get("invocation_id")
+                if (
+                    invocation_id
+                    and await self._scheduler.persistence.get_invocation(invocation_id) is None
+                ):
+                    raise ConfigurationError(
+                        f"cannot retry workflow {workflow_id}: its finished step {name!r} was "
+                        "deleted (retention_days)",
+                        hint="start the workflow again",
+                        context={"workflow_id": workflow_id, "step": name},
+                    )
+
     async def _was_accepted(self, slot: dict[str, Any]) -> bool:
         """Whether this step or map member was ever really enqueued."""
         if slot.get("accepted"):

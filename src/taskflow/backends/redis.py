@@ -46,7 +46,13 @@ from taskflow.persistence.models import (
     ScheduleRecord,
     WorkerRecord,
 )
-from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.protocols import (
+    FINISHED_STATES,
+    FINISHED_WORKFLOWS,
+    InvocationFilter,
+    Page,
+    PersistenceCapabilities,
+)
 from taskflow.persistence.workflow_documents import (
     dump_workflow_document,
     load_workflow_document,
@@ -508,6 +514,60 @@ return 1
 
 # How long an abandoned iter_workflows() copy of ids stays in Redis.
 _WORKFLOW_ITER_TTL = 3600
+
+# Invocations checked, and deleted, per script call.
+_RETENTION_BATCH = 50
+
+# KEYS[1] is the key prefix. ARGV: the cutoff time, then invocation ids. Uses the
+# latest of the three times: a cancel does not set finished_at, and a retried
+# invocation keeps the old one until it finishes again.
+_LUA_DELETE_FINISHED = f"""
+local prefix = KEYS[1]
+local finished = {{{", ".join(f"['{status}']=true" for status in FINISHED_WORKFLOWS)}}}
+local workflows = {{}}
+local function workflow_needs_it(id)
+  if workflows[id] == nil then
+    local raw = redis.call('GET', prefix .. 'wf:' .. id)
+    local ok, document = pcall(cjson.decode, raw or 'null')
+    workflows[id] = raw and not (ok and finished[document.status])
+  end
+  return workflows[id]
+end
+local states = {{{", ".join(f"'{state.value}'" for state in FINISHED_STATES)}}}
+local deleted = {{}}
+for i = 2, #ARGV do
+  local id = ARGV[i]
+  local key = prefix .. 'inv:' .. id
+  local fields = redis.call('HMGET', key, 'status', 'finished_at', 'updated_at', 'created_at',
+                            'workflow_id', 'idempotency_key')
+  local old = false
+  for _, state in ipairs(states) do
+    if fields[1] == '"' .. state .. '"' then old = true end
+  end
+  local last = 0
+  for f = 2, 4 do last = math.max(last, tonumber(fields[f] or '') or 0) end
+  old = old and last > 0 and last < tonumber(ARGV[1])
+  if old then
+    local workflow = cjson.decode(fields[5] or 'null')
+    local idempotency_key = cjson.decode(fields[6] or 'null')
+    if type(workflow) == 'string' and workflow_needs_it(workflow) then old = false end
+    if type(idempotency_key) == 'string'
+       and redis.call('GET', prefix .. 'idem:' .. idempotency_key) == id then old = false end
+  end
+  if old then
+    for _, execution in ipairs(redis.call('LRANGE', prefix .. 'idx:exe:' .. id, 0, -1)) do
+      redis.call('DEL', prefix .. 'exe:' .. execution)
+    end
+    redis.call('DEL', key, prefix .. 'idx:exe:' .. id, prefix .. 'ckpt:' .. id, prefix .. 'res:' .. id)
+    redis.call('ZREM', prefix .. 'idx:inv:created', id)
+    for _, state in ipairs({{{", ".join(f"'{state.value}'" for state in TaskState)}}}) do
+      redis.call('SREM', prefix .. 'idx:inv:status:' .. state, id)
+    end
+    deleted[#deleted + 1] = id
+  end
+end
+return deleted
+"""
 
 # Compares the raw document text: decoding it here would turn empty JSON arrays
 # into objects. KEYS: document, ids, new status set, old status set, creation
@@ -1098,6 +1158,7 @@ class RedisPersistence(_RedisBase):
         super().__init__(url, prefix=prefix, client=client, **client_kwargs)
         self._serializer = JSONSerializer(allow_all=True)
         self._recovery_cursor = 0
+        self._retention_needed: set[str] | None = None
 
     def capabilities(self) -> PersistenceCapabilities:
         return PersistenceCapabilities(
@@ -1112,6 +1173,7 @@ class RedisPersistence(_RedisBase):
             idempotency=True,
             fenced_transitions=True,
             transition_effects=True,
+            retention=True,
         )
 
     # -- helpers ----------------------------------------------------------
@@ -2410,6 +2472,47 @@ class RedisPersistence(_RedisBase):
     async def cleanup(self, *, now: datetime) -> dict[str, int]:
         return {"redis": 0}
 
+    async def delete_finished_invocations(
+        self, *, before: datetime, limit: int = 200, cursor: str | None = None
+    ) -> tuple[list[str], str | None]:
+        cutoff = to_utc(before).timestamp()
+        following, entries = await self.client.zscan(
+            self.key("idx", "inv", "created"), int(cursor or 0), count=limit
+        )
+        ids = [invocation_id for invocation_id, created in entries if created < cutoff]
+        if cursor is None or self._retention_needed is None:
+            # Reading these once per pass is enough: an invocation can only become
+            # needed again by finishing anew, and then it is no longer old.
+            self._retention_needed = await self._needed_invocations()
+        ids = [i for i in ids if i not in self._retention_needed]
+        deleted: list[str] = []
+        for start in range(0, len(ids), _RETENTION_BATCH):
+            deleted += await self._eval(
+                _LUA_DELETE_FINISHED, 1, self.key(""), cutoff, *ids[start : start + _RETENTION_BATCH]
+            )
+        return deleted, str(following) if int(following) else None
+
+    async def _needed_invocations(self) -> set[str]:
+        """Invocations with an unresolved dead letter or an unfinished one-off schedule."""
+        needed: set[str] = set()
+        letters = list(await self.client.lrange(self.key("dlq", "all"), 0, -1))
+        for start in range(0, len(letters), _RECOVERY_BATCH):
+            pipe = self.client.pipeline(transaction=False)
+            for letter in letters[start : start + _RECOVERY_BATCH]:
+                pipe.hmget(self.key("dlq", letter), "invocation_id", "resolved")
+            for invocation_id, resolved in await pipe.execute():
+                if invocation_id is not None and not _loads(resolved):
+                    needed.add(str(_loads(invocation_id)))
+        schedules = list(await self.client.smembers(self.key("sch", "all")))
+        for start in range(0, len(schedules), _RECOVERY_BATCH):
+            pipe = self.client.pipeline(transaction=False)
+            for schedule in schedules[start : start + _RECOVERY_BATCH]:
+                pipe.hmget(self.key("sch", schedule), "options", "status")
+            for options, status in await pipe.execute():
+                if options and _loads(status) not in ("completed", "deleted"):
+                    needed.add(str((_loads(options) or {}).get("invocation_id")))
+        return needed
+
 
 def _ts_or_none(value: float | None) -> Any:
     return from_epoch(value) if value is not None else None
@@ -2495,6 +2598,10 @@ class RedisResultStore(_RedisBase):
 
     async def delete_result(self, invocation_id: str) -> None:
         await self.client.delete(self.key("res", invocation_id))
+
+    async def delete_results(self, invocation_ids: Sequence[str]) -> None:
+        if invocation_ids:
+            await self.client.delete(*(self.key("res", i) for i in invocation_ids))
 
     async def purge_expired(self, now: datetime) -> int:
         return 0  # Redis TTL handles expiry

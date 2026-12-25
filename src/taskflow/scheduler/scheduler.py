@@ -229,6 +229,8 @@ class Scheduler:
                     worker_heartbeat_timeout=self.config.worker_heartbeat_timeout,
                     due_index_refresh_interval=self.config.due_index_refresh_interval,
                     default_misfire_policy=self.config.default_misfire_policy,
+                    results=self.results,
+                    retention_days=self._retention_days(),
                 )
                 # Before the first tick, so a changed declaration never fires as it was.
                 await self._sync_declared_schedules()
@@ -297,6 +299,19 @@ class Scheduler:
                 f"queue backend {type(self.queue).__name__} cannot deliver reliably: "
                 f"missing {missing}"
             )
+
+    def _retention_days(self) -> float | None:
+        """``retention_days``, or ``None`` with a warning if the backend cannot do it."""
+        days = self.config.retention_days
+        if days is None or getattr(self.persistence.capabilities(), "retention", False):
+            return days
+        logger.warning(
+            "retention_days=%g has no effect: %s does not declare the retention capability, "
+            "so finished tasks are kept",
+            days,
+            type(self.persistence).__name__,
+        )
+        return None
 
     def _register_builtin_health_checks(self) -> None:
         async def _queue_health() -> dict[str, Any]:
@@ -2103,7 +2118,11 @@ class Scheduler:
         return await self._workflows.cancel(workflow_id)
 
     async def retry_workflow(self, workflow_id: str, *, actor: str = "api") -> bool:
-        """Retry failed workflow nodes without re-running succeeded ones (WF-004)."""
+        """Retry failed workflow nodes without re-running succeeded ones (WF-004).
+
+        Raises :class:`ConfigurationError` when ``retention_days`` has deleted a
+        succeeded step: its result, which later steps may need, is gone.
+        """
         retried = await self._workflows.retry(workflow_id)
         if retried:
             await self._audit("workflow.retry", "workflow", workflow_id, actor=actor)

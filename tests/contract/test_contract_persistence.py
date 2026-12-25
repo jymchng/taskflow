@@ -30,6 +30,7 @@ from taskflow.persistence.models import (
 )
 from taskflow.persistence.protocols import InvocationFilter
 from taskflow.results.protocols import ResultRecord
+from taskflow.scheduler.engine import SchedulerEngine
 
 STACK_BACKENDS = [
     "memory",
@@ -1598,3 +1599,234 @@ async def test_transition_writes_its_effects_atomically(stack, owned):
     # Repeating it, as after a crash, is refused and adds nothing.
     assert await move(TaskState.CLAIMED, name="again") is None
     assert (await persistence.list_dead_letters(archived=None)).total == 1
+
+
+# -- retention ---------------------------------------------------------------- #
+LONG_AGO = datetime(2020, 1, 1, tzinfo=UTC)
+CUTOFF = datetime(2021, 1, 1, tzinfo=UTC)
+
+
+async def _finished(persistence, invocation_id, status=TaskState.SUCCEEDED, **changes):
+    old = {"created_at": LONG_AGO, "finished_at": LONG_AGO, "updated_at": LONG_AGO, **changes}
+    record = dataclasses.replace(make_invocation(invocation_id, status), **old)
+    await persistence.save_invocation(record)
+    return record
+
+
+async def _delete_finished(persistence, before=CUTOFF, limit=500):
+    deleted, cursor = await persistence.delete_finished_invocations(before=before, limit=limit)
+    while cursor is not None:
+        more, cursor = await persistence.delete_finished_invocations(
+            before=before, limit=limit, cursor=cursor
+        )
+        deleted += more
+    return sorted(deleted)
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_retention_deletes_only_old_finished_invocations(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    assert persistence.capabilities().retention
+    finished = [
+        TaskState.SUCCEEDED,
+        TaskState.FAILED,
+        TaskState.CANCELLED,
+        TaskState.TIMED_OUT,
+    ]
+    for state in TaskState:
+        await _finished(persistence, f"old-{state.value}", state)
+        await _finished(
+            persistence, f"new-{state.value}", state, finished_at=datetime.now(UTC)
+        )
+    await persistence.start_execution(
+        ExecutionRecord(id="exe-1", invocation_id="old-failed", attempt=1, worker_id="w", fence=1)
+    )
+    await CheckpointManager(
+        invocation_id="old-failed", task_name="demo.task", store=persistence
+    ).save({"at": 1})
+
+    # Small batches, so that the cursor has to survive deletions.
+    assert await _delete_finished(persistence, limit=3) == sorted(
+        f"old-{state.value}" for state in finished
+    )
+
+    assert await persistence.get_invocation("old-failed") is None
+    assert (await persistence.get_execution_history("old-failed")).total == 0
+    assert await persistence.get_checkpoint("old-failed") is None
+    listed = await persistence.list_invocations(InvocationFilter(), limit=100)
+    assert listed.total == 2 * len(TaskState) - len(finished)
+    counts = await persistence.count_by_status(list(TaskState))
+    assert {s: counts[s.value] for s in TaskState} == {
+        s: 1 if s in finished else 2 for s in TaskState
+    }
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_retention_keeps_what_is_still_needed(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    for status in ("running", "suspended", "compensating", "completed", "failed"):
+        await persistence.save_workflow_state(
+            f"wf-{status}", {"id": f"wf-{status}", "name": "w", "status": status}
+        )
+        await _finished(persistence, f"step-{status}", workflow_id=f"wf-{status}")
+    for name in ("open", "archived", "resolved"):
+        await _finished(persistence, f"dead-{name}", TaskState.FAILED)
+        await persistence.save_dead_letter(
+            DeadLetterRecord(
+                id=f"dlq-{name}",
+                invocation_id=f"dead-{name}",
+                task_name="demo.task",
+                queue="default",
+                error="boom",
+                exc_type="ValueError",
+                attempts=1,
+                created_at=LONG_AGO,
+            )
+        )
+    await persistence.archive_dead_letter("dlq-archived", now=LONG_AGO)
+    await persistence.resolve_dead_letter("dlq-resolved", now=LONG_AGO)
+    for status in (ScheduleStatus.ACTIVE, ScheduleStatus.PAUSED, ScheduleStatus.COMPLETED):
+        invocation = await _finished(persistence, f"once-{status.value}", TaskState.CANCELLED)
+        await persistence.save_schedule(
+            ScheduleRecord(
+                id=f"sch-{status.value}",
+                task_name="demo.task",
+                trigger={"type": "once", "run_at": LONG_AGO.isoformat()},
+                status=status,
+                options={"invocation_id": invocation.id},
+            )
+        )
+    keyed = dataclasses.replace(
+        make_invocation("keyed", TaskState.SUCCEEDED),
+        created_at=LONG_AGO,
+        finished_at=LONG_AGO,
+        updated_at=LONG_AGO,
+        idempotency_key="order-1",
+    )
+    await persistence.insert_idempotent_invocation(
+        keyed, key="order-1", expires_at=datetime.now(UTC) + timedelta(days=1)
+    )
+
+    assert await _delete_finished(persistence) == [
+        "dead-resolved",
+        "once-completed",
+        "step-completed",
+        "step-failed",
+    ]
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_retention_counts_from_the_last_change(stack):
+    """A cancel sets no finish time, and a retried task keeps the old one."""
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    await _finished(persistence, "retried", TaskState.FAILED)
+    for state, expected in (
+        (TaskState.QUEUED, TaskState.FAILED),
+        (TaskState.CANCELLED, TaskState.QUEUED),
+    ):
+        assert await persistence.transition_invocation(
+            "retried", to_status=state, expected_from=frozenset({expected})
+        )
+    assert await _delete_finished(persistence) == []
+    assert await _delete_finished(persistence, datetime.now(UTC) + timedelta(days=1)) == ["retried"]
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_retention_spares_a_task_retried_after_it_was_selected(stack, monkeypatch):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    await _finished(persistence, "retried", TaskState.FAILED)
+    await _finished(persistence, "other", TaskState.FAILED)
+    selected = asyncio.Event()
+    go_on = asyncio.Event()
+
+    async def retry() -> None:
+        assert await persistence.transition_invocation(
+            "retried",
+            to_status=TaskState.QUEUED,
+            expected_from=frozenset({TaskState.FAILED}),
+        )
+
+    # Stop each backend between its selection and its atomic delete.
+    kind = type(persistence).__name__
+    if kind == "RedisPersistence":
+        evaluate = persistence._eval
+
+        async def paused_eval(script, *args):
+            if "deleted" in script:
+                selected.set()
+                await go_on.wait()
+            return await evaluate(script, *args)
+
+        monkeypatch.setattr(persistence, "_eval", paused_eval)
+    elif kind == "SQLitePersistence":
+        import sqlite3
+
+        transaction = persistence._db.transaction
+        path = persistence._db.query("PRAGMA database_list")[0]["file"]
+
+        def changed_transaction(fn):
+            # The page was selected; another process retries before the delete.
+            with sqlite3.connect(path) as other:
+                other.execute("UPDATE invocations SET status='queued' WHERE id='retried'")
+            other.close()
+            selected.set()
+            return transaction(fn)
+
+        monkeypatch.setattr(persistence._db, "transaction", changed_transaction)
+    elif kind == "PostgresPersistence":
+        pool = await persistence._connect_pool()
+        async with pool.connection() as conn, conn.transaction():
+            await conn.execute("UPDATE tf_invocations SET status='queued' WHERE id='retried'")
+            # The retry is not committed: the row is skipped, not waited for.
+            deleted = await asyncio.wait_for(_delete_finished(persistence), 20)
+        assert deleted == ["other"]
+        assert (await persistence.get_invocation("retried")).status is TaskState.QUEUED
+        return
+    else:  # memory selects and deletes under one lock: retry while it waits for it
+        async with persistence._lock:
+            retrying = asyncio.create_task(retry())
+            await asyncio.sleep(0)
+            deleting = asyncio.create_task(_delete_finished(persistence))
+            await asyncio.sleep(0)
+        await retrying
+        assert await deleting == ["other"]
+        return
+
+    deleting = asyncio.create_task(_delete_finished(persistence))
+    await asyncio.wait_for(selected.wait(), 20)
+    if kind == "RedisPersistence":
+        monkeypatch.setattr(persistence, "_eval", evaluate)
+        await retry()
+        go_on.set()
+    assert await deleting == ["other"]
+    assert (await persistence.get_invocation("retried")).status is TaskState.QUEUED
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_retention_with_several_schedulers_deletes_each_task_once(stack):
+    persistence, results, _coord = stack
+    await persistence.connect()
+    await results.connect()
+    for number in range(40):
+        await _finished(persistence, f"inv-{number}")
+        await results.save_result(
+            ResultRecord(f"inv-{number}", payload=b"1", format="json", result_type="return")
+        )
+    engines = [
+        SchedulerEngine(
+            persistence=persistence,
+            queue=None,
+            dispatcher=None,
+            coordinator=None,
+            submit=None,
+            results=results,
+            retention_days=30,
+        )
+        for _ in range(3)
+    ]
+    assert sum(await asyncio.gather(*(engine.delete_finished() for engine in engines))) == 40
+    assert [await results.get_result(f"inv-{number}") for number in range(40)] == [None] * 40
