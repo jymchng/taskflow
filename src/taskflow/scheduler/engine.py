@@ -702,8 +702,9 @@ class SchedulerEngine:
 
         Returns "dispatch" | "defer" | "skip".
         """
+        # Active runs only: a schedule's finished ones grow without limit.
         page = await self._persistence.list_invocations(
-            InvocationFilter(schedule_id=schedule.id), limit=50
+            InvocationFilter(schedule_id=schedule.id, statuses=tuple(_OVERLAP_ACTIVE)), limit=50
         )
         active = [inv for inv in page.items if inv.status in _OVERLAP_ACTIVE]
         policy = (policy_value or "allow").lower()

@@ -549,6 +549,9 @@ return 1
 # Workflow documents read, or stale set entries removed, per Redis call.
 _WORKFLOW_BATCH = 200
 
+# Hashes read per pipeline when listing records.
+_READ_BATCH = 500
+
 _LUA_LOCK_ACQUIRE = """
 local lock_key = KEYS[1]
 local fence_key = lock_key .. ':fence'
@@ -1184,6 +1187,27 @@ class RedisPersistence(_RedisBase):
                 return self._serializer.deserialize_arguments(typed[len(prefix) : -1], type(default))
         return self._hget_json(mapping, name, default)
 
+    async def _read_hashes(
+        self, keys: Sequence[str], fields: Sequence[str] = ()
+    ) -> list[dict[str, str]]:
+        """The hash at each key, or only its *fields*; empty for a missing one."""
+        hashes: list[dict[str, str]] = []
+        for start in range(0, len(keys), _READ_BATCH):
+            pipe = self.client.pipeline(transaction=False)
+            for key in keys[start : start + _READ_BATCH]:
+                if fields:
+                    pipe.hmget(key, *fields)
+                else:
+                    pipe.hgetall(key)
+            replies = await pipe.execute()
+            if fields:
+                replies = [
+                    {f: v for f, v in zip(fields, values, strict=True) if v is not None}
+                    for values in replies
+                ]
+            hashes += replies
+        return hashes
+
     # -- invocations --------------------------------------------------------
     @staticmethod
     def _invocation_mapping(invocation: TaskInvocation) -> dict[str, Any]:
@@ -1377,25 +1401,31 @@ class RedisPersistence(_RedisBase):
     async def list_invocations(
         self, filter: InvocationFilter, *, limit: int = 50, offset: int = 0
     ) -> Page:
-        if filter.status is not None:
-            ids = list(await self.client.smembers(self.key("idx", "inv", "status", filter.status.value)))
+        states = (filter.status,) if filter.status is not None else filter.statuses
+        created = self.key("idx", "inv", "created")
+        if states:
+            sets = [self.key("idx", "inv", "status", state.value) for state in states]
+            ids = list(await self.client.sunion(sets))
         else:
-            ids = list(await self.client.zrange(self.key("idx", "inv", "created"), 0, -1))
+            ids = list(await self.client.zrange(created, 0, -1))
         # newest first
-        pairs = await self.client.zmscore(self.key("idx", "inv", "created"), ids) if ids else []
+        pairs = await self.client.zmscore(created, ids) if ids else []
         ordered = sorted(zip(ids, pairs), key=lambda pair: pair[1] if pair[1] is not None else 0, reverse=True)
-        items: list[TaskInvocation] = []
-        total = 0
-        for invocation_id, _score in ordered:
-            invocation = await self.get_invocation(invocation_id)
-            if invocation is None:
-                continue
-            if not _matches_filter(invocation, filter):
-                continue
-            total += 1
-            if total > offset and len(items) < limit:
-                items.append(invocation)
-        return Page(items=items, total=total, offset=offset, limit=limit)
+        ids = [invocation_id for invocation_id, _score in ordered]
+        fields = _filter_fields(filter)
+        if fields:
+            # Only what the filter compares; whole records are read for the page.
+            candidates = await self._read_hashes([self._inv_key(i) for i in ids], fields)
+            ids = [
+                invocation_id
+                for invocation_id, mapping in zip(ids, candidates, strict=True)
+                if "status" in mapping and _matches_filter(self._to_invocation(mapping), filter)
+            ]
+        page = await self._read_hashes([self._inv_key(i) for i in ids[offset : offset + limit]])
+        items = [self._to_invocation(mapping) for mapping in page if mapping]
+        # A record may have changed since it was matched.
+        items = [invocation for invocation in items if _matches_filter(invocation, filter)]
+        return Page(items=items, total=len(ids), offset=offset, limit=limit)
 
     async def count_by_status(self, statuses: list[TaskState] | tuple[TaskState, ...]) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -1772,17 +1802,21 @@ class RedisPersistence(_RedisBase):
         self, *, status: ScheduleStatus | None = None, limit: int = 100, offset: int = 0
     ) -> Page:
         ids = list(await self.client.smembers(self.key("sch", "all")))
-        records: list[ScheduleRecord] = []
-        for schedule_id in ids:
-            record = await self.get_schedule(schedule_id)
-            if record is None:
+        found: list[tuple[float, str]] = []
+        keys = [self.key("sch", schedule_id) for schedule_id in ids]
+        summaries = await self._read_hashes(keys, ("status", "next_run_at"))
+        for key, summary in zip(keys, summaries, strict=True):
+            if "status" not in summary:
                 continue
-            if status is not None and record.status is not status:
+            if status is not None and _loads(summary["status"]) != status.value:
                 continue
-            records.append(record)
-        records.sort(key=lambda r: r.next_run_at.timestamp() if r.next_run_at else float("inf"))
-        total = len(records)
-        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+            next_run = _loads(summary.get("next_run_at"))
+            due = next_run if isinstance(next_run, (int, float)) else float("inf")
+            found.append((due, key))
+        found.sort(key=lambda entry: entry[0])
+        page = await self._read_hashes([key for _due, key in found[offset : offset + limit]])
+        records = [self._to_schedule(mapping) for mapping in page if mapping]
+        return Page(items=records, total=len(found), offset=offset, limit=limit)
 
     async def update_schedule_status(self, schedule_id: str, status: ScheduleStatus) -> bool:
         result = await self._eval(
@@ -2000,17 +2034,16 @@ class RedisPersistence(_RedisBase):
         self, *, limit: int = 50, offset: int = 0, archived: bool | None = False
     ) -> Page:
         ids = list(await self.client.lrange(self.key("dlq", "all"), 0, -1))
-        records: list[DeadLetterRecord] = []
-        for dlq_id in ids:
-            mapping = await self.client.hgetall(self.key("dlq", dlq_id))
-            if not mapping:
-                continue
-            record = self._to_dead_letter(mapping)
-            if archived is not None and record.archived is not archived:
-                continue
-            records.append(record)
-        total = len(records)
-        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+        keys = [self.key("dlq", dlq_id) for dlq_id in ids]
+        summaries = await self._read_hashes(keys, ("id", "archived"))
+        keys = [
+            key
+            for key, summary in zip(keys, summaries, strict=True)
+            if summary and (archived is None or bool(_loads(summary.get("archived"))) is archived)
+        ]
+        page = await self._read_hashes(keys[offset : offset + limit])
+        records = [self._to_dead_letter(mapping) for mapping in page if mapping]
+        return Page(items=records, total=len(keys), offset=offset, limit=limit)
 
     async def get_dead_letter(self, dead_letter_id: str) -> DeadLetterRecord | None:
         mapping = await self.client.hgetall(self.key("dlq", dead_letter_id))
@@ -2224,19 +2257,19 @@ class RedisPersistence(_RedisBase):
             end = to_utc(until).timestamp()
         index_key = self.key("evt", "dead") if dead_letter else self.key("evt", "log")
         ids = list(await self.client.zrangebyscore(index_key, start, end))
-        records: list[EventRecord] = []
-        for event_id in ids:
-            mapping = await self.client.hgetall(self.key("evt", event_id))
-            if not mapping:
-                continue
-            record = self._to_event(mapping)
-            if event_type is not None and record.event_type != event_type:
-                continue
-            if dead_letter is not None and record.dead_letter is not dead_letter:
-                continue
-            records.append(record)
-        total = len(records)
-        return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
+        keys = [self.key("evt", event_id) for event_id in ids]
+        if event_type is not None or dead_letter is not None:
+            summaries = await self._read_hashes(keys, ("event_type", "dead_letter"))
+            keys = [
+                key
+                for key, summary in zip(keys, summaries, strict=True)
+                if summary
+                and (event_type is None or _loads(summary.get("event_type")) == event_type)
+                and (dead_letter is None or bool(_loads(summary.get("dead_letter"))) is dead_letter)
+            ]
+        page = await self._read_hashes(keys[offset : offset + limit])
+        records = [self._to_event(mapping) for mapping in page if mapping]
+        return Page(items=records, total=len(keys), offset=offset, limit=limit)
 
     async def mark_event_consumed(self, consumer: str, event_id: str) -> bool:
         added = await self.client.sadd(self.key("evt", event_id, "consumers"), consumer)
@@ -2445,8 +2478,24 @@ def _loads(raw: str | None) -> Any:
         return raw
 
 
+def _filter_fields(filter: InvocationFilter) -> list[str]:
+    """Hash fields that ``_matches_filter`` compares for *filter*."""
+    names = [
+        "task_name", "queue", "worker_id", "tenant",
+        "correlation_id", "schedule_id", "workflow_id", "tags",
+    ]
+    fields = [name for name in names if getattr(filter, name) not in (None, ())]
+    if filter.since is not None or filter.until is not None:
+        fields.append("created_at")
+    if fields or filter.status is not None or filter.statuses:
+        fields.append("status")  # also tells whether the record exists
+    return fields
+
+
 def _matches_filter(invocation: TaskInvocation, filter: InvocationFilter) -> bool:
     if filter.status is not None and invocation.status is not filter.status:
+        return False
+    if filter.statuses and invocation.status not in filter.statuses:
         return False
     if filter.task_name is not None and invocation.task_name != filter.task_name:
         return False
