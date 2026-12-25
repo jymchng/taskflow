@@ -225,6 +225,16 @@ class SchedulerConfig:
             target_latency=self.worker_target_latency,
         )
 
+    def executor_concurrency(self) -> int:
+        """Most tasks the worker may ever run at once.
+
+        Sizes the default executor: a smaller one would stop an adaptive
+        worker from growing past its starting concurrency.
+        """
+        if self.worker_adaptive_concurrency:
+            return max(self.worker_concurrency, self.worker_max_concurrency)
+        return self.worker_concurrency
+
 
 @dataclass(slots=True)
 class WorkerConfig:

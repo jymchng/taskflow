@@ -54,6 +54,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 - Web console: an open dialog no longer moves keyboard focus when the page
   behind it re-renders, for example on each poll of a running submission.
+- The built-in worker with `worker_adaptive_concurrency` can grow to
+  `worker_max_concurrency`; the default executor capped it at
+  `worker_concurrency`. An executor passed to `Scheduler` keeps its own limit.
 - CLI: `worker start` applies `[taskflow.worker]`, and every command that
   builds a scheduler applies `TASKFLOW_*` environment variables; both were
   ignored. Precedence is flag, environment, file, default. Concurrency above
