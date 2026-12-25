@@ -68,11 +68,23 @@ def _stores(backend: str, tmp_path: Any) -> dict[str, Any]:
     }
 
 
-@pytest.fixture(params=["memory", "sqlite", "redis", "postgres"])
+@pytest.fixture(
+    params=[
+        "memory",
+        "sqlite",
+        pytest.param("redis", marks=pytest.mark.redis),
+        pytest.param("postgres", marks=pytest.mark.postgres),
+    ]
+)
 async def scheduler(request: pytest.FixtureRequest, tmp_path: Any) -> AsyncIterator[Scheduler]:
+    """A worker but no engine, whose own recovery pass at startup would overlap
+    the passes that the tests make."""
     if request.param == "postgres":
         await reset_postgres(require_postgres())
-    built = Scheduler(config=fast_config(builtin_worker=False), **_stores(request.param, tmp_path))
+    built = Scheduler(
+        config=fast_config(builtin_worker=False, engine_enabled=False),
+        **_stores(request.param, tmp_path),
+    )
     async with Sandbox(scheduler=built) as sandbox:
         yield sandbox.scheduler
 
