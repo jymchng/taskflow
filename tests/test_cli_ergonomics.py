@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -232,3 +233,59 @@ def test_web_serve_invokes_uvicorn_factory(capsys, monkeypatch):
         "host": "0.0.0.0",
         "port": 9000,
     }
+
+
+@pytest.mark.parametrize("backend", ["redis", "postgres", "sqllite"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("backend", "health"),
+        ("config", "validate"),
+        ("task", "list"),
+        ("worker", "start"),
+        ("scheduler", "start"),
+    ],
+    ids=" ".join,
+)
+def test_unsupported_backend_is_rejected(tmp_path, capsys, monkeypatch, command, backend):
+    async def unexpected_start(self):
+        raise AssertionError("the scheduler must not start")
+
+    monkeypatch.setattr("taskflow.scheduler.scheduler.Scheduler.start", unexpected_start)
+    config = tmp_path / "taskflow.toml"
+    config.write_text(f'[taskflow]\nbackend = "{backend}"\n', encoding="utf-8")
+    code, out, err = _run(capsys, "--config", str(config), *command)
+    assert code == 1
+    assert out == ""
+    assert err.startswith(f"error: unsupported backend '{backend}'")
+    assert "memory, sqlite" in err
+    assert "hint:" in err
+
+
+def test_doctor_reports_unsupported_backend(tmp_path, capsys):
+    config = tmp_path / "taskflow.toml"
+    config.write_text('[taskflow]\nbackend = "redis"\n', encoding="utf-8")
+    code, out, _ = _run(capsys, "--config", str(config), "doctor", "--json")
+    assert code == 1
+    check = json.loads(out)["checks"]["config"]
+    assert check["status"] == "fail"
+    assert "unsupported backend 'redis'" in check["detail"]
+
+
+@pytest.mark.parametrize("content", ["", 'backend = "memory"\n'])
+def test_memory_backend_config_is_accepted(tmp_path, capsys, content):
+    config = tmp_path / "taskflow.toml"
+    config.write_text(f"[taskflow]\n{content}", encoding="utf-8")
+    code, out, _ = _run(capsys, "--config", str(config), "config", "validate", "--json")
+    assert code == 0
+    assert json.loads(out) == {"valid": True}
+
+
+@pytest.mark.parametrize(
+    "path", ["deploy/compose/taskflow.toml", "examples/distributed/taskflow.toml"]
+)
+def test_shipped_configs_are_accepted(capsys, path):
+    config = Path(__file__).resolve().parents[1] / path
+    code, out, _ = _run(capsys, "--config", str(config), "doctor", "--json")
+    assert code == 0
+    assert json.loads(out)["checks"]["config"]["status"] == "ok"

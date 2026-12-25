@@ -192,6 +192,29 @@ scheduler = Scheduler(
 )
 ```
 
+```python
+# worker.py, run as its own process(es)
+import asyncio
+
+from taskflow import Worker
+
+
+async def main() -> None:
+    scheduler.register_module("myapp.tasks")
+    await scheduler.start()
+    try:
+        await Worker(scheduler=scheduler, queues=("default", "reports")).run()
+    finally:
+        await scheduler.stop()
+
+
+asyncio.run(main())
+```
+
+Pass `config=SchedulerConfig(builtin_worker=False)` to the application's and
+the worker's `Scheduler` so only `Worker` executes tasks. With SQLite, the CLI
+runs the worker for you:
+
 ```bash
 taskflow --config taskflow.toml worker start --app myapp.tasks --queues default,reports
 ```

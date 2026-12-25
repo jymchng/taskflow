@@ -22,7 +22,7 @@ taskflow --config taskflow.toml worker start \
 
 ```toml
 [taskflow]
-backend = "sqlite"           # or redis / postgres (see docs/backends/)
+backend = "sqlite"           # the CLI supports memory (default) and sqlite
 sqlite_path = "app.sqlite3"
 
 [taskflow.worker]
