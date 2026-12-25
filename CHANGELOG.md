@@ -43,6 +43,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Redis: a client dying at any point while requeueing a message or relaying the
+  outbox no longer loses it. Outbox records are now always leased (30 seconds by
+  default), so records left by a failed relay, also by earlier versions, are
+  relayed again. `reject()` from an owner whose lease was taken over is refused.
 - Redis persistence: paused, disabled, completed or leased schedules no longer
   starve due ones. The due set now holds active schedules only and each claim
   call examines a bounded number of entries; sets filled by earlier versions

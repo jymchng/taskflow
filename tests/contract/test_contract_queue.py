@@ -279,17 +279,19 @@ async def test_redis_requeue_paths_record_the_priority(queue, monkeypatch):
     async def no_scan(*args, **kwargs):
         raise AssertionError("unexpected SCAN")
 
+    crashed = type(queue)(client=queue.client, prefix=queue._prefix)
+    assert await crashed.dequeue(queues=["q"], timeout=0) is None
     assert await queue.dequeue(queues=["q"], timeout=0) is None
     monkeypatch.setattr(queue.client, "scan", no_scan)
     index_key = queue.key("q", "q", "priorities")
 
-    async def forget_then_claim(lease_seconds: float = 30.0):
-        claimed = await queue.dequeue(queues=["q"], timeout=2.0, lease_seconds=lease_seconds)
+    async def forget_then_claim(owner=queue, lease_seconds: float = 30.0):
+        claimed = await owner.dequeue(queues=["q"], timeout=2.0, lease_seconds=lease_seconds)
         assert claimed is not None and claimed.message.priority == 10**15
         await queue.client.delete(index_key)
 
     await queue.enqueue(make_message("m", priority=10**15, delay=0.2))
-    await forget_then_claim(lease_seconds=0.1)  # promoted from the delayed set
+    await forget_then_claim(crashed, lease_seconds=0.1)  # promoted from the delayed set
     await asyncio.sleep(0.2)
     assert await queue.recover_expired() == 1
     await forget_then_claim()
