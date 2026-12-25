@@ -140,9 +140,12 @@ across containers on one host, not across hosts, and SQLite allows one writer
 at a time. `--profile backends` also starts Redis and PostgreSQL for your own
 application code; the services above do not use them.
 
-Create schedules from a check-first step like `examples/distributed/schedules.py`,
-not with `@schedule()`: with a persistent store, the decorator adds another copy
-of the schedule on every scheduler start, and each copy fires.
+For schedules without task arguments, `@schedule()` on the task is enough: the
+scheduler stores each one once, however often it starts. The demo task takes an
+argument, which the decorator cannot pass, so the check-first step in
+`examples/distributed/schedules.py` creates its schedule. If the database was
+used by a version that added a copy on every start, see [Copies left by earlier
+versions](../guides/scheduling.md#copies-left-by-earlier-versions).
 
 ## Environment variables
 

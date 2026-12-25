@@ -53,9 +53,9 @@ spec:
       securityContext:
         fsGroup: 10001   # lets the image's non-root user write to /data
       initContainers:
-        # Creates schedules that do not exist yet; see
-        # examples/distributed/schedules.py. Do not use @schedule() here: it
-        # adds another copy to the database on every scheduler start.
+        # Creates schedules that pass task arguments and do not exist yet; see
+        # examples/distributed/schedules.py. Remove it if @schedule() on your
+        # tasks is enough.
         - name: schedules
           image: registry.example.com/myapp:latest
           command: ["python", "-m", "myapp.schedules", "/data/taskflow.sqlite3"]

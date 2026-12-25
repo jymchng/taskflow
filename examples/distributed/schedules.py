@@ -2,10 +2,10 @@
 
     python -m examples.distributed.schedules /data/taskflow.sqlite3
 
-A database keeps its schedules across restarts, while a ``@schedule()``
-decorator adds another copy on every scheduler start. With a persistent store,
-create schedules from a step like this one, which checks first. Run one copy
-of it at a time: the check and the creation are separate steps.
+``@schedule()`` on a task is simpler and stores its schedule once, but cannot
+pass task arguments, and this task needs one. The database keeps the schedule
+across restarts, so this step checks first. Run one copy of it at a time: the
+check and the creation are separate steps.
 """
 
 import asyncio
