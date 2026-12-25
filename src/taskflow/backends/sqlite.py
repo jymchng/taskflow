@@ -973,8 +973,9 @@ class SQLitePersistence:
                     f"INSERT OR REPLACE INTO invocations ({columns}) VALUES ({marks})",
                     dict(row),
                 )
+                # Any entry still present has expired (checked above): replace it.
                 conn.execute(
-                    "INSERT INTO idempotency (key, invocation_id, expires_at) VALUES (?, ?, ?)",
+                    "INSERT OR REPLACE INTO idempotency (key, invocation_id, expires_at) VALUES (?, ?, ?)",
                     (key, invocation.id, to_utc(expires_at).timestamp()),
                 )
                 return None

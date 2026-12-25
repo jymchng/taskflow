@@ -54,6 +54,10 @@ versions follow [Semantic Versioning](https://semver.org).
   window on one task no longer erases the history of others, and cleanup keeps
   events that are still inside a window longer than an hour. SQLite databases
   migrate to schema version 3 on connect (additive).
+- Reusing an idempotency key after it expired, but before cleanup removed it, no
+  longer raises `IntegrityError` on SQLite or silently stops deduplicating on
+  PostgreSQL. On Redis the key and its invocation record are now written
+  together, so concurrent callers cannot both be treated as the first one.
 
 ### Performance
 

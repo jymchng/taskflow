@@ -124,6 +124,19 @@ local n = redis.call('ZREM', KEYS[1], ARGV[1])
 return n
 """
 
+# Reserves an idempotency key together with its invocation record, so a reserved
+# key always leads to a readable record. Returns the existing invocation id, or
+# nil when this call took the key.
+_LUA_RESERVE_IDEMPOTENT = """
+local existing = redis.call('GET', KEYS[1])
+if existing and redis.call('EXISTS', KEYS[2] .. ':' .. existing) == 1 then return existing end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
+redis.call('SADD', KEYS[4], ARGV[1])
+redis.call('HSET', KEYS[2] .. ':' .. ARGV[1], unpack(ARGV, 4))
+return nil
+"""
+
 _LUA_CAS = """
 local key = KEYS[1]
 local idx_prefix = KEYS[2]
@@ -667,13 +680,9 @@ class RedisPersistence(_RedisBase):
         return json.loads(raw)
 
     # -- invocations --------------------------------------------------------
-    async def save_invocation(
-        self, invocation: TaskInvocation, *, dispatch: TaskMessage | None = None
-    ) -> None:
-        from taskflow.dispatcher.dispatcher import message_to_json
-
-        key = self._inv_key(invocation.id)
-        mapping = {
+    @staticmethod
+    def _invocation_mapping(invocation: TaskInvocation) -> dict[str, Any]:
+        return {
             "id": invocation.id,
             "task_name": invocation.task_name,
             "args": list(invocation.args),
@@ -704,6 +713,14 @@ class RedisPersistence(_RedisBase):
             "last_error": invocation.last_error,
             "result_id": invocation.result_id,
         }
+
+    async def save_invocation(
+        self, invocation: TaskInvocation, *, dispatch: TaskMessage | None = None
+    ) -> None:
+        from taskflow.dispatcher.dispatcher import message_to_json
+
+        key = self._inv_key(invocation.id)
+        mapping = self._invocation_mapping(invocation)
         created = mapping["created_at"]
         pipe = self.client.pipeline(transaction=True)
         pipe.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
@@ -851,14 +868,23 @@ class RedisPersistence(_RedisBase):
         self, invocation: TaskInvocation, *, key: str, expires_at: datetime
     ) -> TaskInvocation | None:
         ttl_ms = max(1000, int((to_utc(expires_at) - utcnow()).total_seconds() * 1000))
-        created = await self.client.set(self.key("idem", key), invocation.id, nx=True, px=ttl_ms)
-        if not created:
-            existing_id = await self.client.get(self.key("idem", key))
-            if existing_id:
-                return await self.get_invocation(existing_id)
-            return None
-        await self.save_invocation(invocation)
-        return None
+        mapping = self._invocation_mapping(invocation)
+        fields = [
+            part for k, v in mapping.items() for part in (k, json.dumps(v, default=str))
+        ]
+        existing_id = await self._eval(
+            _LUA_RESERVE_IDEMPOTENT,
+            4,
+            self.key("idem", key),
+            self.key("inv"),
+            self.key("idx", "inv", "created"),
+            self.key("idx", "inv", "status", invocation.status.value),
+            invocation.id,
+            ttl_ms,
+            mapping["created_at"],
+            *fields,
+        )
+        return await self.get_invocation(existing_id) if existing_id else None
 
     async def get_idempotent_invocation(self, key: str) -> TaskInvocation | None:
         existing_id = await self.client.get(self.key("idem", key))
