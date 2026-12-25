@@ -2278,7 +2278,7 @@ def _row_to_schedule(row: sqlite3.Row, serializer: JSONSerializer) -> ScheduleRe
         max_runs=row["max_runs"],
         start_at=from_epoch(row["start_at"]) if row["start_at"] else None,
         end_at=from_epoch(row["end_at"]) if row["end_at"] else None,
-        next_run_at=from_epoch(row["next_run_at"]) if row["next_run_at"] else None,
+        next_run_at=from_epoch(row["next_run_at"]) if row["next_run_at"] is not None else None,
         last_run_at=from_epoch(row["last_run_at"]) if row["last_run_at"] else None,
         run_count=int(row["run_count"]),
         locked_by=row["locked_by"],
