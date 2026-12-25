@@ -63,11 +63,16 @@ services.
 # Development: releasing
 
 1. `main` is green: `ruff`, `mypy`, `pytest`.
-2. Bump version in `src/taskflow/__init__.py` (semver), update CHANGELOG.
+2. Bump the version in `src/taskflow/_version.py` and `pyproject.toml` (semver),
+   regenerate `web/openapi.json`, update CHANGELOG, and name the new tag in the
+   install commands of README.md, docs/installation.md and `scripts/install.sh`.
 3. `python -m build` → verify sdist/wheel; `twine check dist/*`.
 4. Tag `vX.Y.Z`, draft GitHub release with CHANGELOG notes.
-5. Attach `dist/*` to the GitHub release (the name `taskflow` on PyPI belongs to
-   another project); confirm `scripts/install.sh --version X.Y.Z` in a clean
+5. Attach `dist/*` to the GitHub release. On PyPI the project is `aiotaskflow`;
+   nothing is uploaded there yet. After the first upload, check
+   `pip install aiotaskflow` in a clean environment, then make it the documented
+   way to install in README.md, docs/installation.md, docs/getting_started.md and
+   docs/upgrading.md. Confirm `scripts/install.sh --version X.Y.Z` in a clean
    environment and run the examples.
 6. Regenerate docs if API changed; update `docs/api/index.md`.
 

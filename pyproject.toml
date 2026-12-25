@@ -3,7 +3,9 @@ requires = ["setuptools>=69"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "taskflow"
+# "taskflow" on PyPI is OpenStack's library. Only this name differs: the import
+# package and the command are "taskflow".
+name = "aiotaskflow"
 version = "0.4.0"
 description = "Backend-agnostic, async-first Python task scheduling and execution framework."
 readme = "README.md"
@@ -78,9 +80,9 @@ dev = [
 taskflow = "taskflow.cli.main:main"
 
 [project.urls]
-Homepage = "https://github.com/taskflow/taskflow"
-Documentation = "https://github.com/taskflow/taskflow/tree/main/docs"
-Changelog = "https://github.com/taskflow/taskflow/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/jymchng/taskflow"
+Documentation = "https://github.com/jymchng/taskflow/tree/main/docs"
+Changelog = "https://github.com/jymchng/taskflow/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]

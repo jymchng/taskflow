@@ -39,7 +39,7 @@ With the default prefix (`~/.local`):
 | --- | --- |
 | `uv` (only if it was missing) | `~/.local/bin/uv` |
 | uv-managed Python 3.12 (only if no usable Python) | `~/.local/share/uv/python/` |
-| taskflow tool environment | `~/.local/share/uv/tools/taskflow/` |
+| taskflow tool environment | `~/.local/share/uv/tools/aiotaskflow/` |
 | `taskflow` executable | `~/.local/bin/taskflow` |
 
 With `--no-uv` and no `uv`, the environment is a virtualenv in
@@ -47,12 +47,13 @@ With `--no-uv` and no `uv`, the environment is a virtualenv in
 
 The installer is idempotent: re-running it reuses or upgrades the existing
 tool instead of creating duplicates. It replaces a broken virtualenv only if it
-made that one itself; otherwise it stops and names the directory.
+made that one itself; otherwise it stops and names the directory. An install by
+0.3.0 or earlier, which had the package name `taskflow`, is replaced.
 
 ## Options
 
 ```
---version <ver>     install this release from GitHub, e.g. 0.3.0
+--version <ver>     install this release from GitHub, e.g. 0.4.0
 --from-source <p>   install from this checkout (default: the one install.sh is in)
 --prefix <dir>      install prefix (default: ~/.local)
 --system            opt in to a system-wide install using sudo/root
@@ -65,7 +66,7 @@ Examples:
 
 ```bash
 ./scripts/install.sh                          # the checkout the script is in
-./scripts/install.sh --version 0.3.0          # a pinned release
+./scripts/install.sh --version 0.4.0          # a pinned release
 ./scripts/install.sh --from-source ../other   # another checkout, built as a wheel
 ./scripts/install.sh --prefix "$HOME/.taskflow"  # everything under a custom prefix
 ./scripts/install.sh --dry-run                # print the plan, change nothing
@@ -109,13 +110,13 @@ For the default uv-based install:
 
 ```bash
 UV_TOOL_DIR="$HOME/.local/share/uv/tools" UV_TOOL_BIN_DIR="$HOME/.local/bin" \
-  uv tool uninstall taskflow
+  uv tool uninstall aiotaskflow
 ```
 
 or simply remove the two paths:
 
 ```bash
-rm -rf "$HOME/.local/share/uv/tools/taskflow" "$HOME/.local/bin/taskflow"
+rm -rf "$HOME/.local/share/uv/tools/aiotaskflow" "$HOME/.local/bin/taskflow"
 ```
 
 After a `--system` install, run these as root with `/usr/local` (or your prefix)
@@ -129,9 +130,15 @@ remove the dedicated virtual environment instead:
 rm -rf "$HOME/.local/share/taskflow" "$HOME/.local/bin/taskflow"
 ```
 
+A release before 0.4.0 has the package name `taskflow`; use that in place of
+`aiotaskflow`.
+
 The installer prints the exact uninstall command for the method it used.
 
 ## pip / uv
+
+The package is named `aiotaskflow`. The import, the command, the environment
+variables and the repository keep the name `taskflow`.
 
 If you already have Python 3.12+:
 
@@ -144,16 +151,20 @@ pip install -e ".[all]"              # every runtime integration
 Without a checkout, install a release by its tag:
 
 ```bash
-pip install "taskflow[redis] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"
+pip install "aiotaskflow[redis] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.4.0.tar.gz"
 ```
 
-The web console, remote submission and notifications came after 0.3.0, so they
-need a checkout.
+`aiotaskflow` is not on PyPI yet, so `pip install aiotaskflow` finds nothing in a
+new environment. Once it is installed, `pip install "aiotaskflow[redis]"`, as the
+CLI's hints suggest, adds the packages of that extra.
 
-> **Do not run `pip install taskflow` in a new environment.** That name on PyPI
-> is OpenStack's unrelated TaskFlow library. Once this project is installed,
-> `pip install "taskflow[redis]"`, as the CLI's hints suggest, adds the extra to
-> it and does not replace it.
+> **Do not install OpenStack's TaskFlow in the same environment.** It is the
+> package `taskflow` on PyPI, and both provide `import taskflow`. pip does not
+> notice the conflict: the files of one replace those of the other, and
+> uninstalling either breaks both. Keep them in separate virtual environments.
+
+Releases before 0.4.0 were named `taskflow` too. Uninstall one before you install
+`aiotaskflow`; see [upgrading.md](upgrading.md#during).
 
 See [getting_started.md](getting_started.md) for the first task and [pyproject.toml](../pyproject.toml) for the full extras list.
 

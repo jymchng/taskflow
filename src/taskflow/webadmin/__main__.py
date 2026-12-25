@@ -20,7 +20,7 @@ def main() -> None:
         import uvicorn
     except ImportError as exc:  # pragma: no cover - depends on installed extras
         raise SystemExit(
-            "uvicorn is not installed; install the web extra: pip install 'taskflow[web]'"
+            "uvicorn is not installed; install the web extra: pip install 'aiotaskflow[web]'"
         ) from exc
     settings = Settings.from_env()
     app = create_app(settings)

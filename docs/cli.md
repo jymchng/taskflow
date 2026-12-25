@@ -75,15 +75,15 @@ Every command group requires an action (`taskflow task --help` lists them).
 | --- | --- | --- |
 | Python >= 3.12 | hard failure | Upgrade the interpreter. |
 | taskflow version | information | — |
-| `croniter` | optional | `pip install 'taskflow[cron]'` |
-| `redis` | optional | `pip install 'taskflow[redis]'` |
-| `psycopg` | optional | `pip install 'taskflow[postgres]'` |
-| `pydantic` | optional | `pip install 'taskflow[pydantic]'` |
-| `yaml` (PyYAML) | optional | `pip install 'taskflow[yaml]'` |
-| `prometheus_client` | optional | `pip install 'taskflow[metrics]'` |
-| `opentelemetry` | optional | `pip install 'taskflow[tracing]'` |
-| `fastapi` | optional | `pip install 'taskflow[web]'` |
-| `uvicorn` | optional | `pip install 'taskflow[web]'` |
+| `croniter` | optional | `pip install 'aiotaskflow[cron]'` |
+| `redis` | optional | `pip install 'aiotaskflow[redis]'` |
+| `psycopg` | optional | `pip install 'aiotaskflow[postgres]'` |
+| `pydantic` | optional | `pip install 'aiotaskflow[pydantic]'` |
+| `yaml` (PyYAML) | optional | `pip install 'aiotaskflow[yaml]'` |
+| `prometheus_client` | optional | `pip install 'aiotaskflow[metrics]'` |
+| `opentelemetry` | optional | `pip install 'aiotaskflow[tracing]'` |
+| `fastapi` | optional | `pip install 'aiotaskflow[web]'` |
+| `uvicorn` | optional | `pip install 'aiotaskflow[web]'` |
 | Config file (when `--config` is given) and `TASKFLOW_*` variables | hard failure | Fix the file or variable, then `taskflow --config PATH config show`. |
 
 Missing optional integrations never fail the command; the summary lists them.

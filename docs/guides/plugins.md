@@ -28,11 +28,14 @@ build-backend = "hatchling.build"
 [project]
 name = "my-taskflow-plugin"
 version = "1.0.0"
-dependencies = ["taskflow>=0.2"]
+dependencies = ["aiotaskflow>=0.4"]
 
 [project.entry-points."taskflow.plugins"]
 my-plugin = "my_taskflow_plugin"
 ```
+
+The package on PyPI is named `aiotaskflow`; a dependency on `taskflow` would
+install OpenStack's library over it. The entry-point group stays `taskflow.plugins`.
 
 Install it (`pip install -e .`) and taskflow can discover it. The entry-point
 name (`my-plugin`) is the identity used by `load_extension()`, and the value is

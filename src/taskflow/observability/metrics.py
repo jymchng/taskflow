@@ -80,7 +80,7 @@ class InMemoryMetricsCollector:
 
 
 class PrometheusCollector:
-    """Optional Prometheus adapter (requires ``taskflow[metrics]``).
+    """Optional Prometheus adapter (requires ``aiotaskflow[metrics]``).
 
     Counters and histograms are created lazily from observed names. Use
     :meth:`serve` to start the exposition HTTP server (runs an explicit,
@@ -92,7 +92,7 @@ class PrometheusCollector:
             from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
         except ImportError as exc:
             raise ImportError(
-                "PrometheusCollector requires prometheus-client: pip install taskflow[metrics]"
+                "PrometheusCollector requires prometheus-client: pip install aiotaskflow[metrics]"
             ) from exc
         self._registry = CollectorRegistry()
         self._counter_cls = Counter

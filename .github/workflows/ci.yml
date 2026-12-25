@@ -101,7 +101,7 @@ jobs:
       - name: Smoke install (zero-dependency core)
         run: |
           uv venv /tmp/smoke
-          uv pip install --python /tmp/smoke/bin/python dist/taskflow-*.whl
+          uv pip install --python /tmp/smoke/bin/python dist/aiotaskflow-*.whl
           /tmp/smoke/bin/python -c "import taskflow; print(taskflow.__version__)"
 
   web:

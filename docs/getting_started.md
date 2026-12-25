@@ -3,8 +3,8 @@
 ## Requirements
 
 - Python 3.12–3.15
-- Optional: Redis 6+ (`taskflow[redis]`), PostgreSQL 14+ (`taskflow[postgres]`),
-  FastAPI + uvicorn for the web console (`taskflow[web]`)
+- Optional: Redis 6+ (`aiotaskflow[redis]`), PostgreSQL 14+ (`aiotaskflow[postgres]`),
+  FastAPI + uvicorn for the web console (`aiotaskflow[web]`)
 
 ## Install
 
@@ -15,8 +15,9 @@ pip install -e ".[web]"              # web console / remote submission API
 pip install -e ".[dev]"              # tests, linting, type checking
 ```
 
-These commands need a checkout. `taskflow` on PyPI is an unrelated project; see
-[installation.md](installation.md#pip--uv) to install a release with pip. The full extras list (`cron`, `redis`,
+These commands need a checkout; see [installation.md](installation.md#pip--uv) to
+install a release with pip. The package is named `aiotaskflow`, because `taskflow`
+on PyPI is an unrelated project. The full extras list (`cron`, `redis`,
 `postgres`, `sqlite`, `yaml`, `pydantic`, `metrics`, `tracing`, `web`, `all`,
 `dev`) is in [pyproject.toml](../pyproject.toml).
 

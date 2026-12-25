@@ -311,7 +311,7 @@ def load_config_file(path: str | Path) -> dict[str, Any]:
                 import yaml
             except ImportError as exc:
                 raise ConfigurationError(
-                    "YAML configuration requires the optional PyYAML dependency (taskflow[yaml])"
+                    "YAML configuration requires the optional PyYAML dependency (aiotaskflow[yaml])"
                 ) from exc
             raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             data = raw.get("taskflow", raw)

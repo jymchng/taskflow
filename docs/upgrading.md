@@ -1,8 +1,8 @@
 # Upgrading from 0.3.0 to 0.4.0
 
-The short version: stop **every** 0.3.0 process, back up the store, start 0.4.0
-without editing your `@schedule()` declarations. Do not run the two versions side
-by side.
+The short version: stop **every** 0.3.0 process, back up the store, uninstall the
+package `taskflow`, install `aiotaskflow`, and start 0.4.0 without editing your
+`@schedule()` declarations. Do not run the two versions side by side.
 
 <!-- TODO(#389): replace the interim test results in this file with the final
 report: Redis mixed run, going back to 0.3.0, PostgreSQL unfinished work. -->
@@ -57,7 +57,21 @@ stores were not tested. Try the upgrade on a copy of yours first.
    - SQLite: copy the database file together with its `-wal` and `-shm` files.
    - Redis: take a snapshot (`BGSAVE`, or your provider's backup).
    - PostgreSQL: `pg_dump`.
-3. Install 0.4.0 everywhere.
+3. Install 0.4.0 everywhere. The package is now named `aiotaskflow`; `import
+   taskflow` and the `taskflow` command keep their names. **Uninstall the old
+   package first**:
+
+   ```bash
+   pip uninstall taskflow
+   pip install "aiotaskflow @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.4.0.tar.gz"
+   ```
+
+   pip treats them as two packages that own the same files and does not warn. If
+   you installed the new one first, uninstalling `taskflow` deletes its files:
+   repair that with `pip install --force-reinstall --no-deps` and the same
+   requirement. Change `taskflow` to `aiotaskflow` in requirements files, lock files
+   and the dependencies of your plugins too, or pip fetches OpenStack's unrelated
+   library of that name.
 4. Start **one** scheduler. It updates the store when it connects:
    - SQLite: schema version 2 becomes 4. This adds a column and an index and
      rewrites no rows.
@@ -197,6 +211,7 @@ Everything else is optional; without it the backend keeps the gaps of 0.3.0:
 | persistence | `compare_and_save_schedule()` | overwriting a concurrent schedule change |
 | persistence | `iter_workflows()` | events missing some suspended workflows |
 | queue | `fenced_claims` and `claim=` | a stale worker acknowledging a message it lost |
+| coordination | `limit_hint` in `record_and_count()` | waiting tasks using up a sliding-window limit |
 
 Declare a capability only if the backend does the whole of it atomically. See
 [custom backends](development/custom_backend.md) for the contracts and the test
@@ -225,6 +240,8 @@ The web console, remote submission, notifications, the installer, the Docker ima
 in the repository root and adaptive concurrency are new in 0.4.0. If you used them
 from a development version:
 
+- The package name changes for you too: `pip uninstall taskflow`, then install the
+  checkout again. `scripts/install.sh` does this itself.
 - With several schedulers on SQLite or PostgreSQL, stop all processes for this
   upgrade too.
 - PostgreSQL: the [conversion](#postgresql) applies to you.

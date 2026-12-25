@@ -8,7 +8,7 @@
 #
 # Examples:
 #   scripts/install.sh                          # the checkout this script is in
-#   scripts/install.sh --version 0.3.0          # a pinned release
+#   scripts/install.sh --version 0.4.0          # a pinned release
 #   scripts/install.sh --from-source ../other    # another checkout (wheel build)
 #   scripts/install.sh --prefix /opt/taskflow    # custom prefix
 #   scripts/install.sh --system                 # opt in to sudo/system install
@@ -21,9 +21,11 @@
 set -euo pipefail
 
 PROG="install.sh"
-PACKAGE="taskflow"
-# The name "taskflow" on PyPI belongs to an unrelated OpenStack library, so
-# releases are installed from this repository's tags instead.
+# The package name; the command is always "taskflow". Up to 0.3.0 the package had
+# that name too, which on PyPI belongs to an unrelated OpenStack library.
+PACKAGE="aiotaskflow"
+OTHER_PACKAGE="taskflow"
+# Releases are installed from this repository's tags, not from PyPI.
 REPO_URL="https://github.com/jymchng/taskflow"
 MIN_PY_MAJOR=3
 MIN_PY_MINOR=12
@@ -77,7 +79,7 @@ Usage:
   ${PROG} [options]
 
 Options:
-  --version <ver>     install this release from GitHub, e.g. 0.3.0
+  --version <ver>     install this release from GitHub, e.g. 0.4.0
   --from-source <p>   install from this checkout (default: the one ${PROG} is in)
   --prefix <dir>      install prefix (default: ~/.local)
   --system            opt in to a system-wide install using sudo/root
@@ -92,7 +94,7 @@ taskflow as an isolated uv tool under <prefix>.
 
 Examples:
   ${PROG}
-  ${PROG} --version 0.3.0
+  ${PROG} --version 0.4.0
   ${PROG} --from-source .
   ${PROG} --prefix "\$HOME/.taskflow"
   ${PROG} --system --prefix /usr/local
@@ -177,6 +179,21 @@ if [ -z "$TASKFLOW_VERSION" ] && [ -z "$FROM_SOURCE" ]; then
     else
         die "nothing to install: ${PROG} is not in a taskflow checkout. Pass --version <ver> for a release or --from-source <path> for a checkout."
     fi
+fi
+
+uses_old_name() {
+    if [ -n "$FROM_SOURCE" ]; then
+        grep -qs '^name = "taskflow"' "$FROM_SOURCE/pyproject.toml"
+    else
+        case "${TASKFLOW_VERSION#v}" in
+            0.[0-3] | 0.[0-3].*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+if uses_old_name; then
+    PACKAGE="taskflow"
+    OTHER_PACKAGE="aiotaskflow"
 fi
 
 if [ -n "$FROM_SOURCE" ]; then
@@ -521,6 +538,11 @@ install_with_uv() {
     if ! run "$UV_BIN" "${args[@]}"; then
         die "uv could not install taskflow. See the error above; common causes are no network access or a version that does not exist."
     fi
+    if [ -e "$UV_TOOL_DIR/$OTHER_PACKAGE/uv-receipt.toml" ]; then
+        # Not "uv tool uninstall": that would remove the new command as well.
+        log "    Removing the earlier install under the package name $OTHER_PACKAGE"
+        run rm -rf "${UV_TOOL_DIR:?}/$OTHER_PACKAGE"
+    fi
     make_public "$UV_TOOL_DIR/$PACKAGE"
     INSTALL_METHOD="uv"
 }
@@ -558,6 +580,11 @@ install_with_pip() {
         else
             die "$venv exists but is not a working virtualenv, and this installer cannot tell that it made it. Remove it if you do not need it, then rerun."
         fi
+    fi
+    if "$venv/bin/python" -m pip show "$OTHER_PACKAGE" >/dev/null 2>&1; then
+        # Both packages own the same files, so the other one has to go first.
+        log "    Removing the earlier install under the package name $OTHER_PACKAGE"
+        run "$venv/bin/python" -m pip uninstall --yes "$OTHER_PACKAGE"
     fi
     if ! run "$venv/bin/python" -m pip install --upgrade "$spec"; then
         die "pip could not install taskflow. See the error above."
