@@ -134,6 +134,16 @@ can start the task immediately. Async code that suppresses cancellation for
 longer, and thread or process code (which cannot be terminated), may still be
 running when the task starts elsewhere.
 
+An attempt that has already ended is not cancelled at `drain_grace`: the worker
+gives it up to 5 more seconds to store its result and acknowledge the message.
+If the stores take longer than that, the outcome is the same as after a crash at
+that point.
+
+`Worker.stop()` returns only once the worker has stopped claiming. It waits for
+the poll in progress (`poll_timeout`) and returns a message that this poll still
+claims. A poll that lasts more than 5 seconds after draining is cancelled; a
+message it claims at that moment becomes available again when its lease expires.
+
 `Scheduler.stop(grace=...)` gives attempts that are still running the same
 `grace` plus 5 seconds, then closes the backends without them. It does not wait
 again for an attempt that the worker has already given up.
@@ -214,6 +224,8 @@ A run that fails again after a manual retry gets another one. Two exceptions:
   The same holds for a one-off run (`schedule_once`) cancelled as it fires.
   Workers of earlier versions, and backends without the `transition_effects`
   capability, can still undo a cancel at that moment.
+- Claimed, for example waiting for a concurrency slot: CAS to `CANCELLED` too,
+  from any process. The worker then cannot start the task and acks its message.
 - Running: cooperative, and only in the process that runs the attempt. Its
   executor cancels the asyncio task (async kinds) or signals the context
   (thread/process kinds). `cancel()` returns `True` once the attempt was asked
@@ -287,6 +299,10 @@ so duplicates remain possible until every scheduler and worker is upgraded.
 
 ## What is NOT guaranteed
 
+- **Records are not kept forever if `retention_days` is set.** Finished tasks are
+  then deleted for good. The state is checked in the same atomic operation that
+  deletes, so a task retried meanwhile stays, and unfinished work is never deleted.
+  See [Deleting finished tasks](../guides/reliability.md#deleting-finished-tasks).
 - Exactly-once execution (see above).
 - Durable workflow execution across scheduler crashes — workflow state is
   persisted and a crash mid-advance is recovered (see above), but

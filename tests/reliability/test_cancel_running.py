@@ -74,6 +74,35 @@ async def test_only_the_process_that_runs_the_task_can_cancel_it(tmp_path):
         assert await second.wait(timeout=20) is TaskState.CANCELLED
 
 
+async def test_a_task_waiting_for_a_slot_is_cancelled_from_any_process(tmp_path):
+    starts, started, release = [], asyncio.Event(), asyncio.Event()
+
+    @task(name="cancel.waits", max_concurrency=1)
+    async def body(name: str) -> None:
+        starts.append(name)
+        started.set()
+        await release.wait()
+
+    path = tmp_path / "shared.sqlite3"
+    async with process(path, body) as owner, process(path, body) as other, running_worker(owner):
+        first = await other.enqueue(body, "first")
+        await asyncio.wait_for(started.wait(), 20)
+        second = await other.enqueue(body, "second")
+        async with asyncio.timeout(20):
+            while await second.status() is not TaskState.CLAIMED:
+                await asyncio.sleep(0.02)
+        cancelled = await second.cancel()
+        release.set()
+        assert await first.wait(timeout=20) is TaskState.SUCCEEDED
+        async with asyncio.timeout(20):  # well before its lease of 30 seconds ends
+            while (await other.queue.stats("default")).depth:
+                await asyncio.sleep(0.02)
+        assert (cancelled, await second.status()) == (True, TaskState.CANCELLED)
+        assert starts == ["first"]
+        history = await other.persistence.get_execution_history(second.id)
+        assert [attempt.status for attempt in history.items] == [ExecutionStatus.FAILED]
+
+
 async def test_an_attempt_that_is_finishing_is_not_cancelled(tmp_path):
     finishing, release = asyncio.Event(), asyncio.Event()
 

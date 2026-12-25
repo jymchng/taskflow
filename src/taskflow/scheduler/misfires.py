@@ -51,6 +51,8 @@ class MisfireDecision:
     fire_times: list[datetime] = field(default_factory=list)
     next_after: datetime | None = None
     skipped_count: int = 0
+    # Why ``next_after`` could not be computed; the fires are owed all the same.
+    error: Exception | None = None
 
 
 class TriggerLike(Protocol):
@@ -97,9 +99,13 @@ def resolve_misfires(
         due = trigger.fires_between(since, until, anchor=anchor, max_count=catchup_limit)
         total = trigger.count_between(since, until, anchor=anchor)
     else:
-        due, total = _scan_due(
+        due, total, failed = _scan_due(
             trigger, scan_from, until, anchor, limit=catchup_limit, last_fire=effective_last_run
         )
+        if failed and not due and owed is None and first_due is not None:
+            persisted = to_utc(first_due)
+            if persisted <= until and (effective_last_run is None or persisted > effective_last_run):
+                due, total = [persisted], 1
     if owed is not None:
         later = [fire for fire in due if to_utc(fire) - owed >= _SAME_FIRE]
         total -= len(due) - len(later)
@@ -108,16 +114,24 @@ def resolve_misfires(
             total += 1
         due = later[-catchup_limit:]
 
-    next_future = trigger.next_fire_time(
-        after=now, anchor=anchor, last_fire=effective_last_run
-    )
+    error: Exception | None = None
+    next_future = None
+    try:
+        next_future = trigger.next_fire_time(
+            after=now, anchor=anchor, last_fire=effective_last_run
+        )
+    except Exception as exc:  # must not lose the due fires
+        error = exc
 
     if not due:
-        return MisfireDecision(fire_times=[], next_after=next_future)
+        return MisfireDecision(fire_times=[], next_after=next_future, error=error)
 
     if catch_up:
         return MisfireDecision(
-            fire_times=due, next_after=next_future, skipped_count=total - len(due)
+            fire_times=due,
+            next_after=next_future,
+            skipped_count=total - len(due),
+            error=error,
         )
 
     last_due = due[-1]
@@ -125,20 +139,34 @@ def resolve_misfires(
     if lateness <= grace_seconds:
         return MisfireDecision(
             fire_times=[last_due],
-            next_after=next_future or trigger.next_fire_time(
-                after=to_utc(last_due), anchor=anchor, last_fire=to_utc(last_due)
+            next_after=next_future
+            or (
+                None
+                if error
+                else trigger.next_fire_time(
+                    after=to_utc(last_due), anchor=anchor, last_fire=to_utc(last_due)
+                )
             ),
+            error=error,
         )
 
     # Missed beyond the grace window -> apply the policy.
     if policy is MisfirePolicy.SKIP:
-        return MisfireDecision(fire_times=[], next_after=next_future, skipped_count=len(due))
+        return MisfireDecision(
+            fire_times=[], next_after=next_future, skipped_count=len(due), error=error
+        )
     if policy is MisfirePolicy.FIRE_ONCE:
         return MisfireDecision(
-            fire_times=[now], next_after=next_future, skipped_count=max(0, len(due) - 1)
+            fire_times=[now],
+            next_after=next_future,
+            skipped_count=max(0, len(due) - 1),
+            error=error,
         )
     return MisfireDecision(  # FIRE_LATEST
-        fire_times=[last_due], next_after=next_future, skipped_count=max(0, len(due) - 1)
+        fire_times=[last_due],
+        next_after=next_future,
+        skipped_count=max(0, len(due) - 1),
+        error=error,
     )
 
 
@@ -157,14 +185,20 @@ def _scan_due(
     *,
     limit: int,
     last_fire: datetime | None,
-) -> tuple[list[datetime], int]:
-    """The latest *limit* due fires in ``(since, now]`` and how many there were."""
+) -> tuple[list[datetime], int, bool]:
+    """The latest *limit* due fires in ``(since, now]`` and how many there were.
+
+    The last value tells whether an error of the trigger cut the scan short.
+    """
     start = since or (now - timedelta(seconds=1.0))
     fires: list[datetime] = []
     total = 0
     cursor = start
     for _ in range(_MAX_SCAN):
-        nxt = trigger.next_fire_time(after=cursor, anchor=anchor, last_fire=last_fire)
+        try:
+            nxt = trigger.next_fire_time(after=cursor, anchor=anchor, last_fire=last_fire)
+        except Exception:  # must not lose the fires found so far
+            return fires[-limit:], total, True
         if nxt is None:
             break
         nxt_utc = to_utc(nxt)
@@ -176,4 +210,4 @@ def _scan_due(
         if len(fires) > limit * 4 and len(fires) > 1000:
             # very long downtime: keep only the most recent `limit` candidates
             fires = fires[-limit:]
-    return fires[-limit:], total
+    return fires[-limit:], total, False

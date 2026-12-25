@@ -1,7 +1,11 @@
 import { useCallback, useEffect } from "react";
 
 import { leavesToAddToken } from "@/lib/kept-draft";
-import { addLeaveGuard, confirmLeave } from "@/lib/navigation-guard";
+import {
+  addLeaveGuard,
+  confirmLeave,
+  returnToGuardedPage,
+} from "@/lib/navigation-guard";
 
 /**
  * Guard for unsaved form state. Covers:
@@ -27,6 +31,9 @@ export function useDirtyGuard(dirty: boolean): {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = "";
+      // A second quick Back that would leave the console cancels the undo of
+      // the first. This runs if the user stays, and does nothing when at home.
+      window.setTimeout(returnToGuardedPage, 100);
     };
 
     const onClick = (event: MouseEvent) => {
