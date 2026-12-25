@@ -104,8 +104,11 @@ versions follow [Semantic Versioning](https://semver.org).
   runs every minute, no longer ends the schedule for good. If the next run really
   cannot be found, the schedule is paused with an error in the log.
 - A cron or calendar member of a composite trigger keeps its timezone when it is
-  given as a `ZoneInfo`. It ran in UTC, so **its fire times change** once the
-  schedule is stored again. A `tzinfo` without a name now raises `ValueError`.
+  given as a `ZoneInfo`. It ran in UTC, so **its fire times change**. The schedule
+  that 0.3.0 stored for such a `@schedule()` declaration is kept and gets its
+  timezone, with a line in the log; before, it stayed next to a second one and both
+  fired. If it cannot be told apart from others, nothing is changed and a warning
+  names the schedules. A `tzinfo` without a name now raises `ValueError`.
 - Calendar rules with explicit dates more than five years ahead run; before,
   the schedule stayed active without a next run.
 - The last run of a cron expression with a year field is no longer lost, nor is

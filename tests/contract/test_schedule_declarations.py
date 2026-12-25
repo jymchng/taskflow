@@ -12,6 +12,7 @@ import logging
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from tests.contract.services import (
@@ -22,9 +23,10 @@ from tests.contract.services import (
 )
 from tests.fixtures.helpers import fast_config
 
-from taskflow import schedule, task
+from taskflow import CompositeTrigger, schedule, task
 from taskflow.core.states import ScheduleStatus
 from taskflow.persistence.models import ScheduleRecord
+from taskflow.scheduler.cron import CronTrigger
 from taskflow.scheduler.declarations import MARKER
 from taskflow.scheduler.scheduler import Scheduler
 
@@ -114,6 +116,14 @@ async def save(open_store: Callable[[], Any], record: ScheduleRecord) -> None:
     store = open_store()
     await store.connect()
     await store.save_schedule(record)
+    await store.close()
+
+
+async def delete(open_store: Callable[[], Any], records: list[ScheduleRecord]) -> None:
+    store = open_store()
+    await store.connect()
+    for record in records:
+        await store.delete_schedule(record.id)
     await store.close()
 
 
@@ -422,11 +432,7 @@ async def test_several_old_copies_are_reported_not_joined(open_store, caplog):
     assert all(r.id in caplog.text for r in before)
 
     # The documented cleanup: delete all but one, then restart.
-    store = open_store()
-    await store.connect()
-    for record in before[1:]:
-        await store.delete_schedule(record.id)
-    await store.close()
+    await delete(open_store, before[1:])
     await start(open_store, build)
     [kept] = await stored(open_store)
     assert kept.id == before[0].id and MARKER in kept.options
@@ -448,6 +454,155 @@ async def test_unrelated_schedules_of_the_task_do_not_get_in_the_way(open_store)
     records = await stored(open_store)
     assert len(records) == 3
     assert sum(MARKER in r.options for r in records) == 1
+
+
+# -- composite triggers that 0.3.0 stored in UTC ----------------------------- #
+
+
+def morning(zone: Any, **options: Any) -> Any:
+    """Daily at 9 in *zone*, except on 1 January."""
+    trigger = CompositeTrigger(
+        operator="or",
+        triggers=(CronTrigger("0 9 * * *", timezone=zone), CronTrigger("0 12 * * 6")),
+        exclude=(CompositeTrigger("or", (CronTrigger("* * 1 1 *", timezone=zone),)),),
+    )
+    return schedule(composite=trigger, **options)
+
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+async def add_as_0_3(open_store: Callable[[], Any], copies: int, **changes: Any) -> None:
+    """What 0.3.0 stored for ``morning(<any ZoneInfo>)``: the zone was lost."""
+    keys = [f"old-{number}" for number in range(copies)]
+    await start(open_store, declared(*(morning("UTC", key=key) for key in keys)))
+    for record in await stored(open_store):
+        if MARKER in record.options:
+            await save(open_store, dataclasses.replace(record, options={}, **changes))
+
+
+def zones(record: ScheduleRecord) -> tuple[str, str]:
+    trigger = record.trigger
+    return trigger["triggers"][0]["timezone"], trigger["exclude"][0]["triggers"][0]["timezone"]
+
+
+async def test_composite_of_0_3_gets_its_timezone_and_keeps_its_state(open_store, caplog):
+    await add_as_0_3(open_store, 1, status=ScheduleStatus.PAUSED, run_count=4)
+    [old] = await stored(open_store)
+    assert zones(old) == ("UTC", "UTC")
+    build = declared(morning(NEW_YORK))
+    with caplog.at_level(logging.INFO, logger="taskflow.scheduler"):
+        await asyncio.gather(*(start(open_store, build) for _ in range(4)))
+    [after] = await stored(open_store)
+    assert (after.id, after.status, after.run_count) == (old.id, ScheduleStatus.PAUSED, 4)
+    assert zones(after) == ("America/New_York", "America/New_York")
+    assert after.next_run_at.astimezone(NEW_YORK).hour == 9 or after.next_run_at.hour == 12
+    lines = [r.getMessage() for r in caplog.records if old.id in r.getMessage()]
+    assert len(lines) == 1 and "stored as UTC" in lines[0]
+
+    await start(open_store, build)
+    assert await stored(open_store) == [after]
+
+
+async def test_used_up_composite_of_0_3_does_not_start_again(open_store):
+    used_up = {"status": ScheduleStatus.COMPLETED, "run_count": 2, "max_runs": 2}
+    await add_as_0_3(open_store, 1, **used_up)
+    await start(open_store, declared(morning(NEW_YORK, max_runs=2)))
+    [after] = await stored(open_store)
+    assert (after.status, after.run_count) == (ScheduleStatus.COMPLETED, 2)
+
+
+async def test_copies_of_a_0_3_composite_are_reported_until_one_is_left(open_store, caplog):
+    await add_as_0_3(open_store, 3)
+    before = await stored(open_store)
+    build = declared(morning(NEW_YORK))
+    with caplog.at_level(logging.WARNING, logger="taskflow.scheduler"):
+        await start(open_store, build)
+    assert await stored(open_store) == before
+    assert all(record.id in caplog.text for record in before)
+    assert "taskflow schedule delete" in caplog.text
+
+    await delete(open_store, before[1:])
+    await start(open_store, build)
+    [kept] = await stored(open_store)
+    assert (kept.id, zones(kept)[0]) == (before[0].id, "America/New_York")
+
+
+async def test_edited_composite_of_0_3_is_reported_not_changed(open_store, caplog):
+    await add_as_0_3(open_store, 1, max_runs=99)
+    before = await stored(open_store)
+    with caplog.at_level(logging.WARNING, logger="taskflow.scheduler"):
+        await start(open_store, declared(morning(NEW_YORK)))
+    assert await stored(open_store) == before
+    assert before[0].id in caplog.text
+
+
+@pytest.mark.parametrize("other", ["UTC", ZoneInfo("Europe/Berlin")], ids=["utc", "berlin"])
+async def test_0_3_composites_of_two_declarations_are_not_guessed(open_store, caplog, other):
+    """0.3.0 stored both alike, so nobody can tell which record is which."""
+    await add_as_0_3(open_store, 2)
+    before = await stored(open_store)
+    build = declared(morning(NEW_YORK), morning(other))
+    with caplog.at_level(logging.WARNING, logger="taskflow.scheduler"):
+        await start(open_store, build)
+    assert await stored(open_store) == before
+    assert "Delete all of them" in caplog.text
+
+    await delete(open_store, before)
+    await start(open_store, build)
+    assert sorted(zones(r)[0] for r in await stored(open_store)) == sorted(
+        ["America/New_York", str(other)]
+    )
+
+
+async def test_a_declaration_that_is_utc_keeps_its_own_schedule(open_store):
+    await add_as_0_3(open_store, 1)
+    [old] = await stored(open_store)
+    await start(open_store, declared(morning(NEW_YORK), morning("UTC")))
+    records = {zones(r)[0]: r for r in await stored(open_store)}
+    assert len(records) == 2 and records["UTC"].id == old.id
+
+
+async def test_a_clone_of_a_utc_declaration_is_not_taken_over(open_store):
+    await start(open_store, declared(morning("UTC")))
+    [original] = await stored(open_store)
+    clone = dataclasses.replace(original, id="sch_clone", options={})
+    await save(open_store, clone)
+    await start(open_store, declared(morning("UTC"), morning(NEW_YORK)))
+    records = {r.id: r for r in await stored(open_store)}
+    assert len(records) == 3
+    assert zones(records["sch_clone"]) == ("UTC", "UTC")
+    assert MARKER not in records["sch_clone"].options
+
+
+async def test_a_timezone_name_never_takes_a_utc_schedule(open_store):
+    """0.3.0 stored names correctly, so a UTC schedule is a different one."""
+    await add_as_0_3(open_store, 1)
+    [old] = await stored(open_store)
+    await start(open_store, declared(morning("America/New_York")))
+    records = {r.id: r for r in await stored(open_store)}
+    assert len(records) == 2 and zones(records[old.id]) == ("UTC", "UTC")
+
+
+async def test_a_second_schedule_added_by_a_development_version_is_reported(open_store, caplog):
+    build = declared(morning(NEW_YORK))
+    await start(open_store, build)
+    [ours] = await stored(open_store)
+    old_trigger = {
+        **ours.trigger,
+        "triggers": [{**m, "timezone": "UTC"} for m in ours.trigger["triggers"]],
+        "exclude": [
+            {**c, "triggers": [{**m, "timezone": "UTC"} for m in c["triggers"]]}
+            for c in ours.trigger["exclude"]
+        ],
+    }
+    await save(
+        open_store, dataclasses.replace(ours, id="sch_old", trigger=old_trigger, options={})
+    )
+    with caplog.at_level(logging.WARNING, logger="taskflow.scheduler"):
+        await start(open_store, build)
+    assert len(await stored(open_store)) == 2
+    assert "sch_old" in caplog.text
 
 
 # -- the backend operation --------------------------------------------------- #
