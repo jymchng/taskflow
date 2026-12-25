@@ -220,12 +220,18 @@ async def test_orphans_of_older_versions_are_relayed(redis_client, monkeypatch):
 
 
 @pytest.mark.parametrize("status", [TaskState.CLAIMED, TaskState.RUNNING])
-async def test_recovery_never_strands_an_expired_invocation(redis_client, status):
+async def test_recovery_never_strands_an_expired_invocation(redis_client, monkeypatch, status):
     """An execution marked lost is not looked at again, so its invocation must
     already be back in the queue at that moment."""
     client, prefix = redis_client
     persistence = RedisPersistence(client=client, prefix=prefix)
     now = datetime.now(tz=UTC)
+
+    async def scan(**_: object) -> tuple[int, list[str]]:
+        return 0, [f"{prefix}:exe:exe"]
+
+    # A real scan takes more commands the more keys other tests left behind.
+    monkeypatch.setattr(client, "scan", scan)
 
     async def recover(_commands: int) -> None:
         await persistence.requeue_expired_claims(now=now, lease_seconds=0)
