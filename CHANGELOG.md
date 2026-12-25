@@ -57,6 +57,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Docs: `docs/guides/scheduling.md` shows how to find the one-shot runs that 0.3.0
+  dropped when no scheduler was running at their `run_at`. The upgrade note
+  covered only those whose schedule is still `active`.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.
