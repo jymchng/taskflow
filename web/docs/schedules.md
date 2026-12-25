@@ -102,6 +102,8 @@ Run the backend and frontend, then walk through:
 - [ ] Pause/resume flips the badge immediately, toasts, and rolls back if the
       request fails.
 - [ ] Run now toasts the queued run and the recent runs table refreshes.
+- [ ] Run now on the list updates that row's Last run from the API, and it
+      follows the run (every 5 s while a scheduled run is active) until it ends.
 - [ ] Delete asks for confirmation, removes the schedule, returns to the list.
 - [ ] Edit trigger/queue/description, Save updates the summary and toasts;
       Cancel with changes asks first.

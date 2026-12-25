@@ -55,6 +55,9 @@ versions follow [Semantic Versioning](https://semver.org).
   now asks before discarding unsaved schedule changes, as links do, and a
   failed background refresh no longer replaces the schedule page and drops an
   open edit.
+- Web console: the runs search box accepts spaces, and "Last run" on the
+  schedules list updates after "Run now" and follows an active run until it
+  finishes.
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.

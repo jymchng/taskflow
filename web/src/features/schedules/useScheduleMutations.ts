@@ -129,12 +129,9 @@ export function useScheduleActions(
         title: "Run dispatched",
         description: `${run.task_name ?? "Task"} queued as ${shortId(run.id)}.`,
       });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.runs({
-          schedule_id: scheduleId,
-          limit: SCHEDULE_RUNS_LIMIT,
-        }),
-      });
+      // Every run list may now be out of date: this schedule's history, the
+      // schedules list's "Last run", the runs page and the dashboard.
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.stats });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.schedule(scheduleId),
