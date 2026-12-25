@@ -57,6 +57,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Resuming a schedule no longer skips its next run: each pause and resume of a
+  daily 09:00 schedule moved it one more day ahead. The same happened on
+  `reschedule()`, where a new trigger also started only after the next run of the
+  old one. Resuming no longer overwrites a concurrent change or repeats a run,
+  drops a due run of a schedule that is already active, or runs a schedule once
+  more after its `end_at`.
 - `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
   write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
   between the two writes left a run that stayed `scheduled` forever. Custom
