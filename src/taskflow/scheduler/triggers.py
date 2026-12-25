@@ -8,7 +8,7 @@ trigger type means registering one factory here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from taskflow._utils import to_utc
@@ -115,9 +115,22 @@ def trigger_to_spec(trigger: Any, *, timezone: str | None = None) -> dict[str, A
     else:
         raise ValueError(f"unsupported trigger object: {trigger!r}")
     tz = timezone or getattr(trigger, "timezone", None)
-    if isinstance(tz, str):
-        spec["timezone"] = tz
+    if tz is not None:
+        spec["timezone"] = _timezone_name(tz)
     return spec
+
+
+def _timezone_name(tz: Any) -> str:
+    """The IANA name to store for *tz*, which may be a name or a ``tzinfo``."""
+    if tz is UTC:
+        return "UTC"
+    name = tz if isinstance(tz, str) else getattr(tz, "key", None)
+    if not isinstance(name, str):
+        raise ValueError(
+            f"timezone {tz!r} has no IANA name and cannot be stored; "
+            "use a name such as 'Europe/Berlin' or a ZoneInfo"
+        )
+    return name
 
 
 def _calendar_rule_to_dict(rule: CalendarRule) -> dict[str, Any]:

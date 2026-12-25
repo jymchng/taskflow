@@ -50,6 +50,7 @@ The CAS `expected_from` sets intentionally overlap the transition table:
 `ACTIVE → PAUSED → ACTIVE` (resume keeps a next run
 that is still ahead, else computes it from now; `COMPLETED` if past `end_at`),
 `ACTIVE → COMPLETED` (max_runs reached, end_at passed, or one-shot fired),
+`ACTIVE → PAUSED` also when the engine cannot compute the next run (logged),
 `ACTIVE/PAUSED → DELETED` (removed). Engine claims set `locked_by` +
 `lease_expires_at`; expired claims are stealable.
 

@@ -92,6 +92,16 @@ versions follow [Semantic Versioning](https://semver.org).
   runs in another process or was just finishing, although nothing stopped it.
   They now report that it was not cancelled, and why. `cancel()` also reaches a
   running task on its sixth or later attempt.
+- Composite triggers: a long exclusion, such as twelve days of a schedule that
+  runs every minute, no longer ends the schedule for good. If the next run really
+  cannot be found, the schedule is paused with an error in the log.
+- A cron or calendar member of a composite trigger keeps its timezone when it is
+  given as a `ZoneInfo`. It ran in UTC, so **its fire times change** once the
+  schedule is stored again. A `tzinfo` without a name now raises `ValueError`.
+- Calendar rules with explicit dates more than five years ahead run; before,
+  the schedule stayed active without a next run.
+- The last run of a cron expression with a year field is no longer lost, nor is
+  any due run whose trigger fails to compute the run after it.
 - Resuming a schedule no longer skips its next run: each pause and resume of a
   daily 09:00 schedule moved it one more day ahead. The same happened on
   `reschedule()`, where a new trigger also started only after the next run of the

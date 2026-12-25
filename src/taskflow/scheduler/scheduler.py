@@ -67,6 +67,7 @@ from taskflow.persistence.models import (
 from taskflow.persistence.protocols import InvocationFilter, Page
 from taskflow.results.protocols import ResultRecord
 from taskflow.scheduler.coordinator import ScheduleCoordinator
+from taskflow.scheduler.cron import CronTrigger
 from taskflow.scheduler.declarations import (
     MARKER,
     Declaration,
@@ -1066,7 +1067,14 @@ class Scheduler:
         cursor = max(to_utc(now), to_utc(anchor))
         out: list[datetime] = []
         for _ in range(max(1, occurrences)):
-            nxt = built.next_fire_time(after=cursor, anchor=to_utc(anchor), last_fire=record.last_run_at)
+            try:
+                nxt = built.next_fire_time(
+                    after=cursor, anchor=to_utc(anchor), last_fire=record.last_run_at
+                )
+            except ValueError:  # no further run can be computed: show the ones found
+                if not out:
+                    raise
+                break
             if nxt is None:
                 break
             out.append(to_utc(nxt))
@@ -1089,7 +1097,12 @@ class Scheduler:
         cursor = max(to_utc(now), to_utc(anchor))
         out: list[datetime] = []
         for _ in range(max(1, occurrences)):
-            nxt = built.next_fire_time(after=cursor, anchor=to_utc(anchor), last_fire=None)
+            try:
+                nxt = built.next_fire_time(after=cursor, anchor=to_utc(anchor), last_fire=None)
+            except ValueError:
+                if not out:
+                    raise
+                break
             if nxt is None:
                 break
             out.append(to_utc(nxt))
@@ -1176,6 +1189,8 @@ class Scheduler:
             # Its run is stored with it, so the fire is owed even if run_at has
             # passed, before the call or while saving.
             initial = to_utc(trigger.run_at)
+        if initial is None and isinstance(trigger, CronTrigger) and not trigger.whole_minutes:
+            raise ValueError(f"cron expression {trigger.expression!r} has no run left")
         queue_name = spec.queue or self.router.route(task_name, definition=self.registry.get_or_none(task_name))
         return ScheduleRecord(
             id=new_id("sch"),

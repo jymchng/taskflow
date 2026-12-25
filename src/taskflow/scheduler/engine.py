@@ -576,20 +576,31 @@ class SchedulerEngine:
 
         run_count = schedule.run_count + len(fires)
         next_run = decision.next_after
-        if next_run is None:
+        if next_run is None and decision.error is None:
             next_run = trigger.next_fire_time(after=now, anchor=anchor_utc, last_fire=last_fire)
-        status = _status_after(schedule, run_count, next_run)
+        # Without a computable next run it can neither go on nor count as completed.
+        stuck_at = now if decision.error is not None else None
+        status = _status_after(schedule, run_count, next_run, stuck_at=stuck_at)
+        if status is ScheduleStatus.PAUSED:
+            logger.error(
+                "schedule %s is paused: its next run cannot be computed. "
+                "Change its trigger, or resume it later",
+                schedule.id,
+                exc_info=decision.error,
+            )
 
         released = await self._coordinator.release(
             schedule.id,
-            next_run_at=next_run or now,
+            next_run_at=next_run or (last_fire if stuck_at and last_fire else now),
             run_count=run_count,
             last_run_at=last_fire or now,
             status=status,
             expected_revision=claimed_revision,
         )
         if not released:
-            settled = await self._release_edited(schedule, len(fires), last_fire or now, next_run)
+            settled = await self._release_edited(
+                schedule, len(fires), last_fire or now, next_run, stuck_at=stuck_at
+            )
             if settled is not None:
                 released = True
                 next_run, status = settled
@@ -629,7 +640,8 @@ class SchedulerEngine:
             )
 
     async def _release_edited(
-        self, schedule: Any, fired: int, last_run_at: datetime, next_run: datetime | None
+        self, schedule: Any, fired: int, last_run_at: datetime, next_run: datetime | None,
+        *, stuck_at: datetime | None = None,
     ) -> tuple[datetime | None, ScheduleStatus | None] | None:
         """Add our progress to a schedule that was edited while it fired.
 
@@ -643,9 +655,12 @@ class SchedulerEngine:
             if current is None or current.status is not ScheduleStatus.ACTIVE:
                 return None
             # An edit of the timing already computed the next fire.
-            upcoming = next_run if _same_timing(current, schedule) else current.next_run_at
+            same_timing = _same_timing(current, schedule)
+            upcoming = next_run if same_timing else current.next_run_at
             run_count = current.run_count + fired
-            status = _status_after(current, run_count, upcoming)
+            status = _status_after(
+                current, run_count, upcoming, stuck_at=stuck_at if same_timing else None
+            )
             if await self._coordinator.release(
                 schedule.id,
                 next_run_at=upcoming or last_run_at,
@@ -905,9 +920,15 @@ class SchedulerEngine:
 
 
 def _status_after(
-    schedule: Any, run_count: int, next_run: datetime | None
+    schedule: Any, run_count: int, next_run: datetime | None, *, stuck_at: datetime | None = None
 ) -> ScheduleStatus | None:
-    """``COMPLETED`` when *schedule* has no further runs, else ``None`` (unchanged)."""
+    """``COMPLETED`` when *schedule* has no further runs, else ``None`` (unchanged).
+
+    With *stuck_at*, the next run could not be computed at that time: ``PAUSED``,
+    unless the schedule is over anyway.
+    """
+    if stuck_at is not None:
+        return _status_after(schedule, run_count, stuck_at) or ScheduleStatus.PAUSED
     if (
         next_run is None
         or (schedule.max_runs is not None and run_count >= schedule.max_runs)
