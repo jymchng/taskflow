@@ -37,6 +37,7 @@ from taskflow.persistence.models import (
     CheckpointRecord,
     DeadLetterRecord,
     EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -738,6 +739,7 @@ class SQLitePersistence:
             json_queries=False,
             dead_letter=True,
             idempotency=True,
+            fenced_transitions=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -798,6 +800,7 @@ class SQLitePersistence:
         next_retry_at: datetime | None = None,
         last_error: str | None = None,
         result_id: str | None = None,
+        owner: ExecutionClaim | None = None,
     ) -> TaskInvocation | None:
         expected = sorted(state.value for state in expected_from)
 
@@ -806,6 +809,13 @@ class SQLitePersistence:
                 row = conn.execute("SELECT * FROM invocations WHERE id=?", (invocation_id,)).fetchone()
                 if row is None or row["status"] not in expected:
                     return None
+                if owner is not None:
+                    owned = conn.execute(
+                        "SELECT 1 FROM executions WHERE id=? AND fence=? AND status='running'",
+                        (owner.execution_id, owner.fence),
+                    ).fetchone()
+                    if owned is None:
+                        return None
                 sets = ["status=?", "updated_at=?"]
                 params: list[Any] = [to_status.value, utcnow().timestamp()]
                 if worker_id is not None:
@@ -983,28 +993,36 @@ class SQLitePersistence:
     # -- executions ----------------------------------------------------------
     async def start_execution(self, record: ExecutionRecord) -> None:
         def _write() -> None:
-            self._db.execute(
-                """INSERT OR REPLACE INTO executions
-                   (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
-                    result_ref, error, exc_type, traceback, fence, lease_expires)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    record.id,
-                    record.invocation_id,
-                    record.attempt,
-                    record.status.value,
-                    record.worker_id,
-                    record.started_at.timestamp() if record.started_at else None,
-                    record.finished_at.timestamp() if record.finished_at else None,
-                    record.duration,
-                    record.result_ref,
-                    record.error,
-                    record.exc_type,
-                    record.traceback,
-                    record.fence,
-                    record.lease_expires_at.timestamp() if record.lease_expires_at else None,
-                ),
-            )
+            def txn(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    """UPDATE executions SET status='lost', finished_at=?
+                       WHERE invocation_id=? AND status='running' AND id<>?""",
+                    (_db_now(conn), record.invocation_id, record.id),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO executions
+                       (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
+                        result_ref, error, exc_type, traceback, fence, lease_expires)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        record.id,
+                        record.invocation_id,
+                        record.attempt,
+                        record.status.value,
+                        record.worker_id,
+                        record.started_at.timestamp() if record.started_at else None,
+                        record.finished_at.timestamp() if record.finished_at else None,
+                        record.duration,
+                        record.result_ref,
+                        record.error,
+                        record.exc_type,
+                        record.traceback,
+                        record.fence,
+                        record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+                    ),
+                )
+
+            self._db.transaction(txn)
 
         await self._db.run(_write)
 

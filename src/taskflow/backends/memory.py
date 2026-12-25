@@ -33,6 +33,7 @@ from taskflow.persistence.models import (
     CheckpointRecord,
     DeadLetterRecord,
     EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -386,6 +387,7 @@ class MemoryPersistence:
             json_queries=False,
             dead_letter=True,
             idempotency=True,
+            fenced_transitions=True,
         )
 
     # Test/introspection helper: raw schedule record (same object the engine mutates).
@@ -432,11 +434,20 @@ class MemoryPersistence:
         next_retry_at: datetime | None = None,
         last_error: str | None = None,
         result_id: str | None = None,
+        owner: ExecutionClaim | None = None,
     ) -> TaskInvocation | None:
         async with self._lock:
             invocation = self._invocations.get(invocation_id)
             if invocation is None or invocation.status not in expected_from:
                 return None
+            if owner is not None:
+                execution = self._executions.get(owner.execution_id)
+                if (
+                    execution is None
+                    or execution.fence != owner.fence
+                    or execution.status is not ExecutionStatus.RUNNING
+                ):
+                    return None
             updates: dict[str, Any] = {"status": to_status, "updated_at": utcnow()}
             if worker_id is not None:
                 updates["worker_id"] = worker_id
@@ -512,6 +523,11 @@ class MemoryPersistence:
     # -- executions --------------------------------------------------------
     async def start_execution(self, record: ExecutionRecord) -> None:
         async with self._lock:
+            for earlier_id in self._executions_by_invocation.get(record.invocation_id, ()):
+                earlier = self._executions[earlier_id]
+                if earlier.status is ExecutionStatus.RUNNING:
+                    earlier.status = ExecutionStatus.LOST
+                    earlier.finished_at = utcnow()
             self._executions[record.id] = record
             self._executions_by_invocation.setdefault(record.invocation_id, []).append(record.id)
 

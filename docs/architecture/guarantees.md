@@ -12,7 +12,8 @@ acks a message only after:
 1. the invocation record reached a terminal (or `RETRYING`) state via an
    atomic compare-and-set, **and**
 2. the result record is durably persisted, **and**
-3. the execution record is finalized (fence-checked).
+3. the execution record is finalized (fence-checked). It stays running until
+   then, so an attempt that dies earlier is still found by recovery.
 
 Crash windows and their consequences:
 
@@ -42,12 +43,31 @@ per-queue INCR (Redis). Claim sequence:
 3. worker B claims (fence=6);
 4. A finishes and attempts to finalize.
 
-A's finalization path does `transition_invocation(..., expected_from=
-{CLAIMED, RUNNING})` — but the record is now CLAIMED by B (or QUEUED) — the
-CAS fails, A raises `LeaseLostError` and **never acks or writes results**.
-Additionally `complete_execution` is rejected when the supplied fence does not
-match the attempt record's fence. Result: stale owners cannot corrupt state;
-B's result is authoritative.
+Status alone cannot tell A from B, because B's claim is also `CLAIMED` or
+`RUNNING`. Every transition a worker makes after its claim therefore carries an
+`ExecutionClaim` (its execution id and fence), and the backend checks in the
+same atomic operation that this execution is still running. A's execution
+stopped running when recovery marked it `LOST`, or when B's execution started:
+starting one ends every earlier running execution of the invocation. A's
+compare-and-set fails, A raises `LeaseLostError` and **never acks, requeues or
+writes results**. B's result is authoritative. This covers success, failure,
+retry, timeout, cancellation, starting the task body, and handing a task back
+while draining; it is verified by
+`test_stale_owner_cannot_settle_the_new_owners_claim`.
+
+What fencing does not cover:
+
+- **Side effects of A's task body.** It may have run to completion.
+- **Events and failure hooks.** A stale attempt that timed out still emits
+  `TaskTimedOut` and runs `on_timeout` before its outcome is refused.
+- **Backends without the `fenced_transitions` capability.** The worker logs a
+  warning when it is created and compares only the status, so a stale owner can
+  still overwrite the new owner's outcome. All built-in backends declare it.
+- **Rolling upgrades from a version without fencing.** Stored records keep
+  their format and need no migration, and claims made by the previous version
+  finish or are recovered normally. Workers of the previous version are not
+  fenced, though: until the last one has stopped, a stale one can still
+  overwrite a newer claim.
 
 ## Leases and heartbeats
 
