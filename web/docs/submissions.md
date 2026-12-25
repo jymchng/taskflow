@@ -151,6 +151,7 @@ Requires the admin API on `:8000` and `npm run dev` in `web/`.
 - [ ] `/submissions/missing` (via a stale id) shows "Submission not found"
       without a retry button.
 - [ ] Escape closes the dialog and focus returns to the row action.
+- [ ] Focus stays on the same control while an active submission polls.
 
 ### Cancel
 
