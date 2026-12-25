@@ -32,6 +32,7 @@ async def greet(name: str) -> str:
 
 async def main() -> None:
     scheduler = Scheduler()
+    scheduler.register(greet)
     await scheduler.start()
 
     handle = await scheduler.enqueue(greet, name="world")
@@ -50,7 +51,8 @@ What happens:
 2. `enqueue` creates a persisted invocation, routes it (default queue), and
    hands it to the queue backend.
 3. The built-in worker executes it on the event loop and stores the result.
-4. `handle.result()` waits for completion and re-raises task exceptions.
+4. `handle.result()` waits for completion. If the task failed, it raises
+   `TaskExecutionError`.
 
 > In-process execution is a development convenience. For production, run a
 > separate worker process (below) so crashes and deployments do not take your

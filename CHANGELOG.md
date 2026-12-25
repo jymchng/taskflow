@@ -329,6 +329,11 @@ versions follow [Semantic Versioning](https://semver.org).
   on SQLite, Redis and PostgreSQL. Datetimes, bytes, `Decimal` and `UUID` arrived
   as strings, tuples as lists. Workflows stored by earlier versions still load,
   and older instances can work on the same workflows.
+- Documentation: the examples were run against the code and the wrong ones
+  corrected. The quickstarts in the README and `docs/getting_started.md` failed
+  because they never registered their task. The distributed example now leaves
+  execution to its worker process, as it says, and the custom queue example no
+  longer fails each time it is idle.
 
 ### Performance
 
