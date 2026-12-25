@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Save } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { ErrorState } from "@/components/common/ErrorState";
 import {
@@ -74,6 +74,21 @@ export function ScheduleSettingsForm({ schedule }: { schedule: Schedule }) {
         JSON.stringify(triggerDraft) !== JSON.stringify(baseline.trigger)));
 
   const { confirmDiscard } = useDirtyGuard(dirty);
+
+  // Edit, Cancel and Save unmount with the view they belong to. Hand focus to
+  // its replacement, unless the user has already moved on.
+  const cardRef = useRef<HTMLDivElement>(null);
+  const wasEditing = useRef(editing);
+  useEffect(() => {
+    if (wasEditing.current === editing) return;
+    wasEditing.current = editing;
+    if (document.activeElement !== document.body) return;
+    cardRef.current
+      ?.querySelector<HTMLElement>(
+        editing ? "input:checked, input:not([type=radio])" : "button",
+      )
+      ?.focus();
+  }, [editing]);
 
   const startEditing = () => {
     setTriggerDraft(baseline.trigger);
@@ -156,7 +171,7 @@ export function ScheduleSettingsForm({ schedule }: { schedule: Schedule }) {
   };
 
   return (
-    <Card>
+    <Card ref={cardRef}>
       <CardHeader>
         <div className="flex flex-col gap-0.5">
           <CardTitle as="h2">Trigger &amp; settings</CardTitle>

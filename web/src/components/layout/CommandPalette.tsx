@@ -42,6 +42,14 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     setActive(0);
   }, [query]);
 
+  // The list scrolls, so keep the option chosen with the keyboard on screen.
+  useEffect(() => {
+    if (!open) return;
+    document
+      .getElementById(`command-item-${active}`)
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [open, active]);
+
   const choose = (to: string) => {
     onOpenChange(false);
     // Like links: the page already open is not a departure.
@@ -82,7 +90,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           placeholder="Search destinations…"
           aria-label="Search destinations"
           role="combobox"
-          aria-expanded={true}
+          aria-expanded={filtered.length > 0}
           aria-controls="command-list"
           aria-activedescendant={
             filtered[active] ? `command-item-${active}` : undefined
@@ -137,12 +145,15 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
               </li>
             );
           })}
-          {filtered.length === 0 && (
-            <li className="px-3 py-8 text-center text-sm text-muted">
-              No matches for “{query}”.
-            </li>
-          )}
         </ul>
+        {filtered.length === 0 && (
+          <p
+            role="status"
+            className="px-3 py-8 text-center text-sm text-muted"
+          >
+            No matches for “{query}”.
+          </p>
+        )}
       </div>
     </Dialog>
   );

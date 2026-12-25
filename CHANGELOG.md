@@ -65,6 +65,13 @@ versions follow [Semantic Versioning](https://semver.org).
   task no worker knows added a second one. Custom persistence backends should
   implement the `transition_effects` capability; see
   `docs/development/custom_backend.md`.
+- Web console, found in a real browser: long task names and database paths no
+  longer widen pages at 375 px or cover the next field; Settings reports an API
+  token as accepted only when a protected endpoint accepts it, and the
+  access-token banner stays until then; just-finished runs no longer read "in 4
+  seconds"; the command palette scrolls to the selected option; keyboard focus
+  survives opening and closing the schedule editor; error details meet contrast
+  requirements.
 - `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
   write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
   between the two writes left a run that stayed `scheduled` forever. Custom
