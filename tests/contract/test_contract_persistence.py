@@ -19,6 +19,7 @@ from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import TaskMessage
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
 from taskflow.dispatcher.dispatcher import _message_from_json
+from taskflow.exceptions import BackendUnavailableError
 from taskflow.persistence.models import (
     DeadLetterRecord,
     EventRecord,
@@ -1273,6 +1274,61 @@ async def test_postgres_instances_starting_together_do_not_deadlock(stack):
     persistence, _results, _coord = stack
     for _ in range(5):
         await asyncio.gather(*(persistence.connect() for _ in range(8)))
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_start_does_not_wait_for_running_transactions(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    pool = await persistence._connect_pool()
+    async with pool.connection() as busy, busy.transaction():
+        await busy.execute("LOCK TABLE tf_invocations, tf_schedules IN ROW EXCLUSIVE MODE")
+        # Also a backup, which reads every table, must not hold up a start.
+        await busy.execute("LOCK TABLE tf_events, tf_outbox IN ACCESS SHARE MODE")
+        await asyncio.wait_for(persistence.connect(), timeout=20)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_upgrade_does_not_deadlock_with_running_transactions(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    # As an earlier version left it: something is missing on two tables.
+    await persistence._execute("DROP INDEX tf_inv_task_idx")
+    await persistence._execute("ALTER TABLE tf_schedules DROP COLUMN tenant")
+
+    pool = await persistence._connect_pool()
+    async with pool.connection() as busy:
+        async with busy.transaction():
+            await busy.execute("LOCK TABLE tf_schedules IN ROW EXCLUSIVE MODE")
+            upgrade = asyncio.create_task(persistence.connect())
+            waiting = "SELECT 1 AS n FROM pg_locks WHERE NOT granted AND relation = 'tf_schedules'::regclass"
+            while not upgrade.done() and await persistence._fetchone(waiting) is None:
+                await asyncio.sleep(0.01)
+            # The upgrade waits for us; it must not hold what we need next.
+            await busy.execute("LOCK TABLE tf_invocations IN ROW EXCLUSIVE MODE")
+        await upgrade
+    assert await persistence._fetchone(
+        "SELECT to_regclass('tf_inv_task_idx') AS found, count(tenant) AS n FROM tf_schedules"
+    ) == {"found": "tf_inv_task_idx", "n": 0}
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("stack", ["postgres"], indirect=True)
+async def test_postgres_upgrade_gives_up_on_a_table_in_use(stack, monkeypatch):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    await persistence._execute("ALTER TABLE tf_schedules DROP COLUMN tenant")
+    pool = await persistence._connect_pool()
+    monkeypatch.setattr("taskflow.backends.postgres._TABLE_WAIT_SECONDS", 0.05)
+    async with pool.connection() as busy, busy.transaction():
+        await busy.execute("LOCK TABLE tf_schedules IN ACCESS SHARE MODE")
+        with pytest.raises(BackendUnavailableError, match="another transaction uses the table") as info:
+            await persistence.connect()
+    assert "tf_schedules ADD COLUMN" in info.value.context["statement"]
+    await persistence.connect()  # goes on where it stopped
+    await persistence._fetchone("SELECT count(tenant) FROM tf_schedules")
 
 
 @pytest.mark.postgres
