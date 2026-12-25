@@ -166,6 +166,8 @@ scheduler.subscribe(alert_oncall, "worker.lost")
 Sync listeners run inline during emission. Async listeners are scheduled as
 independent tasks: the emitter never waits for them. Use
 `scheduler.events.drain()` (or `emit_and_wait`) in tests and shutdown paths.
+An event emitted where no event loop is running reaches sync listeners only;
+async listeners are skipped with a log warning.
 
 ### Unsubscribe and context managers
 

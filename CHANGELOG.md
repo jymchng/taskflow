@@ -52,6 +52,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Emitting a lifecycle event outside a running event loop no longer raises a
+  "coroutine was never awaited" warning. An async listener is still skipped in
+  that case, with a log warning, because there is no loop to run it on.
 - Web console: an open dialog no longer moves keyboard focus when the page
   behind it re-renders, for example on each poll of a running submission.
 - CLI: `worker start` applies `[taskflow.worker]`, and every command that
