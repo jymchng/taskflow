@@ -122,7 +122,10 @@ async def test_entry_wait_step_suspends_until_its_event(
     await scheduler.emit_event("ok", {"by": "bob"})
     state = await handle.wait(timeout=5, poll=0.02)
     assert state["status"] == "completed"
-    assert received == {"next": ({"by": "bob"},)}
+    if with_task:  # the task gets the payload, the next step its result (None)
+        assert received == {"approve": ({"by": "bob"},), "next": ()}
+    else:
+        assert received == {"next": ({"by": "bob"},)}
 
 
 async def test_event_payload_reaches_the_next_step(scheduler, record, received) -> None:

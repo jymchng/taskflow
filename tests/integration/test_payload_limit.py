@@ -172,6 +172,18 @@ async def test_step_fed_an_oversized_result_fails(scheduler, on_failure) -> None
     assert scheduler.ran == []
 
 
+async def test_waiting_task_refuses_an_oversized_event(scheduler) -> None:
+    waiting = Step(task="store", name="wait", wait_for_event="go")
+    # The event replaces the workflow inputs, so those are not counted.
+    handle = await scheduler.run_workflow(Workflow(name="w", steps=[waiting]), unused=BIG)
+    await scheduler.emit_event("go", {"text": BIG})
+    state = await handle.wait(timeout=20, poll=0.05)
+    assert state["status"] == "failed"
+    step = state["state"]["steps"]["wait"]
+    assert f"exceeding payload_max_bytes={LIMIT}" in step["error"]
+    assert scheduler.ran == []
+
+
 async def test_schedule_over_the_limit_reports_a_failed_run(scheduler) -> None:
     scheduler.config.payload_max_bytes = 1_000_000
     schedule = await scheduler.schedule_interval("store", every=3600, args=(BIG,))

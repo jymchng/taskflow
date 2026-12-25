@@ -191,6 +191,17 @@ invocation id.
   100 running and 100 compensating ones per pass. Without a running engine only
   completion events recover a workflow.
 
+**Cancelling between the save and the enqueue.** The cancelling process finds no
+invocation to cancel yet. The process that enqueues therefore reads the
+workflow again afterwards and cancels what it enqueued for steps that were
+cancelled meanwhile. Two small windows remain:
+
+- a worker can start the step in the moment between the enqueue and that check.
+  It is then cancelled like any running step, which only reaches a worker in
+  the same process;
+- if the enqueuing process crashes in that moment, the step runs although its
+  workflow is cancelled. The workflow stays cancelled and no later step runs.
+
 This is at-least-once, not exactly-once. A step can be enqueued twice if one
 enqueue call stalls for more than 30 seconds and then still succeeds. Backends
 without the outbox capability, and schedulers with the engine disabled, save

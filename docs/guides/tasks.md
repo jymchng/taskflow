@@ -132,7 +132,7 @@ arguments of one task. Everything that creates new work checks it:
 |---|---|
 | `enqueue`, `enqueue_at`, `schedule_*`, `clone_schedule` | raises `PayloadTooLargeError`; nothing is stored |
 | `run_workflow`, `add_workflow_step` | the same, for every argument known in advance |
-| Workflow step fed by a previous result | the step fails with that error, and `on_failure` applies |
+| Workflow step fed by a previous result or an event | the step fails with that error, and `on_failure` applies |
 | Fire of a stored schedule | a `FAILED` run with that error; the schedule moves on to its next fire |
 | Dead-letter retry whose `kwargs_override` grows the payload | raises; the dead letter stays |
 | Web console API | `422` with code `payload_too_large` |
