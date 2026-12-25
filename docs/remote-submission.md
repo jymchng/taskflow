@@ -175,11 +175,13 @@ Every error uses the console envelope:
 | 403 | `invalid_token` |
 | 404 | `submission_not_found` |
 | 409 | `not_cancellable` |
+| 413 | `payload_too_large` (request body far above `payload_max_bytes`) |
 | 422 | `validation_error`, `unknown_task`, `invalid_arguments`, `reserved_kwarg`, `invalid_status`, `invalid_submission`, `payload_too_large` |
 
 ## Python client
 
-`taskflow.remote` uses only the standard library and mirrors the endpoints:
+`taskflow.remote` uses only the standard library and mirrors the endpoints. It
+does not send the token on when the service redirects it to another server:
 
 ```python
 from taskflow.remote import RemoteClient, RemoteError
