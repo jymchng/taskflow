@@ -1836,9 +1836,9 @@ class PostgresCoordination(_PGBase):
     ) -> int:
         now_ts = to_utc(now).timestamp()
         async def txn(cursor: Any) -> int:
+            # Concurrent callers do not see each other's uncommitted events.
             await cursor.execute(
-                "INSERT INTO tf_rate_events (name, ts, expires) VALUES (%s,%s,%s)",
-                (key, now_ts, now_ts + window),
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"tf_rate_events:{key}",)
             )
             await cursor.execute(
                 "DELETE FROM tf_rate_events WHERE name=%s AND ts <= %s", (key, now_ts - window)
@@ -1848,7 +1848,13 @@ class PostgresCoordination(_PGBase):
                 (key, now_ts - window),
             )
             row = await cursor.fetchone()
-            return int(_describe(cursor, row)["n"])
+            count = int(_describe(cursor, row)["n"]) + 1
+            if not 0 < limit_hint < count:
+                await cursor.execute(
+                    "INSERT INTO tf_rate_events (name, ts, expires) VALUES (%s,%s,%s)",
+                    (key, now_ts, now_ts + window),
+                )
+            return count
 
         return await self._transaction(txn)
 

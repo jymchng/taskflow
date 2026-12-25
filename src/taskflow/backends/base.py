@@ -62,7 +62,11 @@ class CoordinationBackend(Protocol):
 
     async def record_and_count(self, key: str, *, window: float, now: datetime, limit_hint: int = 0) -> int:
         """Record an event timestamp and return how many events fall inside
-        the sliding window ending at ``now`` (sliding-window limiter)."""
+        the sliding window ending at ``now`` (sliding-window limiter).
+
+        With ``limit_hint`` > 0, an event that would exceed it is included in
+        the returned number but not recorded. Atomic.
+        """
         ...
 
     async def token_bucket_take(
