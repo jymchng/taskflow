@@ -103,6 +103,11 @@ versions follow [Semantic Versioning](https://semver.org).
 - `scheduler.diagnostics()`, `taskflow diagnose` and
   `scheduler.autoscaling_snapshot()` report how many messages each queue holds
   (ready, delayed and in flight). The number was always `None`.
+- Web console: keyboard focus goes to the new page's heading after a
+  navigation instead of the page body, and stays in place after a cancel (see
+  `web/docs/focus.md`). Browser Back and Forward ask before they discard
+  unsaved edits. A submission cancelled before it started reads "Never
+  started", not "Not finished".
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the

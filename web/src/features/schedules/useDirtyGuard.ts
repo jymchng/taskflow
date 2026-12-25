@@ -8,10 +8,11 @@ import { addLeaveGuard, confirmLeave } from "@/lib/navigation-guard";
  * - in-app link navigation through a capture-phase click listener, which
  *   stops the router's link handler when the user keeps editing;
  * - the command palette, which navigates without a link and asks the shared
- *   leave guard registered here.
+ *   leave guard registered here;
+ * - browser Back and Forward, through the same leave guard.
  *
- * Browser back/forward inside the SPA is not intercepted - callers should also
- * confirm from their own Cancel button via `confirmDiscard`.
+ * Callers should also confirm from their own Cancel button via
+ * `confirmDiscard`.
  */
 export function useDirtyGuard(dirty: boolean): {
   confirmDiscard: () => boolean;

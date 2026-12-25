@@ -151,6 +151,8 @@ Requires the admin API on `:8000` and `npm run dev` in `web/`.
 - [ ] A submission whose stored arguments the console can't read shows a notice
       with the reason and what to do.
 - [ ] An active submission polls and shows "In progress" for the finish time.
+- [ ] A submission cancelled before it started shows "Never started" for the
+      finish time, and says why there is no result.
 - [ ] `/submissions/missing` (via a stale id) shows "Submission not found"
       without a retry button.
 - [ ] Escape closes the dialog and focus returns to the row action.
@@ -164,6 +166,7 @@ Requires the admin API on `:8000` and `npm run dev` in `web/`.
       toasts "Submission cancelled".
 - [ ] A `409 not_cancellable` rolls the row back to its real status and shows
       "This submission can no longer be cancelled" with the API hint.
+- [ ] After confirming, focus is on the same row's Cancel button.
 - [ ] The cancel action is disabled for terminal submissions
       (succeeded/failed/cancelled/timed_out).
 - [ ] Cancelling from the detail dialog closes the detail and opens the same
