@@ -43,9 +43,8 @@ jobs:
         run: uv run --no-sync python -m pytest -m perf -s || true
 
   contract-services:
-    # The v2/queue/persistence contract suites against real PostgreSQL and
-    # Redis. Fixtures skip when the URLs are unset, so this job is the place
-    # that actually exercises those backends.
+    # Every live variant in the suite against real PostgreSQL and Redis. They
+    # skip everywhere else; here a missing URL or driver fails the job.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -74,6 +73,7 @@ jobs:
     env:
       TASKFLOW_TEST_POSTGRES_URL: postgresql://taskflow:taskflow@localhost:5432/taskflow_contract
       TASKFLOW_TEST_REDIS_URL: redis://localhost:6379/0
+      TASKFLOW_REQUIRE_LIVE_SERVICES: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
@@ -81,8 +81,8 @@ jobs:
         run: uv venv
       - name: Install
         run: uv pip install -e ".[dev,postgres,redis]"
-      - name: Contract tests (PostgreSQL + Redis)
-        run: uv run --no-sync python -m pytest tests/contract -q
+      - name: Live tests (PostgreSQL + Redis)
+        run: uv run --no-sync python -m pytest tests -m "redis or postgres" -v -rs --durations=15
 
   package:
     runs-on: ubuntu-latest

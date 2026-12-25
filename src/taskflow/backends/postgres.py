@@ -1059,6 +1059,16 @@ class PostgresPersistence(_PGBase):
 
     # -- schedules ------------------------------------------------------------
     async def save_schedule(self, record: ScheduleRecord) -> None:
+        await self._write_schedule(record)
+
+    async def save_scheduled_invocation(
+        self, invocation: TaskInvocation, schedule: ScheduleRecord
+    ) -> None:
+        await self._write_schedule(schedule, invocation)
+
+    async def _write_schedule(
+        self, record: ScheduleRecord, invocation: TaskInvocation | None = None
+    ) -> None:
         async def txn(cursor: Any) -> None:
             await cursor.execute("SELECT revision FROM tf_schedules WHERE id=%s", (record.id,))
             existing = await cursor.fetchone()
@@ -1074,6 +1084,15 @@ class PostgresPersistence(_PGBase):
                     ON CONFLICT (id) DO UPDATE SET {assigns}""",
                 list(row.values()),
             )
+            if invocation is not None:
+                run = _invocation_to_row(invocation, self._serializer)
+                marks = ", ".join(["%s"] * len(run))
+                updates = ", ".join(f"{c}=EXCLUDED.{c}" for c in run if c != "id")
+                await cursor.execute(
+                    f"""INSERT INTO tf_invocations ({', '.join(run)}) VALUES ({marks})
+                        ON CONFLICT (id) DO UPDATE SET {updates}""",
+                    list(run.values()),
+                )
 
         await self._transaction(txn)
 

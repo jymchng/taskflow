@@ -97,6 +97,8 @@ async def stack(request, tmp_path):
     else:
         raise ValueError(param)
     yield stack
+    for backend in stack:
+        await backend.close()
 
 
 def make_invocation(invocation_id: str, status: TaskState = TaskState.QUEUED) -> TaskInvocation:

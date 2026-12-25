@@ -10,12 +10,18 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
+from tests.contract import services
 from tests.fixtures.helpers import Sandbox, fast_config
 
 
 def pytest_configure(config) -> None:
     config.addinivalue_line("markers", "redis: requires Redis support (fakeredis or live)")
     config.addinivalue_line("markers", "postgres: requires a live PostgreSQL server")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    services.current_test = item
 
 
 @pytest.fixture

@@ -90,6 +90,17 @@ async def start(open_store: Callable[[], Any], *functions: Any) -> None:
     await scheduler.stop()
 
 
+async def start_and_run_due(open_store: Callable[[], Any], *functions: Any) -> None:
+    """Like :func:`start`, with a tick for the schedules that are due."""
+    scheduler = Scheduler(config=fast_config(builtin_worker=False), persistence=open_store())
+    for function in functions:
+        scheduler.register(function)
+    await scheduler.start()
+    await scheduler._engine.stop()
+    await scheduler._engine.tick_once()
+    await scheduler.stop()
+
+
 async def stored(open_store: Callable[[], Any]) -> list[ScheduleRecord]:
     store = open_store()
     await store.connect()
@@ -295,6 +306,74 @@ async def test_moved_one_shot_fires_again(open_store):
     await start(open_store, declared(schedule(at=moved)))
     [after] = await stored(open_store)
     assert (after.status, after.next_run_at) == (ScheduleStatus.ACTIVE, moved)
+
+
+@pytest.mark.parametrize("change", [{"timezone": "Europe/Berlin"}, {"start_at": True}, {"at": True}])
+async def test_overdue_one_shot_still_fires_when_its_declaration_changes(open_store, change):
+    """No scheduler ran when it was due, and the next one starts with new code."""
+    run_at = datetime.now(tz=UTC) - timedelta(minutes=5)
+    await start(open_store, declared(schedule(at=run_at + timedelta(days=365))))
+    [record] = await stored(open_store)
+    record.next_run_at = run_at
+    record.trigger = {**record.trigger, "run_at": run_at.isoformat()}
+    applied = record.options[MARKER]["applied"]
+    applied["trigger"] = record.trigger
+    await save(open_store, record)
+
+    options: dict[str, Any] = {"at": run_at, **change}
+    if "start_at" in change:
+        options["start_at"] = run_at - timedelta(days=1)
+    elif "at" in change:
+        options["at"] = run_at + timedelta(minutes=1)
+    await start_and_run_due(open_store, declared(schedule(**options)))
+    [after] = await stored(open_store)
+    assert (after.status, after.run_count) == (ScheduleStatus.COMPLETED, 1)
+
+
+async def test_past_one_shot_does_not_fire(open_store):
+    past = datetime.now(tz=UTC) - timedelta(minutes=5)
+    await start(open_store, declared(schedule(at=datetime(2090, 1, 1, tzinfo=UTC))))
+    await start_and_run_due(open_store, declared(schedule(at=past)))
+    [after] = await stored(open_store)
+    assert after.run_count == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "due_in"),
+    [({"queue": "slow"}, 3600), ({"every": 7200.0}, 7200), ({"max_runs": 1}, None)],
+    ids=["queue", "trigger", "max_runs"],
+)
+async def test_declaration_changed_while_the_schedule_fires(open_store, change, due_in):
+    """A new release starts while an old scheduler has just dispatched the run."""
+    old = Scheduler(config=fast_config(builtin_worker=False), persistence=open_store())
+    old.register(declared(schedule(every=3600.0)))
+    await old.start()
+    await old._engine.stop()  # ticks are driven by hand
+    [record] = (await old.persistence.list_schedules()).items
+    record.next_run_at = datetime.now(tz=UTC) - timedelta(milliseconds=100)
+    await old.persistence.save_schedule(record)
+    submit = old._engine._submit
+
+    async def submit_during_a_deployment(*args: Any) -> None:
+        await submit(*args)
+        await start(open_store, declared(schedule(**{"every": 3600.0, **change})))
+
+    old._engine._submit = submit_during_a_deployment
+    before = datetime.now(tz=UTC)
+    await old._engine.tick_once()
+    runs = await old.list_tasks(task_name=TASK)
+    [after] = await stored(open_store)
+    await old.stop()
+
+    assert runs.total == after.run_count == 1
+    assert after.locked_by is None  # or nothing could fire until the claim expires
+    if due_in is None:
+        assert after.status is ScheduleStatus.COMPLETED
+    else:
+        assert after.status is ScheduleStatus.ACTIVE
+        assert abs((after.next_run_at - before).total_seconds() - due_in) < 30
+    for name, value in change.items():
+        assert (after.trigger[name] if name == "every" else getattr(after, name)) == value
 
 
 async def test_removed_declaration_is_kept_and_reported(open_store, caplog):
