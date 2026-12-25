@@ -61,6 +61,9 @@ versions follow [Semantic Versioning](https://semver.org).
   `ConfigurationError`, as in `[taskflow]`; it was ignored. The CLI warns on
   stderr when `TASKFLOW_BACKEND` or `TASKFLOW_SQLITE_PATH` is set, because it
   reads both from the config file only.
+- The built-in worker with `worker_adaptive_concurrency` can grow to
+  `worker_max_concurrency`; the default executor capped it at
+  `worker_concurrency`. An executor passed to `Scheduler` keeps its own limit.
 - CLI: `worker start` applies `[taskflow.worker]`, and every command that
   builds a scheduler applies `TASKFLOW_*` environment variables; both were
   ignored. Precedence is flag, environment, file, default. Concurrency above

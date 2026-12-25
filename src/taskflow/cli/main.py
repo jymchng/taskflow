@@ -572,18 +572,11 @@ def _run_doctor(args: argparse.Namespace) -> int:
 
 
 async def _build_scheduler(loaded: _CliConfig) -> Any:
-    from taskflow.execution.asyncio_executor import AsyncioExecutor
     from taskflow.scheduler.scheduler import Scheduler
 
     config = loaded.scheduler
-    # The executor has its own cap: size it for the most the worker may run,
-    # or an adaptive worker could never grow past its starting concurrency.
-    limit = loaded.worker.concurrency
-    if loaded.worker.adaptive_concurrency:
-        limit = max(limit, loaded.worker.max_concurrency)
-    executor = AsyncioExecutor(concurrency=limit)
     if loaded.backend != "sqlite":
-        return Scheduler(config=config, executor=executor)
+        return Scheduler(config=config)
 
     from taskflow.backends.sqlite import (
         SQLiteCoordination,
@@ -598,7 +591,6 @@ async def _build_scheduler(loaded: _CliConfig) -> Any:
     # dispatches going to a discarded in-memory queue.
     return Scheduler(
         config=config,
-        executor=executor,
         queue=SQLiteQueue(path),
         persistence=SQLitePersistence(path),
         results=SQLiteResultStore(path),

@@ -96,6 +96,13 @@ max_concurrency = 32
 target_latency = 0.25
 ```
 
+These bounds cannot exceed the scheduler's executor. The default one allows
+`SchedulerConfig.worker_concurrency` tasks at once, or `worker_max_concurrency`
+when `worker_adaptive_concurrency` is on and the maximum is higher. The CLI and
+the built-in worker need no extra setup. For a `Worker` you create yourself, set
+the same `worker_*` fields on the scheduler's config or pass
+`Scheduler(executor=AsyncioExecutor(concurrency=...))`.
+
 Every completed task reports its latency into a sliding window. While the
 window p95 stays at or below `target_latency` the limit grows by
 `increase_step` (default 1); when p95 exceeds the target, or a task/queue

@@ -114,7 +114,9 @@ class Scheduler:
         self.queue = queue or _default_queue_backend()
         self.persistence = persistence or _default_persistence_backend()
         self.results = results or _default_result_backend()
-        self.executor = executor or AsyncioExecutor(concurrency=self.config.worker_concurrency)
+        self.executor = executor or AsyncioExecutor(
+            concurrency=self.config.executor_concurrency()
+        )
         self.router = _normalize_router(routing, self.config)
         self.serializers = SerializerRegistry(
             json_allowed_imports=self.config.serialization_allowed_imports or None,
