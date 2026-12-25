@@ -99,6 +99,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Performance
 
+- Redis queue: claims read a per-queue priority index instead of scanning the
+  whole keyspace, so their cost no longer grows with stored records (idle claim
+  with 100,000 other keys: 163 ms -> 0.2 ms). Messages pushed by older versions
+  during a rolling upgrade are still found.
 - The #13 scheduler tick benchmark is reused as a regression test with a
   documented 250 ms CPU-median ceiling (see `docs/benchmarks.md`).
 - Web console: content-hashed `/assets/*` files are cached immutably
