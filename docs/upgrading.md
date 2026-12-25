@@ -151,6 +151,11 @@ Scheduling:
 - **Six-field cron expressions** follow the schedule's timezone. They were
   evaluated in UTC, so their runs move for every other timezone. Five-field
   expressions already did this.
+- **Composite triggers** whose cron or calendar member has a `ZoneInfo` ran that member in
+  UTC. Stored schedules keep doing so until they are stored again, for example by a
+  changed declaration; then their runs move.
+- A schedule whose next run cannot be computed is `paused`, with an error in the log. It
+  was retried forever without running. Correct it, then resume it.
 - When clocks go back, periodic expressions such as `*/30 * * * *` also run in the
   repeated hour. They paused for it.
 - `schedule_once` and `enqueue_at` with a time in the past run at once, subject to
@@ -226,6 +231,8 @@ Everything else is optional; without it the backend keeps the gaps of 0.3.0:
 | persistence | `save_scheduled_invocation()` | a one-off run without its schedule |
 | persistence | `compare_and_save_schedule()` | overwriting a concurrent schedule change |
 | persistence | `iter_workflows()` | events missing some suspended workflows |
+| persistence | `InvocationFilter.statuses` | `overlap_policy` missing an active run behind 50 finished ones |
+| persistence | `retention` | nothing; without it `retention_days` has no effect |
 | queue | `fenced_claims` and `claim=` | a stale worker acknowledging a message it lost |
 | coordination | `limit_hint` in `record_and_count()` | waiting tasks using up a sliding-window limit |
 | coordination | `lease_set_renew()`, `lease_set_try_add()` | tasks over 5 minutes exceeding a concurrency limit |
@@ -268,6 +275,9 @@ from a development version:
   save the token once under Settings. See [API token](web-console.md#api-token).
 - `DELETE /api/submissions/{id}` answers `409 not_cancellable` for a running task that
   was not asked to stop, for example because another process runs it. It answered 200.
+- Editing a paused schedule in the console, or with `PATCH /api/schedules/{id}`, keeps it
+  paused unless you send `"enabled": true`. `"max_runs": null` clears the limit also when
+  a trigger is sent with it.
 - The console API returns 422 for invalid queue names and for numbers and dates out
   of range. Submissions report a bad queue name as `validation_error`, no longer as
   `invalid_submission`.

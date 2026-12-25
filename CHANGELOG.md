@@ -24,10 +24,14 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   plugins: `taskflow` on PyPI is OpenStack's unrelated library.
 - **Six-field cron expressions change their fire times** for schedules in a timezone
   other than UTC; see Scheduling below.
+- **Composite triggers with a `ZoneInfo` on a cron or calendar member** change their fire
+  times once the schedule is stored again; see Scheduling below.
 - **Configuration that was ignored now applies**, or stops the process if it is
   invalid; see Configuration and command line below.
 - **Custom persistence backends must implement** `expected_revision` and the return
   value of `save_workflow_state()`; see Custom backends below.
+
+<!-- ### Security goes here: two entries to come. -->
 
 ### Added
 
@@ -37,7 +41,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   editor, runs with live status, submissions, workflows with their step graph, and
   the JSON API behind them with an OpenAPI document. With
   `TASKFLOW_WEBADMIN_API_TOKEN` set, every change needs the token; viewing schedules,
-  runs and workflows does not. See `docs/web-console.md`.
+  runs and workflows does not. An edit keeps a paused schedule paused, and
+  `"max_runs": null` in a `PATCH` clears the limit. See `docs/web-console.md`.
 - Remote submission: `RemoteClient` and `taskflow remote` submit tasks to a running
   console over HTTP, follow them and cancel pending ones. See
   `docs/remote-submission.md`.
@@ -52,6 +57,10 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
 
 #### Scheduling, tasks and events
 
+- `SchedulerConfig.retention_days` (`TASKFLOW_RETENTION_DAYS`) permanently deletes tasks,
+  with their attempts, results and checkpoints, that many days after they finished. Off
+  by default. Tasks that an unresolved dead letter, an unfinished workflow, a one-off
+  schedule or an idempotency key still needs are kept. See `docs/guides/reliability.md`.
 - Notifications about task and schedule events by Discord, Telegram and email, with
   `taskflow notify` to test a channel. See `docs/notifications.md`.
 - `scheduler.subscribe()` for in-process events: exact types, wildcard topics such as
@@ -178,6 +187,17 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   cron expressions and calendar rules no longer lose a fire.
 - Jittered intervals no longer lose runs that were shifted by more than
   `misfire_grace_seconds`, nor those of composite triggers.
+- The last run of a cron expression with a year field is no longer lost, nor is a due run
+  whose trigger fails to compute the run after it. A schedule whose next run cannot be
+  computed is `paused` with an error in the log, instead of being retried forever.
+- A cron or calendar member of a composite trigger keeps its timezone when it is given as a
+  `ZoneInfo`. It ran in UTC. Stored schedules keep running in UTC until they are stored
+  again. A `tzinfo` without a name raises `ValueError`.
+- A long exclusion in a composite trigger, such as twelve days of a schedule that runs
+  every minute, no longer ends the schedule for good.
+- Calendar rules with explicit dates more than five years ahead run.
+- `overlap_policy` sees an active run also when 50 newer ones have finished; the policy was
+  ignored then.
 - Composite `and` triggers end when a member has no more fires; they raised
   `AttributeError` and the schedule was retried forever. Exclusions of a nested
   composite are respected.
@@ -262,8 +282,9 @@ optional, and without it a backend keeps the gaps of 0.3.0. See
 `docs/development/custom_backend.md`.
 
 - Persistence: `renew_execution_lease()`, `claim_invocation()`,
-  `save_scheduled_invocation()`, `compare_and_save_schedule()`, `iter_workflows()`, and
-  the capabilities `fenced_transitions` and `transition_effects`.
+  `save_scheduled_invocation()`, `compare_and_save_schedule()`, `iter_workflows()`,
+  `InvocationFilter.statuses`, and the capabilities `fenced_transitions`,
+  `transition_effects` and `retention`.
 - Queue: the capability `fenced_claims`, with `claim=` on `acknowledge()` and
   `reject()`. The PostgreSQL queue raises `MessageNotFoundError` when it rejects a
   message that is not in flight, like the others.
@@ -277,6 +298,10 @@ optional, and without it a backend keeps the gaps of 0.3.0. See
   `SchedulerConfig.due_index_refresh_interval` (default `5.0` s).
 - Redis: an idle claim no longer scans the keyspace: 163 ms -> 0.2 ms with 100,000 other
   keys.
+- Redis: lists of invocations, events, dead letters and schedules are read in pipelines. A
+  page out of 100,000 invocations took 100,002 round trips and takes 3 without a filter.
+- The check behind `overlap_policy` reads unfinished runs only, so it no longer slows down
+  with every finished task.
 - Redis: recovery of crashed workers looks up unfinished tasks only. It read every stored
   execution every 5 seconds.
 - PostgreSQL: `overlap_policy` looks up the runs of a schedule by index instead of

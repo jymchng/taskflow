@@ -165,7 +165,7 @@ def _build_parser() -> argparse.ArgumentParser:
     task_list.add_argument("--limit", type=int, default=20)
     task_inspect = task_sub.add_parser("inspect", help="inspect one invocation", parents=[common])
     task_inspect.add_argument("task_id")
-    task_cancel = task_sub.add_parser("cancel", help="cancel an invocation")
+    task_cancel = task_sub.add_parser("cancel", help="cancel an invocation that has not started")
     task_cancel.add_argument("task_id")
     task_retry = task_sub.add_parser("retry", help="retry a failed invocation")
     task_retry.add_argument("task_id")
@@ -895,7 +895,17 @@ async def _dispatch_admin(args: argparse.Namespace, scheduler: Any) -> int:
         if args.action == "cancel":
             ok = await scheduler.handle_cancel(args.task_id)
             _emit(args, {"task_id": args.task_id, "cancelled": ok})
-            return 0 if ok else 1
+            if ok:
+                return 0
+            from taskflow.core.states import TaskState
+
+            status = (await scheduler.get_task(args.task_id)).status
+            if status in (TaskState.CLAIMED, TaskState.RUNNING):
+                return _fail(
+                    f"task {args.task_id} is {status.value} and was not cancelled",
+                    hint="only the process that runs a task can stop it; it runs on",
+                )
+            return _fail(f"task {args.task_id} is already {status.value}")
         if args.action == "retry":
             handle = await scheduler.retry_task(args.task_id)
             _emit(args, {"task_id": handle.id, "requeued": True})

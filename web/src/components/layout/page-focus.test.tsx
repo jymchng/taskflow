@@ -99,6 +99,10 @@ it("focuses the new page's heading after a link and after the palette", async ()
   await expectHeadingFocus("Schedules");
 
   await user.click(screen.getByRole("button", { name: /Jump to/ }));
+  // The palette takes focus one frame after it opens.
+  await waitFor(() =>
+    expect(screen.getByLabelText("Search destinations")).toHaveFocus(),
+  );
   await user.keyboard("New schedule{Enter}");
   await expectHeadingFocus("New schedule");
 });

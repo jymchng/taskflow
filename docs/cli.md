@@ -163,7 +163,7 @@ can then submit work with `taskflow remote` (see below).
 | --- | --- |
 | `task list [--status S] [--name N] [--queue Q] [--limit N]` | List invocations. |
 | `task inspect TASK_ID` | Show one invocation and its execution count. |
-| `task cancel TASK_ID` | Cancel an invocation. |
+| `task cancel TASK_ID` | Cancel an invocation that has not started. Exits `1` and says why if it is running or finished: only the process that runs a task can stop it. |
 | `task retry TASK_ID` | Re-enqueue a failed invocation. |
 | `task history TASK_ID [--limit N]` | Show attempts. |
 
@@ -286,9 +286,9 @@ taskflow remote cancel inv_123 --url http://127.0.0.1:8000
 
 Each `--arg` is parsed as JSON when valid (numbers, booleans, objects) and
 kept as a string otherwise. `remote cancel` prints the updated submission
-(status `cancelled`). A running submission is cancelled cooperatively: the
-command exits `0` and may still print `running`. Cancelling a finished
-submission exits `1` with the service's hint. Exit code `1` covers HTTP errors (unknown
+(status `cancelled`, or `running` when it was only asked to stop); cancelling a
+submission that finished, or runs in another process than the service, exits `1`
+with the service's hint. Exit code `1` covers HTTP errors (unknown
 task, bad arguments, unreachable service, not cancellable), `2` covers usage
 errors.
 

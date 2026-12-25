@@ -673,7 +673,10 @@ class WebAdminService:
         return [await self._submission_info(invocation) for invocation in page.items]
 
     async def cancel_submission(self, submission_id: str) -> SubmissionInfo:
-        """Cancel a still-pending submission; terminal ones are a conflict."""
+        """Cancel a submission that has not started, or stop one running here.
+
+        One that runs in another process, or has finished, is a conflict.
+        """
         invocation = await self._require_submission(submission_id)
         if invocation.is_terminal() or invocation.status in (
             TaskState.FAILED,
@@ -688,11 +691,17 @@ class WebAdminService:
         cancelled = await self.scheduler.handle_cancel(submission_id, actor="webadmin")
         if not cancelled:
             current = await self._require_submission(submission_id)
+            active = current.status in (TaskState.CLAIMED, TaskState.RUNNING)
             raise ApiError(
                 409,
                 "not_cancellable",
                 f"submission {submission_id!r} is already {current.status.value}",
-                hint="the invocation started and could not be cancelled",
+                hint=(
+                    "only the process that runs a task can stop it; this one runs in "
+                    "another process or is just finishing"
+                    if active
+                    else "it changed before it could be cancelled"
+                ),
             )
         return await self.get_submission(submission_id)
 
