@@ -12,6 +12,7 @@ from tests.contract.services import (
     require_postgres,
     reset_postgres,
 )
+from tests.fixtures.typed_args import TYPED_VALUES, describe
 
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
@@ -123,6 +124,60 @@ async def test_invocation_roundtrip(stack):
     assert loaded.kwargs == {"x": 2}
     assert loaded.status is TaskState.QUEUED
     assert loaded.tags == ("alpha",)
+
+
+@pytest.mark.parametrize("write", ["save", "idempotent"])
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_invocation_arguments_keep_their_types(stack, write):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    args = tuple(TYPED_VALUES.values())
+    invocation = make_invocation("typed").copy_with(args=args, kwargs=dict(TYPED_VALUES))
+    if write == "save":
+        await persistence.save_invocation(invocation)
+    else:
+        assert await persistence.insert_idempotent_invocation(
+            invocation, key="k", expires_at=datetime.now(tz=UTC) + timedelta(hours=1)
+        ) is None
+
+    loaded = await persistence.get_invocation("typed")
+    assert describe(loaded.args) == describe(args)
+    assert describe(loaded.kwargs) == describe(TYPED_VALUES)
+
+    # A state change and a second save of the loaded record keep them too.
+    changed = await persistence.transition_invocation(
+        "typed", to_status=TaskState.RUNNING, expected_from=frozenset({TaskState.QUEUED})
+    )
+    await persistence.save_invocation(changed)
+    loaded = await persistence.get_invocation("typed")
+    assert describe(loaded.args) == describe(args)
+    assert describe(loaded.kwargs) == describe(TYPED_VALUES)
+
+    await persistence.save_invocation(loaded.copy_with(args=(), kwargs={"x": "plain"}))
+    loaded = await persistence.get_invocation("typed")
+    assert (loaded.args, loaded.kwargs) == ((), {"x": "plain"})
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_schedule_arguments_keep_their_types(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    now = datetime.now(tz=UTC)
+    record = _due_schedule("typed", now - timedelta(seconds=1))
+    record.args = tuple(TYPED_VALUES.values())
+    record.kwargs = dict(TYPED_VALUES)
+    await persistence.save_schedule(record)
+
+    loaded = await persistence.get_schedule("typed")
+    listed = (await persistence.list_schedules()).items[0]
+    claimed = (
+        await persistence.claim_due_schedules(
+            now=now, scheduler_id="sched-a", lease_seconds=60, limit=5
+        )
+    )[0]
+    for found in (loaded, listed, claimed):
+        assert describe(found.args) == describe(tuple(TYPED_VALUES.values()))
+        assert describe(found.kwargs) == describe(TYPED_VALUES)
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)

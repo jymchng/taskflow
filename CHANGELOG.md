@@ -186,6 +186,11 @@ versions follow [Semantic Versioning](https://semver.org).
   fire is within the grace window; it used to run only that one. Fires beyond
   `misfire_catchup_limit` are counted as skipped, catch-up stops at `end_at`, and
   no policy dispatches more than `max_runs`.
+- Redis persistence: tasks receive their arguments with the types they were sent
+  with. Datetimes, tuples, bytes, sets, `Decimal`, `UUID`, `SecretRef` and the
+  other supported types arrived as strings or lists on direct runs, retries and
+  scheduled runs. Records of earlier versions still load, and instances of both
+  versions can share a database; see `docs/backends/redis.md`.
 
 ### Performance
 
