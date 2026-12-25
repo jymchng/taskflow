@@ -269,6 +269,11 @@ copies fire. They look exactly like schedules created with
 - If there are several, or the only one with the same trigger differs in
   another setting, the declaration is **not applied**. Nothing is added, the
   stored schedules go on as before, and a warning lists their ids.
+- 0.3.0 stored a composite trigger's `ZoneInfo` members as UTC. Such a schedule is
+  recognised too: it gets the declared timezone and keeps its id, pause and run
+  count. If another declaration of the task would have been stored alike, for
+  example the same times in two timezones, nothing is changed; a warning asks you to
+  delete these schedules, and the next start creates one for each declaration.
 
 To upgrade: stop all schedulers running the old version, back up the store, and
 start the new version **without changing the declarations in the same release**

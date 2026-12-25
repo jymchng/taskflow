@@ -208,6 +208,7 @@ def schedule(
             "composite= or on_event="
         )
     trigger: dict[str, Any]
+    trigger_of_0_3: dict[str, Any] | None = None
     if cron is not None:
         trigger = {"type": "cron", "expression": cron}
     elif every is not None:
@@ -221,11 +222,18 @@ def schedule(
     elif at is not None:
         trigger = {"type": "once", "run_at": at}
     elif composite is not None:
-        from taskflow.scheduler.composite import CompositeTrigger, composite_to_spec
+        from taskflow.scheduler.composite import (
+            CompositeTrigger,
+            composite_to_spec,
+            spec_stored_by_0_3,
+        )
 
         if not isinstance(composite, CompositeTrigger):
             raise ValueError("composite= requires a CompositeTrigger instance")
         trigger = composite_to_spec(composite)
+        old_trigger = spec_stored_by_0_3(composite)
+        if old_trigger != trigger:
+            trigger_of_0_3 = old_trigger
     elif on_event is not None:
         trigger = {"type": "event", "event_type": on_event}
     else:
@@ -252,6 +260,7 @@ def schedule(
         description=description,
         options=dict(options),
         key=key,
+        trigger_of_0_3=trigger_of_0_3,
     )
 
     def decorator(target: T) -> T:
