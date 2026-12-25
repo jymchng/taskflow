@@ -1914,6 +1914,30 @@ class PostgresCoordination(_PGBase):
         )
         return _update_count(status) > 0
 
+    async def lease_set_try_add(
+        self, key: str, member: str, *, limit: int, ttl: float, now: datetime
+    ) -> bool:
+        now_ts = to_utc(now).timestamp()
+
+        async def txn(cursor: Any) -> bool:
+            # Concurrent callers do not see each other's uncommitted members.
+            await cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"tf_lease_sets:{key}",)
+            )
+            await cursor.execute(
+                "DELETE FROM tf_lease_sets WHERE key=%s AND expires <= %s", (key, now_ts)
+            )
+            await cursor.execute(
+                """INSERT INTO tf_lease_sets (key, member, expires)
+                   SELECT %s, %s, %s
+                   WHERE (SELECT COUNT(*) FROM tf_lease_sets WHERE key=%s) < %s
+                   ON CONFLICT (key, member) DO NOTHING""",
+                (key, member, now_ts + ttl, key, limit),
+            )
+            return bool(cursor.rowcount > 0)
+
+        return bool(await self._transaction(txn))
+
     async def lease_set_renew(
         self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
     ) -> None:

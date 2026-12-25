@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
@@ -285,12 +286,18 @@ class LimitsEnforcer:
             except BaseException:
                 await _finish(self._drop_lease(key, execution_id))
                 raise
-            await asyncio.sleep(self._poll)
+            # Not all at once: see the fallback in _try_lease_set.
+            await asyncio.sleep(self._poll * random.uniform(0.5, 1.5))
             now = await self._coordination_now()
 
     async def _try_lease_set(self, key: str, limit: int, execution_id: str, now: Any) -> bool:
         assert self._coordination is not None
         ttl = self._slot_ttl
+        try_add = getattr(self._coordination, "lease_set_try_add", None)
+        if try_add is not None:
+            return bool(await try_add(key, execution_id, limit=limit, ttl=ttl, now=now))
+        # Third-party backend predating the atomic call. Attempts that ask at the
+        # same time can all see too many entries, and all have to try again.
         if not await self._coordination.lease_set_add(key, execution_id, ttl=ttl, now=now):
             return False
         if await self._coordination.lease_set_count(key, now=now) <= limit:

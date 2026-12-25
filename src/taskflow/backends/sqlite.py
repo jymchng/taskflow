@@ -2175,6 +2175,25 @@ class SQLiteCoordination:
 
         return await self._db.run(_write)
 
+    async def lease_set_try_add(
+        self, key: str, member: str, *, limit: int, ttl: float, now: datetime
+    ) -> bool:
+        def _write() -> bool:
+            def txn(conn: sqlite3.Connection) -> bool:
+                now_ts = _db_now(conn)
+                conn.execute("DELETE FROM lease_sets WHERE expires <= ?", (now_ts,))
+                cursor = conn.execute(
+                    """INSERT OR IGNORE INTO lease_sets (key, member, expires)
+                       SELECT ?, ?, ?
+                       WHERE (SELECT COUNT(*) FROM lease_sets WHERE key=?) < ?""",
+                    (key, member, now_ts + ttl, key, limit),
+                )
+                return cursor.rowcount > 0
+
+            return bool(self._db.transaction(txn))
+
+        return bool(await self._db.run(_write))
+
     async def lease_set_renew(
         self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
     ) -> None:

@@ -91,7 +91,9 @@ backend is first-class: implement the protocol, pass the suite, ship it.
 - **Concurrency slots**: a coordination backend shared between workers should
   implement `lease_set_renew(leases, *, ttl, now)` (see `backends/base.py`),
   which workers call with each heartbeat. Without it a task that runs longer than
-  5 minutes loses its slots, and more tasks run than the limit allows.
+  5 minutes loses its slots, and more tasks run than the limit allows. Also
+  implement `lease_set_try_add(key, member, *, limit, ttl, now)` as one atomic
+  operation. Without it many waiting tasks can hold each other up for long.
 - **Fenced transitions**: declare `fenced_transitions=True` in
   `PersistenceCapabilities` only if `transition_invocation(owner=...)` checks,
   atomically with the status, that `owner.execution_id` is running under
