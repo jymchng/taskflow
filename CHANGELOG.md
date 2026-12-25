@@ -51,6 +51,10 @@ versions follow [Semantic Versioning](https://semver.org).
   live server: rows are now mapped to dictionaries consistently, delayed
   messages become claimable when due, the transactional outbox insert matches
   its placeholders, and `PostgresCoordination` gained `connect()`/`now()`.
+- Web console: jumping to another page with the command palette (Ctrl/Cmd+K)
+  now asks before discarding unsaved schedule changes, as links do, and a
+  failed background refresh no longer replaces the schedule page and drops an
+  open edit.
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
