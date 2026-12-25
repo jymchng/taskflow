@@ -33,6 +33,9 @@ x-webadmin-environment: &webadmin-environment
   TASKFLOW_WEBADMIN_DATABASE: /data/taskflow.sqlite3
   # Empty means "unset" and keeps the documented open localhost default.
   TASKFLOW_WEBADMIN_API_TOKEN: ${TASKFLOW_WEBADMIN_API_TOKEN:-}
+  # Names other than localhost that the console answers to, such as "web" for
+  # other containers. Empty: none without a token, any with one.
+  TASKFLOW_WEBADMIN_ALLOWED_HOSTS: ${TASKFLOW_WEBADMIN_ALLOWED_HOSTS:-}
   TASKFLOW_WEBADMIN_TITLE: ${TASKFLOW_WEBADMIN_TITLE:-taskflow web console}
   # Mount a built SPA (web/dist) into the container and point this at it when
   # you want the console UI served by the same process:

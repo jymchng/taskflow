@@ -120,7 +120,7 @@ await scheduler.schedule_cron(build_report, cron="0 */6 * * *")
 
 Five-field expressions with ranges, steps, lists, month/weekday names, the
 cron dom/dow OR rule, and timezone-aware evaluation. Six-field/extended syntax
-delegates to croniter when `taskflow[cron]` is installed; it follows the same
+delegates to croniter when `aiotaskflow[cron]` is installed; it follows the same
 timezone and DST rules.
 
 When clocks change, each instant fires at most once:
@@ -283,7 +283,7 @@ delete the others:
 
 ```bash
 taskflow schedule list --json
-taskflow schedule delete <schedule-id>
+taskflow schedule delete <schedule-id> --yes
 ```
 
 The console and `scheduler.delete_schedule(id)` do the same, also for Redis and

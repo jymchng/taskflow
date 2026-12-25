@@ -2,7 +2,7 @@
 
 Scope (PRD 18.4): durable distributed deployments, transactional task
 management, persistent scheduling. Requires ``psycopg[binary,pool]``
-(``pip install taskflow[postgres]``) and PostgreSQL 14+.
+(``pip install aiotaskflow[postgres]``) and PostgreSQL 14+.
 
 Atomicity comes from real transactions:
 
@@ -375,7 +375,7 @@ class _PGBase:
             from psycopg_pool import AsyncConnectionPool
         except ImportError as exc:
             raise BackendUnavailableError(
-                "the postgres backend requires psycopg: pip install taskflow[postgres]"
+                "the postgres backend requires psycopg: pip install aiotaskflow[postgres]"
             ) from exc
         pool = AsyncConnectionPool(
             self._dsn,

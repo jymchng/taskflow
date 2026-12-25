@@ -137,13 +137,13 @@ def test_doctor_missing_web_and_tracing_extras_are_not_fatal(capsys, monkeypatch
     assert payload["healthy"] is True
     checks = payload["checks"]
     assert checks["fastapi"]["status"] == "optional"
-    assert checks["fastapi"]["hint"] == "pip install 'taskflow[web]'"
+    assert checks["fastapi"]["hint"] == "pip install 'aiotaskflow[web]'"
     assert checks["uvicorn"]["status"] == "optional"
-    assert checks["uvicorn"]["hint"] == "pip install 'taskflow[web]'"
+    assert checks["uvicorn"]["hint"] == "pip install 'aiotaskflow[web]'"
     assert checks["opentelemetry"]["status"] == "optional"
-    assert checks["opentelemetry"]["hint"] == "pip install 'taskflow[tracing]'"
-    assert "pip install 'taskflow[web]'" in payload["hints"]
-    assert "pip install 'taskflow[tracing]'" in payload["hints"]
+    assert checks["opentelemetry"]["hint"] == "pip install 'aiotaskflow[tracing]'"
+    assert "pip install 'aiotaskflow[web]'" in payload["hints"]
+    assert "pip install 'aiotaskflow[tracing]'" in payload["hints"]
 
 
 def test_doctor_text_lists_web_and_tracing_extras(capsys, monkeypatch):
@@ -152,8 +152,8 @@ def test_doctor_text_lists_web_and_tracing_extras(capsys, monkeypatch):
     code, out, _ = _run(capsys, "doctor")
     assert code == 0
     assert "optional integrations missing" in out
-    assert "pip install 'taskflow[web]'" in out
-    assert "pip install 'taskflow[tracing]'" in out
+    assert "pip install 'aiotaskflow[web]'" in out
+    assert "pip install 'aiotaskflow[tracing]'" in out
 
 
 def test_doctor_fails_on_unsupported_python(capsys, monkeypatch):
@@ -252,7 +252,7 @@ def test_web_serve_missing_extra_has_hint(capsys, monkeypatch):
     assert code == 1
     assert out == ""
     assert err.startswith("error:")
-    assert "pip install 'taskflow[web]'" in err
+    assert "pip install 'aiotaskflow[web]'" in err
     assert "Traceback" not in err
 
 

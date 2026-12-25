@@ -66,6 +66,7 @@ sudo systemctl edit taskflow-worker@1        # override TimeoutStopSec etc.
 
 ## Upgrades
 
-Rolling restart is safe: stop workers (drain), deploy, start. Schedules keep
+For 0.3.0 to 0.4.0, stop all processes first: see [upgrading.md](../upgrading.md).
+Otherwise a rolling restart is safe: stop workers (drain), deploy, start. Schedules keep
 firing — any scheduler instance left running continues dispatching; missed
 fires follow the schedule's misfire policy when the scheduler resumes.

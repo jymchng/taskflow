@@ -4,8 +4,8 @@ Backends are imported explicitly so the core package stays dependency-free::
 
     from taskflow.backends.memory import MemoryQueue, MemoryPersistence
     from taskflow.backends.sqlite import SQLiteQueue, SQLitePersistence
-    from taskflow.backends.redis import RedisQueue          # needs taskflow[redis]
-    from taskflow.backends.postgres import PostgresPersistence  # needs taskflow[postgres]
+    from taskflow.backends.redis import RedisQueue          # needs aiotaskflow[redis]
+    from taskflow.backends.postgres import PostgresPersistence  # needs aiotaskflow[postgres]
 
 Each backend family provides up to four components sharing one connection
 (queues, persistence, results, coordination primitives); see

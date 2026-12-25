@@ -26,7 +26,7 @@ def test_spa_fallback_and_assets(tmp_path: Path) -> None:
         scheduler_enabled=False,
     )
     app = create_app(settings)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         root = client.get("/")
         assert root.status_code == 200
         assert 'id="app"' in root.text
@@ -44,7 +44,7 @@ def test_spa_fallback_and_assets(tmp_path: Path) -> None:
 def test_missing_dist_returns_error_envelope(tmp_path: Path) -> None:
     settings = Settings(data_dir=tmp_path / "data", scheduler_enabled=False)
     app = create_app(settings)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         response = client.get("/dashboard")
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "not_found"
@@ -57,7 +57,7 @@ def test_cache_headers_for_shell_and_hashed_assets(tmp_path: Path) -> None:
         scheduler_enabled=False,
     )
     app = create_app(settings)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         asset = client.get("/assets/app.js")
         assert asset.status_code == 200
         assert asset.headers["cache-control"] == "public, max-age=31536000, immutable"
@@ -81,7 +81,9 @@ def test_a_path_no_file_can_have_is_not_found(tmp_path: Path, prefix: str, name:
     settings = Settings(
         data_dir=tmp_path / "data", web_dist_dir=_dist(tmp_path), scheduler_enabled=False
     )
-    with TestClient(create_app(settings), raise_server_exceptions=False) as client:
+    with TestClient(
+        create_app(settings), base_url="http://localhost", raise_server_exceptions=False
+    ) as client:
         response = client.get(prefix + name)
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"

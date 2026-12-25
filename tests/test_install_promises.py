@@ -155,3 +155,45 @@ def test_system_install_skips_a_python_only_its_owner_can_reach(installer):
     )
     assert "Using system Python" in installer.run("--dry-run").stdout
     assert "Using system Python" not in installer.run("--dry-run", "--system").stdout
+
+
+def test_uv_install_replaces_the_one_under_the_old_package_name(installer):
+    tools = installer.prefix / "share" / "uv" / "tools"
+    for name in ("taskflow", "someone-elses"):
+        (tools / name).mkdir(parents=True)
+        (tools / name / "uv-receipt.toml").touch()
+    installer.command("python3", f'exec "{sys.executable}" "$@"')
+    installer.command(
+        "uv",
+        'echo "uv $*"; [ "$1" != tool ] || { mkdir -p "$UV_TOOL_BIN_DIR"; '
+        'printf "#!/bin/sh\\necho taskflow 0\\n" > "$UV_TOOL_BIN_DIR/taskflow"; '
+        'chmod +x "$UV_TOOL_BIN_DIR/taskflow"; }',
+    )
+    assert installer.run("--dry-run").returncode == 0
+    assert (tools / "taskflow").exists()
+
+    result = installer.run()
+
+    assert result.returncode == 0, result.stderr
+    assert "tool uninstall aiotaskflow" in result.stdout
+    assert (installer.prefix / "bin" / "taskflow").exists()
+    assert not (tools / "taskflow").exists()
+    assert (tools / "someone-elses").exists()
+
+
+def test_pip_install_removes_the_old_package_name_first(installer):
+    installer.command("python3", PYTHON)
+    python = installer.venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\necho "pip: $*"\n', encoding="utf-8")
+    python.chmod(0o755)
+    cli = installer.venv / "bin" / "taskflow"
+    cli.write_text("#!/bin/sh\necho taskflow 0\n", encoding="utf-8")
+    cli.chmod(0o755)
+
+    result = installer.run("--no-uv")
+
+    assert result.returncode == 0, result.stderr
+    calls = [line for line in result.stdout.splitlines() if line.startswith("pip: -m pip")]
+    assert calls[0] == "pip: -m pip uninstall --yes taskflow"
+    assert calls[1].startswith("pip: -m pip install --upgrade ")
