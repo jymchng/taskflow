@@ -43,6 +43,11 @@ scheduler = Scheduler(
 - `taskflow:sch:due` holds active schedules only, scored by the time they become
   claimable (the due time, or the lease expiry while claimed). One claim script
   call examines at most the claim limit plus 1000 entries.
+- `taskflow:q:{queue}:priorities` indexes the priorities in use, so claims do not
+  scan the keyspace. To find messages pushed by versions without the index, one
+  client scans every 10 seconds. During a rolling upgrade, a priority seen only
+  on an old instance can therefore wait about 11 seconds the first time;
+  priority 0 and priorities already indexed are found at once.
 - Delivery counters live in `taskflow:q:{queue}:deliveries` hashes.
 - Persistence data is hash-per-record with index sets; consider Redis AOF
   persistence for durability, and expect O(n) scans for filtered admin lists.
