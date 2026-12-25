@@ -158,6 +158,16 @@ versions follow [Semantic Versioning](https://semver.org).
   `Europe`, return 422 instead of 500. The bounds are in the OpenAPI document
   and `docs/web-console.md`; `priority` and `max_runs` are limited to 32 bits,
   which PostgreSQL requires.
+- Cron and daylight saving time: when clocks go back, periodic expressions such
+  as `*/15 * * * *` run through both passes of the repeated hour instead of
+  pausing for it, and a schedule first evaluated inside that hour no longer
+  fires on every tick. Fixed local times such as `30 1 * * *` still fire once.
+  When clocks go forward, no skipped local time is dropped any more.
+- Six-field cron expressions (croniter) are evaluated in the schedule's
+  timezone. They were evaluated in UTC, so **their fire times change** for
+  schedules in any other timezone.
+- Calendar rules no longer lose a fire when clocks go forward: with daily times
+  02:15 and 03:00, the skipped 02:15 ran at 03:15 and 03:00 never ran.
 
 ### Performance
 
