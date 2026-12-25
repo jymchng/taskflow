@@ -13,7 +13,9 @@ acks a message only after:
    atomic compare-and-set, **and**
 2. the result record is durably persisted, **and**
 3. the execution record is finalized (fence-checked). It stays running until
-   then, so an attempt that dies earlier is still found by recovery.
+   then, so an attempt that dies earlier is still found by recovery (on Redis,
+   [some passes later](../backends/redis.md#operational-notes) if its invocation
+   had already finished).
 
 Crash windows and their consequences:
 
