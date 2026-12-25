@@ -151,7 +151,7 @@ pip install -e ".[all]"              # every runtime integration
 Without a checkout, install a release by its tag:
 
 ```bash
-pip install "aiotaskflow[redis] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.4.0.tar.gz"
+pip install "aiotaskflow[web] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.4.0.tar.gz"
 ```
 
 `aiotaskflow` is not on PyPI yet, so `pip install aiotaskflow` finds nothing in a

@@ -182,7 +182,7 @@ def test_uv_install_replaces_the_one_under_the_old_package_name(installer):
 
 
 def test_pip_install_removes_the_old_package_name_first(installer):
-    installer.command("python3", f'exec "{sys.executable}" "$@"')
+    installer.command("python3", PYTHON)
     python = installer.venv / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.write_text('#!/bin/sh\necho "pip: $*"\n', encoding="utf-8")

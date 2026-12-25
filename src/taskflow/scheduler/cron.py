@@ -23,7 +23,7 @@ DST transitions:
   (``30 1 * * *``) names fixed local times, which fire in the first pass only.
 
 Extended (second-granularity / 6-field) syntax is available through the
-optional ``croniter`` integration (``taskflow[cron]``); see ``CronTrigger``.
+optional ``croniter`` integration (``aiotaskflow[cron]``); see ``CronTrigger``.
 croniter only matches local wall-clock times there; the timezone and DST rules
 above are the same.
 """

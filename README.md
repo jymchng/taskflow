@@ -151,7 +151,7 @@ pip install -e ".[dev]"              # tests, linting and type checking
 `taskflow`. It is not on PyPI yet, and `taskflow` there is OpenStack's unrelated
 library, so do not `pip install taskflow`. To install a release without a
 checkout, name its tag:
-`pip install "aiotaskflow[redis] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.4.0.tar.gz"`.
+`pip install "aiotaskflow[web] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.4.0.tar.gz"`.
 
 The installer's flags, what it puts where, and uninstall steps are documented
 in [docs/installation.md](docs/installation.md).
