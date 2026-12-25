@@ -398,9 +398,16 @@ class WorkflowRuntime:
             },
             "status": "running",
         }
-        await self._scheduler.persistence.save_workflow_state(workflow_id, document)
+        # The first save already holds the first steps' reservations: until then
+        # nobody else can see the workflow, so there is no state to compare with.
+        persistence = self._scheduler.persistence
+        effects = _Effects(now=await persistence.now())
+        await self._advance(document, effects)
+        await persistence.save_workflow_state(workflow_id, document)
         try:
-            await self.advance(workflow_id)
+            # Read back: tasks get their arguments in the form the store keeps.
+            saved = await persistence.get_workflow_state(workflow_id)
+            await self._run_effects(workflow_id, saved or document, effects)
         except Exception:
             # The caller gets no handle, so recovery must not run it later.
             await self.cancel(workflow_id)
