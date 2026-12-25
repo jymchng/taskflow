@@ -50,6 +50,10 @@ versions follow [Semantic Versioning](https://semver.org).
   database. They went to a discarded in-memory queue, which left invocations
   `queued` forever. `queue_limits`, `global_concurrency` and
   `rate_wait_timeout` from the config file now also apply there.
+- Redis persistence: paused, disabled, completed or leased schedules no longer
+  starve due ones. The due set now holds active schedules only and each claim
+  call examines a bounded number of entries; sets filled by earlier versions
+  drain by themselves.
 - PostgreSQL backend parity found by running the contract suites against a
   live server: rows are now mapped to dictionaries consistently, delayed
   messages become claimable when due, the transactional outbox insert matches

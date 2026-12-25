@@ -148,10 +148,23 @@ end
 return 0
 """
 
+# Due entries one claim script call may examine on top of its claim limit.
+_CLAIM_SCAN_BUDGET = 1000
+
+# The due set holds active schedules only, scored by the time they become
+# claimable. Every examined entry therefore leaves the due range: it is claimed
+# or leased elsewhere (rescored to its lease expiry) or not active (removed), so
+# entries that cannot be claimed never hide the ones behind them.
+# Returns {examined, claimed ids}.
 _LUA_CLAIM_SCHEDULES = """
+local now = tonumber(ARGV[1])
+local limit = tonumber(ARGV[4])
 local claimed = {}
-local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]), 'LIMIT', 0, tonumber(ARGV[4]))
+local examined = 0
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, limit + tonumber(ARGV[5]))
 for _, id in ipairs(due) do
+  if #claimed >= limit then break end
+  examined = examined + 1
   local key = KEYS[2] .. ':' .. id
   local status_raw = redis.call('HGET', key, 'status')
   local status = nil
@@ -163,14 +176,32 @@ for _, id in ipairs(due) do
     local lease_raw = redis.call('HGET', key, 'lease_expires')
     local lease_expires = nil
     if lease_raw and lease_raw ~= 'null' then lease_expires = tonumber(cjson.decode(lease_raw)) end
-    local free = (locked_by == nil or locked_by == '') or (lease_expires == nil) or (lease_expires <= tonumber(ARGV[1]))
+    local free = (locked_by == nil or locked_by == '') or (lease_expires == nil) or (lease_expires <= now)
     if free then
-      redis.call('HSET', key, 'locked_by', cjson.encode(ARGV[2]), 'lease_expires', cjson.encode(tonumber(ARGV[1]) + tonumber(ARGV[3])))
+      lease_expires = now + tonumber(ARGV[3])
+      redis.call('HSET', key, 'locked_by', cjson.encode(ARGV[2]), 'lease_expires', cjson.encode(lease_expires))
       table.insert(claimed, id)
     end
+    redis.call('ZADD', KEYS[1], lease_expires, id)
+  else
+    redis.call('ZREM', KEYS[1], id)
   end
 end
-return claimed
+return {examined, claimed}
+"""
+
+_LUA_SCHEDULE_STATUS = """
+local key = KEYS[1]
+if redis.call('EXISTS', key) == 0 then return 0 end
+redis.call('HSET', key, 'status', cjson.encode(ARGV[1]))
+redis.call('HINCRBY', key, 'revision', 1)
+local next_run = redis.call('HGET', key, 'next_run_at')
+if ARGV[1] == 'active' and next_run and next_run ~= 'null' then
+  redis.call('ZADD', KEYS[2], next_run, ARGV[2])
+else
+  redis.call('ZREM', KEYS[2], ARGV[2])
+end
+return 1
 """
 
 _LUA_RELEASE_SCHEDULE = """
@@ -186,7 +217,11 @@ end
 redis.call('HSET', key, 'locked_by', cjson.encode(''), 'next_run_at', cjson.encode(tonumber(ARGV[2])), 'run_count', cjson.encode(tonumber(ARGV[3])), 'last_run_at', cjson.encode(tonumber(ARGV[4])), 'updated_at', cjson.encode(tonumber(ARGV[5])))
 redis.call('HINCRBY', key, 'revision', 1)
 if ARGV[6] ~= '' then redis.call('HSET', key, 'status', cjson.encode(ARGV[6])) end
-redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), KEYS[3])
+if redis.call('HGET', key, 'status') == cjson.encode('active') then
+  redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), KEYS[3])
+else
+  redis.call('ZREM', KEYS[2], KEYS[3])
+end
 return 1
 """
 
@@ -1033,12 +1068,16 @@ class RedisPersistence(_RedisBase):
             "overlap_policy": record.overlap_policy,
             "tenant": record.tenant,
         }
-        await self._hset_json(key, mapping)
-        if record.next_run_at is not None:
-            await self.client.zadd(self.key("sch", "due"), {record.id: record.next_run_at.timestamp()})
+        # One transaction: a due entry must never disagree with the stored status,
+        # or a concurrent resume could be dropped from the due set.
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
+        if record.status is ScheduleStatus.ACTIVE and record.next_run_at is not None:
+            pipe.zadd(self.key("sch", "due"), {record.id: record.next_run_at.timestamp()})
         else:
-            await self.client.zrem(self.key("sch", "due"), record.id)
-        await self.client.sadd(self.key("sch", "all"), record.id)
+            pipe.zrem(self.key("sch", "due"), record.id)
+        pipe.sadd(self.key("sch", "all"), record.id)
+        await pipe.execute()
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         mapping = await self.client.hgetall(self.key("sch", schedule_id))
@@ -1113,15 +1152,15 @@ class RedisPersistence(_RedisBase):
         return Page(items=records[offset : offset + limit], total=total, offset=offset, limit=limit)
 
     async def update_schedule_status(self, schedule_id: str, status: ScheduleStatus) -> bool:
-        key = self.key("sch", schedule_id)
-        exists = await self.client.exists(key)
-        if not exists:
-            return False
-        pipe = self.client.pipeline(transaction=True)
-        pipe.hset(key, "status", json.dumps(status.value))
-        pipe.hincrby(key, "revision", 1)
-        await pipe.execute()
-        return True
+        result = await self._eval(
+            _LUA_SCHEDULE_STATUS,
+            2,
+            self.key("sch", schedule_id),
+            self.key("sch", "due"),
+            status.value,
+            schedule_id,
+        )
+        return bool(int(result or 0))
 
     async def delete_schedule(self, schedule_id: str) -> bool:
         key = self.key("sch", schedule_id)
@@ -1136,18 +1175,26 @@ class RedisPersistence(_RedisBase):
     async def claim_due_schedules(
         self, *, now: datetime, scheduler_id: str, lease_seconds: float, limit: int = 100
     ) -> list[ScheduleRecord]:
-        result = await self._eval(
-            _LUA_CLAIM_SCHEDULES,
-            2,
-            self.key("sch", "due"),
-            self.key("sch"),
-            to_utc(now).timestamp(),
-            scheduler_id,
-            lease_seconds,
-            limit,
-        )
+        budget = _CLAIM_SCAN_BUDGET
+        while True:
+            examined, claimed_ids = await self._eval(
+                _LUA_CLAIM_SCHEDULES,
+                2,
+                self.key("sch", "due"),
+                self.key("sch"),
+                to_utc(now).timestamp(),
+                scheduler_id,
+                lease_seconds,
+                limit,
+                budget,
+            )
+            # Only unclaimable entries so far, and maybe more behind them: go on
+            # in a new call so other clients get served in between. Each full
+            # call takes its entries out of the due range, so this terminates.
+            if claimed_ids or int(examined) < limit + budget:
+                break
         claimed: list[ScheduleRecord] = []
-        for schedule_id in result or []:
+        for schedule_id in claimed_ids:
             record = await self.get_schedule(schedule_id)
             if record is not None:
                 record.locked_by = scheduler_id
