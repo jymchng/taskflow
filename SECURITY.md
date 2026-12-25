@@ -8,8 +8,8 @@ properties the framework does and does not provide.
 
 | Version | Supported |
 |---|---|
-| 0.2.x | Yes — fixes land in the latest 0.2.x release |
-| < 0.2 | No |
+| 0.4.x | Yes — fixes land in the latest 0.4.x release |
+| < 0.4 | No |
 
 The `main` branch is the development line. Because the project is still 0.x,
 minor releases may contain breaking changes; the public API and compatibility

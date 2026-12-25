@@ -56,6 +56,7 @@ delivery semantics in production.
 - [Errors](errors.md) — exception hierarchy, structured hints and context, and aggregated configuration validation.
 - [FAQ](FAQ.md) — common questions answered from the codebase, not marketing.
 - [Glossary](GLOSSARY.md) — task, lease, fencing, outbox, saga, tenant and the rest of the vocabulary.
+- [Upgrading](upgrading.md) — from 0.3.0 to 0.4.0: steps, behaviour changes, custom backends and what is not repaired.
 - [Releases](RELEASES.md) — release and tag history, with highlights drawn from the changelog.
 - [Roadmap and status](ROADMAP.md) — what each release delivered and what remains open, without dates or promises.
 - [Benchmarks](benchmarks.md) — recorded microbenchmark numbers and how to read them.

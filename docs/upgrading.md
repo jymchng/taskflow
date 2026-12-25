@@ -1,0 +1,235 @@
+# Upgrading from 0.3.0 to 0.4.0
+
+The short version: stop **every** 0.3.0 process, back up the store, start 0.4.0
+without editing your `@schedule()` declarations. Do not run the two versions side
+by side.
+
+<!-- TODO(#389): replace the interim test results in this file with the final
+report: Redis mixed run, going back to 0.3.0, PostgreSQL unfinished work. -->
+
+**What was tested.** Small stores written by 0.3.0 (about 35 tasks, 16 schedules
+and 6 workflows, some of them unfinished) were opened with a development version of
+0.4.0. On SQLite and Redis 7 the checked records stayed readable and unfinished
+work completed. Tasks that were running when 0.3.0 was killed ran again. Larger
+stores were not tested. Try the upgrade on a copy of yours first.
+
+## Before
+
+1. **Check the configuration of command-line processes.** 0.3.0 ignored some
+   settings that now take effect, and accepted some that now stop the process. In
+   an environment with 0.4.0 and the same `TASKFLOW_*` variables, run:
+
+   ```bash
+   taskflow --config taskflow.toml config validate
+   taskflow --config taskflow.toml config show
+   ```
+
+   | Setting | 0.3.0 | 0.4.0 |
+   | --- | --- | --- |
+   | `backend` other than `memory` or `sqlite` | ran in memory, reported healthy | error |
+   | `[taskflow.worker]` | ignored | applied; an unknown key is an error |
+   | `TASKFLOW_*` variables | ignored | override the file, except `backend` and `sqlite_path` |
+   | a value of the wrong type, such as `tick_interval = "2"` | unclear error | error that names the field |
+   | `worker start` without `--queues` | queue `default` | configured worker queues, else `default_queue` |
+   | `worker start --concurrency` above 10 | at most 10 tasks at once | the number you set |
+
+   Check that the last one does not overload your database or the services your
+   tasks call.
+
+2. **Check the application code** against
+   [behaviour changes](#behaviour-changes) and, if you have your own backend,
+   [custom backends](#custom-backends).
+
+3. **List work that 0.3.0 has already lost.** The upgrade does not repair it; see
+   [what is not repaired](#what-is-not-repaired).
+
+4. **Plan downtime.** All schedulers and workers are down together from the last
+   stop to the first start. Fires that fall due meanwhile follow each schedule's
+   misfire policy. A schedule with `misfire_policy="fire_all"` can then run up to
+   `misfire_catchup_limit` fires (50 by default).
+
+## During
+
+1. Stop producers, then all schedulers, then all workers, with SIGTERM. Workers
+   finish or hand back their tasks within `drain_grace` (30 s by default). Check
+   that no 0.3.0 process is left.
+2. Back up the store.
+   - SQLite: copy the database file together with its `-wal` and `-shm` files.
+   - Redis: take a snapshot (`BGSAVE`, or your provider's backup).
+   - PostgreSQL: `pg_dump`.
+3. Install 0.4.0 everywhere.
+4. Start **one** scheduler. It updates the store when it connects:
+   - SQLite: schema version 2 becomes 4. This adds a column and an index and
+     rewrites no rows.
+   - Redis: no conversion step.
+   - PostgreSQL: see [below](#postgresql).
+5. Read its log for warnings about `@schedule()` declarations (next section), then
+   start the other schedulers, the workers and the producers.
+
+If you deployed the 0.3.0 Kubernetes example, delete its `taskflow-scheduler` and
+`taskflow-worker` Deployments yourself. The new manifest has one Deployment named
+`taskflow` and does not replace them. In the old one every pod had its own
+in-memory store, so there is no data to move.
+
+### PostgreSQL
+
+As released, 0.3.0 cannot enqueue tasks or save schedules on PostgreSQL (every
+call fails with `TypeError: tuple indices must be integers`). You need this section
+only if you patched 0.3.0 or ran a development version.
+
+The first start converts the JSON columns of `tf_checkpoints` and `tf_events` from
+`JSONB` to `TEXT`. PostgreSQL rewrites both tables under an exclusive lock, so
+nothing can read or write them meanwhile, and it needs free disk space for a second
+copy. A start that converted 250,000 events (102 MB) took 11 s on a busy 4-core
+machine, and up to 20 s with two processes starting together. If it is interrupted,
+the next start does it again. Your own SQL on these columns needs a cast, for
+example `payload_json::jsonb ->> 'key'`.
+
+An index on `tf_workflows` is also added, which blocks writes to that table while
+it is built.
+
+## After
+
+1. **Duplicate schedules.** 0.3.0 stored another copy of each `@schedule()`
+   declaration on every scheduler start, and all copies fire. 0.4.0 stops adding
+   them but never deletes any. If a scheduler warns that a declaration "was not
+   applied", keep one of the listed schedules, delete the others with
+   `taskflow schedule delete <id>`, and restart one scheduler. Until then all
+   copies keep running. See [Copies left by earlier
+   versions](guides/scheduling.md#copies-left-by-earlier-versions).
+2. **Do not change a declaration in the same release.** An edited one cannot be
+   matched to its old copies, so one more schedule is added.
+3. Look at failed tasks and dead letters: `taskflow task list --status failed` and
+   `taskflow dead-letter list`. Payloads that are too large and arguments that
+   cannot be read now show up there.
+4. Check that `taskflow schedule list` shows the next runs you expect, above all
+   for six-field cron expressions.
+
+(The `taskflow` command reads SQLite only. On Redis and PostgreSQL use the
+`Scheduler` methods.)
+
+## No rolling upgrade
+
+Older processes do not take part in the new checks. While one of them runs:
+
+- tasks and workflow steps can run twice (seen on SQLite and PostgreSQL);
+- one-off runs that a 0.3.0 scheduler reaches late are dropped, also those that
+  0.4.0 created;
+- each start of a 0.3.0 scheduler adds copies of its `@schedule()` declarations;
+- a cancelled task can still run, and a retry or dead letter can be lost;
+- on SQLite, four tasks in one test ended `queued` without a message, so they never
+  ran. The cause is not known;
+- on PostgreSQL, starting both versions at the same moment can deadlock.
+
+**Going back to 0.3.0** has not been tested on its own. Restore the backup from
+step 2; work done since then is lost.
+
+## Behaviour changes
+
+Scheduling:
+
+- **Six-field cron expressions** follow the schedule's timezone. They were
+  evaluated in UTC, so their runs move for every other timezone. Five-field
+  expressions already did this.
+- When clocks go back, periodic expressions such as `*/30 * * * *` also run in the
+  repeated hour. They paused for it.
+- `schedule_once` and `enqueue_at` with a time in the past run at once, subject to
+  the misfire policy. They never ran. A time without a timezone is read as UTC, as
+  before, so a naive local time can now start a run immediately.
+- A schedule's first fire is no longer dropped when the scheduler reaches it late.
+- `misfire_policy="fire_all"` runs the whole backlog. It ran only the latest fire
+  when that one was within `misfire_grace_seconds`.
+
+Tasks and workers:
+
+- Arguments larger than `payload_max_bytes` (1 MB by default) are refused with
+  `PayloadTooLargeError`. `enqueue()` accepted them.
+- Tasks that run longer than `lease_seconds` (300 s) are no longer started a second
+  time while they are healthy.
+- A task whose stored arguments cannot be read, for example because a class was
+  renamed, fails with that reason. List items for it have `arguments_error` set.
+- `result()` of a timed-out task raises `TaskTimeoutError`, also when no error was
+  stored, and may wait up to one second for a failed task's error.
+- On Redis, `result()` works, also for results 0.3.0 stored, and arguments keep
+  types such as `datetime`, `tuple` and `bytes`. Code that converted the strings
+  itself must accept the real types.
+
+Workflows and events:
+
+- A task without declared arguments that follows a `map_over` or `wait_for_event`
+  step receives that step's result. A function that takes no parameters now fails
+  with `TypeError`: give it one.
+- `wait_timeout` is enforced. For a workflow that is already waiting, it starts when
+  0.4.0 first sees it.
+- A step with both a task and `wait_for_event` runs the task after the event.
+- `run_workflow` cancels the workflow if it raises.
+- Datetimes, `Decimal`, `UUID` and bytes in workflow inputs and event payloads keep
+  their type. They arrived as strings.
+- Two `@event_handler(..., dedup=True)` handlers for the same event type without a
+  `name` raise `ConfigurationError` at registration. The second one never ran. Give
+  the second one a `name`; the first keeps its history of handled events without
+  one.
+- On the memory backend, `list_workflows` returns dictionaries: use
+  `item["status"]`, not `item.status`.
+
+Python configuration:
+
+- `WorkerConfig.from_dict` rejects unknown keys. `SchedulerConfig.from_env` rejects
+  a boolean it does not recognise, which it read as false.
+
+## Custom backends
+
+Required for a persistence backend:
+
+- `save_workflow_state()` takes `expected_revision=` and returns whether it saved.
+  Workflows do not work without it.
+- `list_workflows()` returns dictionaries, newest first.
+
+Everything else is optional; without it the backend keeps the gaps of 0.3.0:
+
+| Backend | Add | Prevents |
+| --- | --- | --- |
+| persistence | `renew_execution_lease()` | long tasks being started twice |
+| persistence | `claim_invocation()` | a duplicate message taking a claimed task |
+| persistence | `fenced_transitions` and `owner=` | a stale worker overwriting a newer result |
+| persistence | `transition_effects` | lost dead letters, undone cancels |
+| persistence | `save_scheduled_invocation()` | a one-off run without its schedule |
+| persistence | `compare_and_save_schedule()` | overwriting a concurrent schedule change |
+| persistence | `iter_workflows()` | events missing some suspended workflows |
+| queue | `fenced_claims` and `claim=` | a stale worker acknowledging a message it lost |
+
+Declare a capability only if the backend does the whole of it atomically. See
+[custom backends](development/custom_backend.md) for the contracts and the test
+suites. The built-in PostgreSQL queue now raises `MessageNotFoundError` when it
+rejects a message that is not in flight, like the other backends.
+
+## What is not repaired
+
+0.4.0 stops these losses but does not guess what to do with old ones, because the
+work may be long out of date.
+
+| Left by 0.3.0 | How to find it | What to do |
+| --- | --- | --- |
+| A one-off run that was dropped because the scheduler was late | `taskflow schedule list --status completed --json`: `run_count` is 0. Its task stays `scheduled` | cancel the task; enqueue the work again if it is still needed |
+| A one-off run whose time had passed when it was created, or that was paused | see [One-shot runs stuck](guides/scheduling.md#one-shot-runs-stuck-since-an-earlier-version) | resume or delete the schedule |
+| Tasks that are `queued` without a message; the 0.3.0 command line lost retries and schedule fires on SQLite this way | `taskflow task list --status queued` lists tasks while `taskflow queue inspect <queue>` shows `ready`, `delayed` and `in_flight` all 0 | cancel them and enqueue again; `task retry` refuses a queued task |
+| Duplicate schedules | the warning at start | see [After](#after) |
+| A workflow stuck on an empty `map_over` | `taskflow workflow list --status running` | cancel it and start it again |
+| Values whose type Redis or a workflow already lost | not marked | nothing; they stay strings and lists |
+
+`taskflow diagnose` does not report queued tasks without a message.
+
+## If you already run `main`
+
+The web console, remote submission, notifications, the installer, the Docker image
+in the repository root and adaptive concurrency are new in 0.4.0. If you used them
+from a development version:
+
+- With several schedulers on SQLite or PostgreSQL, stop all processes for this
+  upgrade too.
+- PostgreSQL: the [conversion](#postgresql) applies to you.
+- The console API returns 422 for invalid queue names and for numbers and dates out
+  of range. Submissions report a bad queue name as `validation_error`, no longer as
+  `invalid_submission`.
+- `worker_adaptive_concurrency` can now reach `worker_max_concurrency` (64 by
+  default). It was capped at `worker_concurrency`.

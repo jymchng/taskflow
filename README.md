@@ -63,11 +63,15 @@ from Temporal. It is built on a modular, protocol-driven architecture and is
 
 ## Release highlights
 
-The current release is **0.3.0** (ergonomics and performance), strictly
-additive over **0.2.0** (advanced features). See
-[CHANGELOG.md](CHANGELOG.md) and [docs/RELEASES.md](docs/RELEASES.md) for the
-full history.
+The current release is **0.4.0** (web console and reliability fixes). It is not
+strictly additive: read [docs/upgrading.md](docs/upgrading.md) before upgrading
+from 0.3.0. See [CHANGELOG.md](CHANGELOG.md) and
+[docs/RELEASES.md](docs/RELEASES.md) for the full history.
 
+- **0.4.0** adds the web console and its API, remote submission
+  (`taskflow remote`), notifications, an installer, container images and adaptive
+  worker concurrency. It fixes lost, stuck and repeated tasks after crashes and
+  with several schedulers or workers.
 - **0.3.0** added `taskflow.managed`, `run_task`, `gather`, `as_completed` and
   `wait_all`; made `TaskHandle` awaitable with `done()` and `map()`; added
   `TaskContext` logging/deadline helpers; added `taskflow version`,
@@ -81,10 +85,6 @@ full history.
   triggers, execution profiles, queue-wait deadlines, checkpoints, circuit
   breakers, poison detection, dead-letter management, workflow sagas and
   suspension, application events, RBAC-guarded `AdminAPI` and an extended CLI.
-
-Post-0.3.0 work on `main` (recorded under **Unreleased** in the changelog)
-adds the due-schedule min-heap index, pluggable poison signatures, scheduler
-introspection, `taskflow remote cancel`, and the web console test harness.
 
 ## Key features
 
