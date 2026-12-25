@@ -98,6 +98,7 @@ class AdminAPI:
             # Redaction (SEC-004): sensitive kwargs render as "***".
             "args": [repr(a) for a in invocation.args],
             "kwargs": redact_mapping(dict(invocation.kwargs), sensitive_keys=sensitive),
+            "arguments_error": invocation.arguments_error,
         }
 
     async def run_task(self, principal: Principal, task: Any, *args: Any, **kwargs: Any) -> Any:

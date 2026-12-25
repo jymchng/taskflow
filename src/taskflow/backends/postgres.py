@@ -1920,8 +1920,8 @@ def _row_to_invocation(row: dict[str, Any], serializer: JSONSerializer) -> TaskI
     return TaskInvocation(
         id=row["id"],
         task_name=row["task_name"],
-        args=tuple(serializer.deserialize(bytes(row["args_json"].encode("utf-8")))),
-        kwargs=serializer.deserialize(bytes(row["kwargs_json"].encode("utf-8"))),
+        args=tuple(serializer.deserialize_arguments(row["args_json"], list)),
+        kwargs=serializer.deserialize_arguments(row["kwargs_json"], dict),
         queue=row["queue"],
         priority=int(row["priority"]),
         status=TaskState(row["status"]),
@@ -2014,8 +2014,8 @@ def _row_to_schedule(row: dict[str, Any], serializer: JSONSerializer) -> Schedul
     return ScheduleRecord(
         id=row["id"],
         task_name=row["task_name"],
-        args=tuple(serializer.deserialize(bytes(row["args_json"].encode("utf-8")))),
-        kwargs=serializer.deserialize(bytes(row["kwargs_json"].encode("utf-8"))),
+        args=tuple(serializer.deserialize_arguments(row["args_json"], list)),
+        kwargs=serializer.deserialize_arguments(row["kwargs_json"], dict),
         trigger=trigger if isinstance(trigger, dict) else json.loads(trigger),
         timezone=row["timezone"],
         status=ScheduleStatus(row["status"]),

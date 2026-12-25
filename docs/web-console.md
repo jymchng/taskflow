@@ -194,6 +194,11 @@ with an invalid name can still be read, paused and given a valid queue.
 A combination that computes a date past year 9999 returns `422` with code
 `invalid_trigger`.
 
+
+Schedules, runs and submissions have an `arguments_error` field. It is `null`
+unless this process cannot read the stored task arguments, for example because
+the application code is not installed next to the console.
+
 ### Typed TypeScript client
 
 The OpenAPI document is the single source of truth for the web console's API

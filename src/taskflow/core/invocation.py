@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from taskflow.core.states import TaskState, can_transition, validate_transition
+from taskflow.core.unreadable import find_unreadable
 
 __all__ = ["TaskInvocation"]
 
@@ -47,6 +48,15 @@ class TaskInvocation:
     last_error: str | None = None
     result_id: str | None = None
     updated_at: datetime | None = None
+
+    @property
+    def arguments_error(self) -> str | None:
+        """Why this process cannot read the arguments, or ``None``.
+
+        Set when an argument's class cannot be imported here, for example. The
+        affected values are then :class:`~taskflow.core.unreadable.UnreadableValue`.
+        """
+        return find_unreadable(self.args, self.kwargs)
 
     def copy_with(self, **changes: Any) -> TaskInvocation:
         """Return a copy with ``changes`` applied (record updates are immutable-friendly)."""
