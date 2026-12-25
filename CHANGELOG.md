@@ -42,6 +42,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- Starting a workflow takes one write transaction less: its first save already
+  contains the first steps' reservations. If the process dies right after that
+  save, recovery enqueues the steps once the 60-second reservation has expired.
 - `taskflow doctor` also probes the `web` (`fastapi`, `uvicorn`) and
   `tracing` (`opentelemetry`) extras and prints the matching
   `taskflow[web]` / `taskflow[tracing]` install hints. Missing optional

@@ -213,7 +213,8 @@ starts over. Concurrent completions on any number of schedulers therefore
 enqueue each step, map member and compensation once per attempt.
 
 Steps are **reserved, then enqueued**: the winning save already contains the
-invocation id.
+invocation id. This includes the first save of a new workflow, so nobody ever
+sees it with first steps that look unclaimed.
 
 - Crash before the save: nothing happened; the next advance repeats the work.
 - Crash after the save, before the enqueue: the reservation has no invocation
