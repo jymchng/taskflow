@@ -49,6 +49,14 @@ export function Dialog({
   const titleId = useId();
   const descriptionId = useId();
 
+  // Callers often pass an inline onOpenChange. Reading it through a ref keeps
+  // the effect below tied to opening and closing; re-running it on every parent
+  // render would move focus out of the dialog and back to the panel.
+  const onOpenChangeRef = useRef(onOpenChange);
+  useEffect(() => {
+    onOpenChangeRef.current = onOpenChange;
+  }, [onOpenChange]);
+
   useEffect(() => {
     if (!open) return;
 
@@ -64,7 +72,7 @@ export function Dialog({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onOpenChange(false);
+        onOpenChangeRef.current(false);
         return;
       }
       if (event.key !== "Tab" || !panelRef.current) return;
@@ -96,7 +104,7 @@ export function Dialog({
       document.body.style.overflow = originalOverflow;
       previouslyFocused?.focus();
     };
-  }, [open, onOpenChange, initialFocusRef]);
+  }, [open, initialFocusRef]);
 
   if (!open) return null;
 

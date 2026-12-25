@@ -43,6 +43,8 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Web console: an open dialog no longer moves keyboard focus when the page
+  behind it re-renders, for example on each poll of a running submission.
 - PostgreSQL backend parity found by running the contract suites against a
   live server: rows are now mapped to dictionaries consistently, delayed
   messages become claimable when due, the transactional outbox insert matches
