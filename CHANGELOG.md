@@ -59,8 +59,10 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
 
 - `SchedulerConfig.retention_days` (`TASKFLOW_RETENTION_DAYS`) permanently deletes tasks,
   with their attempts, results and checkpoints, that many days after they finished. Off
-  by default. Tasks that an unresolved dead letter, an unfinished workflow, a one-off
-  schedule or an idempotency key still needs are kept. See `docs/guides/reliability.md`.
+  by default; when it is set, the first pass starts right after the scheduler does. Failed
+  tasks stay until their dead letter is retried or discarded. Tasks that an unfinished
+  workflow, a one-off schedule or an idempotency key still needs are kept too. See
+  `docs/guides/reliability.md`.
 - Notifications about task and schedule events by Discord, Telegram and email, with
   `taskflow notify` to test a channel. See `docs/notifications.md`.
 - `scheduler.subscribe()` for in-process events: exact types, wildcard topics such as
@@ -142,7 +144,13 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   returns although an async task suppresses cancellation.
 - SQLite: blocking synchronous tasks no longer hold up the store. When they filled the
   thread pool they shared with it, leases were not renewed.
-- `cancel()` reaches a running task on its sixth or later attempt.
+- `cancel()` reaches a running task on its sixth or later attempt. A task that a worker has
+  claimed but not started, for example while it waits for a concurrency slot, is cancelled
+  from any process; it was reported as cancelled and ran all the same.
+- `Worker.stop()` returns only once the worker has stopped claiming; a poll in progress
+  could still claim a message after it. A result that is being saved when `drain_grace`
+  ends gets up to 5 more seconds; interrupting it left the task `succeeded` without a
+  result.
 - A child process that dies no longer makes every later process task fail, nor the
   others running at that moment. See `docs/guides/tasks.md`.
 - A manual retry whose enqueue fails puts the run back to `failed` or `timed_out`

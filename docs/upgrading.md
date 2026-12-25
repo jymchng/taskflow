@@ -76,6 +76,8 @@ copy of yours first.
      rewrites no rows.
    - Redis: no conversion step.
    - PostgreSQL: see [below](#postgresql).
+   Leave the new `retention_days` unset for this start. It deletes old finished tasks for
+   good, and the first pass begins right after the scheduler starts.
 5. Read its log for warnings about `@schedule()` declarations (next section), then
    start the other schedulers, the workers and the producers.
 
@@ -169,7 +171,9 @@ Tasks and workers:
 
 - Cancelling a running task succeeds only if the attempt was asked to stop. For a task
   that runs in another process, `cancel()` returns `False` and `taskflow task cancel`
-  exits with 1; they reported success although the task went on.
+  exits with 1; they reported success although the task went on. A task that is claimed
+  but has not started is now really cancelled, from any process.
+- An idle worker can take up to `poll_timeout` (1 s by default) longer to stop.
 - Arguments larger than `payload_max_bytes` (1 MB by default) are refused with
   `PayloadTooLargeError`. `enqueue()` accepted them.
 - Tasks that run longer than `lease_seconds` (300 s) are no longer started a second
@@ -278,6 +282,9 @@ from a development version:
 - Editing a paused schedule in the console, or with `PATCH /api/schedules/{id}`, keeps it
   paused unless you send `"enabled": true`. `"max_runs": null` clears the limit also when
   a trigger is sent with it.
+- The console refuses request bodies above three times `payload_max_bytes` plus 64 KiB
+  with `413 payload_too_large`.
+- `RemoteClient` no longer sends its token on when it is redirected to another server.
 - The console API returns 422 for invalid queue names and for numbers and dates out
   of range. Submissions report a bad queue name as `validation_error`, no longer as
   `invalid_submission`.
