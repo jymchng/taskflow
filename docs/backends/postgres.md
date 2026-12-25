@@ -48,7 +48,7 @@ exercised by the full contract suite (`tests/contract/`), which is gated on a
 live server:
 
 ```bash
-TASKFLOW_TEST_POSTGRES_URL=postgresql://... pytest tests/contract -k postgres
+TASKFLOW_TEST_POSTGRES_URL=postgresql://... pytest -m postgres
 ```
 
 **The 0.2.0 delivery environment did not include a live PostgreSQL
