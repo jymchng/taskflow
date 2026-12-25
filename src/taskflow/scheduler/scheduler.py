@@ -1690,7 +1690,13 @@ class Scheduler:
             invocation_id,
             to_status=TaskState.CANCELLED,
             expected_from=frozenset(
-                {TaskState.PENDING, TaskState.SCHEDULED, TaskState.QUEUED, TaskState.RETRYING}
+                {
+                    TaskState.PENDING,
+                    TaskState.SCHEDULED,
+                    TaskState.QUEUED,
+                    TaskState.CLAIMED,  # its worker cannot move it to RUNNING anymore
+                    TaskState.RETRYING,
+                }
             ),
         )
         if cancelled is not None:
@@ -1978,7 +1984,8 @@ class Scheduler:
     async def autoscaling_snapshot(self) -> dict[str, Any]:
         """Infrastructure-neutral autoscaling signals.
 
-        Exposes queue depth, oldest-message age, pending/active/failed
+        Exposes queue depth, oldest-message age (``None`` unless the queue
+        backend measures it; no built-in one does), pending/active/failed
         invocation counts and worker utilization — consumable by any
         autoscaler without coupling taskflow to one (PRD 10.3).
         """

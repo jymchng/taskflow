@@ -70,6 +70,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Cancelling a task that a worker has claimed but not started, for example while it
+  waits for a concurrency slot, cancels it from any process. It was reported as
+  cancelled and ran all the same.
 - Cancelling a running task reports what happened. `cancel()`, `taskflow task
   cancel` and `DELETE /api/submissions/{id}` reported success for a task that
   runs in another process or was just finishing, although nothing stopped it.
