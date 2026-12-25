@@ -8,6 +8,10 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- Web console: `/workflows` lists workflow executions with a status filter and
+  paging, and `/workflows/:id` draws the step graph with live statuses, next
+  to the same steps, dependencies and errors as text. Read-only. See
+  `web/docs/workflows.md`.
 - CLI: `taskflow remote cancel <submission-id>` cancels a pending submission
   against a running webadmin service (wrapping `RemoteClient.cancel`), prints
   the updated submission and supports `--json`. Not-cancellable submissions
