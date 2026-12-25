@@ -612,9 +612,6 @@ async def _run_command(args: argparse.Namespace) -> int:
     if args.command == "remote":
         return _run_remote(args)
 
-    if args.command == "web":
-        return _run_web(args)
-
     if args.command == "notify":
         return await _run_notify(args)
 
@@ -1171,6 +1168,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "web":
+            return _run_web(args)  # uvicorn runs its own event loop
         return asyncio.run(_run_command(args))
     except KeyboardInterrupt:  # pragma: no cover
         print("\ninterrupted", file=sys.stderr)
