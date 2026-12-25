@@ -57,7 +57,7 @@ def client(tmp_path: Path, log: Path) -> Iterator[TestClient]:
             handle.write(json.dumps([list(positional), named]) + "\n")
 
     settings = Settings(data_dir=tmp_path / "data", tick_interval=0.05)
-    with TestClient(create_app(settings, tasks=[keep])) as test_client:
+    with TestClient(create_app(settings, tasks=[keep]), base_url="http://localhost") as test_client:
         yield test_client
 
 

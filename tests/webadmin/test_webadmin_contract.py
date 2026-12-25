@@ -157,7 +157,7 @@ def test_unhandled_errors_use_error_envelope(
         raise RuntimeError("kaboom")
 
     monkeypatch.setattr(app.state.service, "list_tasks", boom)
-    with TestClient(app, raise_server_exceptions=False) as client:
+    with TestClient(app, base_url="http://localhost", raise_server_exceptions=False) as client:
         response = client.get("/api/tasks")
     assert response.status_code == 500
     body = response.json()

@@ -66,6 +66,10 @@ versions follow [Semantic Versioning](https://semver.org).
   under Settings once. See `docs/web-console.md`.
 - Web console: starting without a token on an address others can reach, such as
   `0.0.0.0` in the Docker image, logs a warning.
+- Web console: without a token it answers only to `localhost` and IP addresses,
+  so that a website cannot reach it through DNS rebinding. **Upgrade note:** to
+  open it under another name, such as a proxy's or a Docker service's, list the
+  name in `TASKFLOW_WEBADMIN_ALLOWED_HOSTS`. See `docs/web-console.md`.
 - Redis: lists of invocations, events, dead letters and schedules are read in
   pipelines instead of one round trip per stored record. A page of 100,000
   invocations took 100,002 round trips and now takes 3 without a filter.
