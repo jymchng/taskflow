@@ -36,6 +36,9 @@ class QueueCapabilities:
     queue_pause: bool = False
     purge: bool = False
     capacity_limits: bool = False
+    # ``renew_lease``, ``acknowledge(claim=...)`` and ``reject(claim=...)`` atomically
+    # refuse a claim that is no longer current.
+    fenced_claims: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

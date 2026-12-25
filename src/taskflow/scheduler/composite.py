@@ -7,6 +7,8 @@ Temporal semantics are explicit and narrow — no ambiguous combinations:
   simultaneously. Members must support a deterministic ``fires_at(t)``
   predicate; triggers with random dispatch offsets (jittered intervals) cannot
   participate in AND and raise ``ValueError`` at construction.
+* **Exhausted members** — a member with no more fires ends an AND; an OR
+  continues with the others and ends when none is left.
 * **Exclusion (NOT)** — an optional ``exclude`` list: candidate fires that
   coincide with any excluded trigger's fire are skipped. Works with both OR
   and AND; documented as "skip instants matched by these triggers".
@@ -107,14 +109,12 @@ class CompositeTrigger:
         for _ in range(_MAX_ITERATIONS):
             step: datetime | None = None
             for member in self.triggers:
-                nxt = to_utc(
-                    member.next_fire_time(
-                        after=candidate or after, anchor=anchor, last_fire=last_fire
-                    )
+                nxt = member.next_fire_time(
+                    after=candidate or after, anchor=anchor, last_fire=last_fire
                 )
                 if nxt is None:
-                    return None
-                step = nxt if step is None else max(step, nxt)
+                    return None  # one exhausted member ends the whole AND
+                step = to_utc(nxt) if step is None else max(step, to_utc(nxt))
             if step is None:
                 return None
             if all(self._member_fires_at(member, step, anchor, last_fire) for member in self.triggers):
@@ -161,9 +161,9 @@ class CompositeTrigger:
         return nxt is not None and _same_instant(nxt, moment)
 
     def fires_at(self, moment: datetime, *, anchor: datetime | None = None) -> bool:
-        """Whether the composite (ignoring exclusions' effect on *when* checks
-        happen — exclusions are applied to candidates, not this predicate)
-        would fire at *moment*."""
+        """Whether the composite fires at *moment*, exclusions included."""
+        if any(self._member_fires_at(member, moment, anchor, None) for member in self.exclude):
+            return False
         checks = [
             self._member_fires_at(member, moment, anchor, None) for member in self.triggers
         ]

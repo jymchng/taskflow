@@ -23,12 +23,14 @@ from tests.contract.services import (
     reset_postgres,
 )
 from tests.fixtures.helpers import fast_config
+from tests.fixtures.typed_args import TYPED_VALUES, describe
 from tests.reliability.test_redis_crash_points import crash_after
 
 from taskflow import Scheduler
 from taskflow.backends.memory import MemoryPersistence, MemoryQueue
 from taskflow.core.states import TaskState
 from taskflow.persistence.protocols import InvocationFilter
+from taskflow.worker.worker import Worker
 
 SECOND = timedelta(seconds=1)
 
@@ -183,7 +185,12 @@ async def _noop() -> None: ...
 
 async def _start(**backends: Any) -> Scheduler:
     """A scheduler whose engine only moves when ticked."""
-    config = fast_config(builtin_worker=False, tick_interval=3600.0, misfire_grace_seconds=60.0)
+    config = fast_config(
+        builtin_worker=False,
+        tick_interval=3600.0,
+        misfire_grace_seconds=60.0,
+        serialization_allow_all=True,
+    )
     scheduler = Scheduler(config=config, **backends)
     scheduler.register(_noop, name="noop")
     await scheduler.start()
@@ -207,11 +214,12 @@ async def test_no_crash_leaves_a_run_that_never_fires(store: Store) -> None:
     client_process, survivor = await store.build(), await store.build()
     stored = 0
     for writes in range(20):
-        completed = False
+        handle = None
         try:
             async with store.crash_at(client_process, writes):
-                await client_process.schedule_once("noop", run_at=datetime.now(UTC) - SECOND)
-                completed = True
+                handle = await client_process.schedule_once(
+                    "noop", run_at=datetime.now(UTC) - SECOND
+                )
         except Exception as exc:
             assert "Crash" in type(exc).__name__ or "authorized" in str(exc)
         await _tick(survivor)
@@ -222,8 +230,8 @@ async def test_no_crash_leaves_a_run_that_never_fires(store: Store) -> None:
         stored = len(runs)
         assert (await survivor.queue.stats("default")).ready == stored
         assert (await survivor.list_schedules()).total == stored
-        if completed:
-            assert stored
+        if handle is not None:
+            assert (await survivor.get_task(handle.id)).status is TaskState.QUEUED
             return
     raise AssertionError("schedule_once never completed")
 
@@ -240,6 +248,50 @@ async def test_both_records_are_stored_as_before(store: Store) -> None:
     assert schedule.options["invocation_id"] == handle.id
     assert abs(schedule.next_run_at - run_at) < SECOND
     assert (schedule.correlation_id, schedule.description) == ("c-1", "d")
+
+
+async def test_past_one_off_runs_once_with_its_argument_types(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stored by one process, claimed with ``claim_invocation`` and run by another."""
+    received: list[Any] = []
+
+    async def record_arguments(*args: Any, **kwargs: Any) -> None:
+        received.append((args, kwargs))
+
+    client_process, engine_process = await store.build(), await store.build()
+    for scheduler in (client_process, engine_process):
+        scheduler.register(record_arguments, name="record")
+    args, kwargs = tuple(TYPED_VALUES.values()), dict(TYPED_VALUES)
+    handle = await client_process.schedule_once(
+        "record", *args, run_at=datetime.now(UTC) - timedelta(days=1), **kwargs
+    )
+
+    expected = (describe(args), describe(kwargs))
+    run = await engine_process.get_task(handle.id)
+    assert (describe(run.args), describe(run.kwargs)) == expected
+    [schedule] = (await engine_process.list_schedules()).items
+    assert (describe(tuple(schedule.args)), describe(schedule.kwargs)) == expected
+
+    persistence, claimed = engine_process.persistence, []
+    claim = persistence.claim_invocation
+
+    async def spy(execution: Any) -> Any:
+        claimed.append(execution.invocation_id)
+        return await claim(execution)
+
+    monkeypatch.setattr(persistence, "claim_invocation", spy)
+    worker = Worker(scheduler=engine_process, queues=("default",), poll_timeout=0.02)
+    await worker.start()
+    try:
+        await _tick(engine_process)
+        await _tick(client_process)
+        await engine_process.task_handle(handle.id).result(timeout=20)
+    finally:
+        await worker.stop(grace=2)
+    assert [(describe(a), describe(k)) for a, k in received] == [expected]
+    assert claimed == [handle.id]
+    assert await _runs(client_process) == [TaskState.SUCCEEDED]
 
 
 # -- custom backends ----------------------------------------------------------------

@@ -68,7 +68,7 @@ async def heartbeat(): ...
 @schedule(cron="0 3 * * *", timezone="Asia/Singapore")
 async def nightly(): ...
 
-scheduler.register(heartbeat)     # explicit; schedules are created on start()
+scheduler.register(heartbeat)     # explicit; start() creates or updates schedules
 scheduler.register(nightly)
 
 await scheduler.schedule_once(task_fn, run_at=datetime.now(UTC) + timedelta(hours=1), x=1)

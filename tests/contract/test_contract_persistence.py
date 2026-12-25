@@ -183,6 +183,21 @@ async def test_schedule_arguments_keep_their_types(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_compare_and_save_keeps_schedule_argument_types(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    record = _due_schedule("typed", datetime.now(tz=UTC))
+    record.args = tuple(TYPED_VALUES.values())
+    record.kwargs = dict(TYPED_VALUES)
+    assert await persistence.compare_and_save_schedule(record, expected_revision=None)
+    for _ in ("inserted", "updated"):
+        loaded = await persistence.get_schedule("typed")
+        assert describe(loaded.args) == describe(record.args)
+        assert describe(loaded.kwargs) == describe(TYPED_VALUES)
+        assert await persistence.compare_and_save_schedule(loaded, expected_revision=loaded.revision)
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_cas_transitions(stack):
     persistence, _results, _coord = stack
     await persistence.connect()
@@ -358,7 +373,7 @@ async def test_stale_release_after_pause_and_resume_is_rejected(stack):
     now = datetime.now(tz=UTC)
     await persistence.save_schedule(_due_schedule("s", now - timedelta(seconds=5)))
     [claimed] = await persistence.claim_due_schedules(
-        now=now, scheduler_id="sched-a", lease_seconds=1.0, limit=5
+        now=now, scheduler_id="sched-a", lease_seconds=3600, limit=5
     )
     await persistence.update_schedule_status("s", ScheduleStatus.PAUSED)
     await persistence.update_schedule_status("s", ScheduleStatus.ACTIVE)
@@ -370,7 +385,9 @@ async def test_stale_release_after_pause_and_resume_is_rejected(stack):
     assert await persistence.claim_due_schedules(
         now=now, scheduler_id="sched-b", lease_seconds=60, limit=5
     ) == []
-    await asyncio.sleep(1.1)
+    leased = dataclasses.replace(await persistence.get_schedule("s"))
+    leased.lease_expires_at = now - timedelta(seconds=1)  # ended, without waiting for it
+    await persistence.save_schedule(leased)
     recovered = await persistence.claim_due_schedules(
         now=datetime.now(tz=UTC), scheduler_id="sched-b", lease_seconds=60, limit=5
     )
@@ -683,6 +700,164 @@ async def test_workflow_list_returns_documents(stack):
     assert (filtered.total, list(filtered.items)) == (1, [documents["wf2"]])
 
 
+async def _list_all(persistence, status: str | None = None, limit: int = 7) -> list[str]:
+    """Workflow ids collected page by page."""
+    seen: list[str] = []
+    while True:
+        page = await persistence.list_workflows(status=status, limit=limit, offset=len(seen))
+        seen += [item["id"] for item in page.items]
+        if not page.items:
+            assert page.total == len(seen)
+            return seen
+
+
+async def _save_workflows(persistence, ids: list[str], *, pause: float = 0.0) -> None:
+    for workflow_id in ids:
+        document = {"id": workflow_id, "definition": {}, "state": {}, "status": "running"}
+        await persistence.save_workflow_state(workflow_id, document)
+        await asyncio.sleep(pause)
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflows_are_listed_newest_first_in_stable_pages(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    ids = [f"wf{(index * 7) % 20:02}" for index in range(20)]  # not in creation order
+    await _save_workflows(persistence, ids, pause=0.005)
+    # A later save changes neither the position nor the creation time.
+    for workflow_id in (ids[0], ids[9]):
+        document = await persistence.get_workflow_state(workflow_id)
+        await persistence.save_workflow_state(workflow_id, {**document, "status": "completed"})
+
+    assert await _list_all(persistence) == ids[::-1]
+    running = [i for i in reversed(ids) if i not in (ids[0], ids[9])]
+    assert await _list_all(persistence, "running") == running
+    assert await _list_all(persistence, "completed") == [ids[9], ids[0]]
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS[1:], indirect=True)
+async def test_workflows_created_at_the_same_time_keep_their_order(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    ids = [f"wf{(index * 7) % 20:02}" for index in range(20)]
+    await _save_workflows(persistence, ids)
+    if hasattr(persistence, "client"):
+        created = persistence.key("wf", "created")
+        await persistence.client.zadd(created, dict.fromkeys(ids, 1.0))
+    elif hasattr(persistence, "_db"):
+        await persistence._db.run(
+            lambda: persistence._db.execute("UPDATE workflows SET created_at=1")
+        )
+    else:
+        await persistence._execute("UPDATE tf_workflows SET created_at=1")
+    assert await _list_all(persistence) == sorted(ids, reverse=True)
+    document = await persistence.get_workflow_state("wf05")
+    await persistence.save_workflow_state("wf05", document)
+    assert await _list_all(persistence) == sorted(ids, reverse=True)
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_lists_workflows_of_earlier_versions(stack):
+    """They have no creation time and can sit in the set of an old status."""
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    old = ["wf-b", "wf-c", "wf-a"]
+    await _save_workflows(persistence, old)
+    await persistence.client.delete(persistence.key("wf", "created"))
+    document = await persistence.get_workflow_state("wf-b")
+    await persistence.save_workflow_state("wf-b", {**document, "status": "completed"})
+    running = persistence.key("wf", "status", "running")
+    await persistence.client.sadd(running, "wf-b", "wf-missing")
+    await _save_workflows(persistence, ["new"])
+
+    assert await _list_all(persistence) == ["new", "wf-c", "wf-b", "wf-a"]
+    assert await _list_all(persistence, "running", limit=1) == ["new", "wf-c", "wf-a"]
+    # Listing repaired the set, so it is not read again next time.
+    assert await persistence.client.smembers(running) == {"new", "wf-c", "wf-a"}
+
+
+async def test_redis_status_repair_does_not_undo_a_concurrent_change(monkeypatch):
+    from taskflow.backends.redis import RedisPersistence
+
+    persistence = RedisPersistence(client=fake_redis_client())
+    await _save_workflows(persistence, ["wf"])
+    document = await persistence.get_workflow_state("wf")
+    await persistence.save_workflow_state("wf", {**document, "status": "failed"})
+    running = persistence.key("wf", "status", "running")
+    await persistence.client.sadd(running, "wf")
+    evaluate = persistence._eval
+
+    async def retried_meanwhile(*args):
+        monkeypatch.undo()
+        await persistence.save_workflow_state("wf", {**document, "status": "running"})
+        return await evaluate(*args)
+
+    monkeypatch.setattr(persistence, "_eval", retried_meanwhile)
+    await persistence.list_workflows(status="running")
+    assert (await persistence.list_workflows(status="running")).total == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_iter_workflows_survives_status_changes(stack):
+    """Nothing is skipped or repeated while the listed workflows change status."""
+    persistence, _results, _coord = stack
+    await persistence.connect()
+
+    async def save(workflow_id: str, status: str) -> None:
+        document = {"id": workflow_id, "definition": {"steps": []}, "state": {}, "status": status}
+        await persistence.save_workflow_state(workflow_id, document)
+
+    active = {f"wf{n:02}": ("suspended", "running")[n % 2] for n in range(11)}
+    for workflow_id, status in active.items():
+        await save(workflow_id, status)
+    await save("done", "completed")
+
+    seen: list[str] = []
+    async for batch in persistence.iter_workflows(("suspended", "running"), batch_size=3):
+        assert 0 < len(batch) <= 3
+        for document in batch:
+            assert document == await persistence.get_workflow_state(document["id"])
+        seen += [document["id"] for document in batch]
+        for workflow_id, status in active.items():
+            if workflow_id in seen:
+                await save(workflow_id, "completed")  # the list shrinks
+            else:  # the rest moves to the other status and back
+                active[workflow_id] = "running" if status == "suspended" else "suspended"
+                await save(workflow_id, active[workflow_id])
+    assert sorted(seen) == sorted(active)
+
+    batches = [b async for b in persistence.iter_workflows(("completed",), batch_size=100)]
+    assert [len(batch) for batch in batches] == [12]
+    assert [b async for b in persistence.iter_workflows(("failed",))] == []
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflow_documents_keep_value_types(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    value = {
+        "at": datetime(2027, 1, 1, tzinfo=UTC),
+        "pair": (1, [2.0, b"x"]),
+        "whole": (1.0, 1e16),
+        "infinite": float("-inf"),
+    }
+    document = {
+        "id": "wf1", "definition": {"steps": [], "inputs": [value]}, "state": {}, "status": "running",
+    }
+    assert await persistence.save_workflow_state("wf1", document)
+    for revision in (1, 2):  # loaded and saved again
+        loaded = await persistence.get_workflow_state("wf1")
+        [stored] = loaded["definition"]["inputs"]
+        assert repr(sorted(stored.items())) == repr(sorted(value.items()))
+        assert loaded == {**document, "revision": revision}
+        assert (await persistence.list_workflows()).items == [loaded]
+        if iterate := getattr(persistence, "iter_workflows", None):
+            assert [batch async for batch in iterate(("running",))] == [[loaded]]
+        assert await persistence.save_workflow_state("wf1", loaded, expected_revision=revision)
+
+
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_result_store(stack):
     _persistence, results, _coord = stack
@@ -765,18 +940,18 @@ async def test_coordination_locks_with_fencing(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()
     now = await coordination.now()
-    token_a = await coordination.acquire_lock("leader", owner="a", ttl=5.0, now=now)
+    token_a = await coordination.acquire_lock("leader", owner="a", ttl=3600.0, now=now)
     assert token_a is not None and token_a.fence == 1
-    token_b = await coordination.acquire_lock("leader", owner="b", ttl=5.0, now=now)
+    token_b = await coordination.acquire_lock("leader", owner="b", ttl=3600.0, now=now)
     assert token_b is None  # held
     # renew keeps ownership
-    renewed = await coordination.renew_lock("leader", owner="a", fence=1, ttl=5.0, now=now)
+    renewed = await coordination.renew_lock("leader", owner="a", fence=1, ttl=3600.0, now=now)
     assert renewed is not None
     # wrong owner cannot release
     assert await coordination.release_lock("leader", owner="b", fence=1) is False
     assert await coordination.release_lock("leader", owner="a", fence=1) is True
     # next acquisition increments the fence (monotonic fencing tokens)
-    token_c = await coordination.acquire_lock("leader", owner="b", ttl=5.0, now=now)
+    token_c = await coordination.acquire_lock("leader", owner="b", ttl=3600.0, now=now)
     assert token_c is not None and token_c.fence == 2
 
 
@@ -1137,3 +1312,80 @@ async def test_postgres_reads_json_stored_as_jsonb_by_earlier_versions(stack):
             event = await persistence.get_event(f"{prefix}{index}")
             for text in (checkpoint.payload_json, event.payload_json, event.attributes_json):
                 assert repr(json.loads(text)) == repr(value)
+
+
+def _claim(name: str, *, expires_in: float, attempt: int = 1) -> ExecutionRecord:
+    now = datetime.now(tz=UTC)
+    return ExecutionRecord(
+        id=f"exe-{name}",
+        invocation_id="inv-claim",
+        attempt=attempt,
+        worker_id=f"worker-{name}",
+        started_at=now,
+        fence=1,
+        lease_expires_at=now + timedelta(seconds=expires_in),
+    )
+
+
+async def _invocation_to_claim(persistence, status: TaskState = TaskState.QUEUED) -> None:
+    await persistence.connect()
+    await persistence.save_invocation(
+        TaskInvocation(
+            id="inv-claim",
+            task_name="t",
+            queue="q",
+            status=status,
+            created_at=datetime.now(tz=UTC),
+        )
+    )
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_claim_is_refused_until_the_owners_lease_expired(stack):
+    persistence, _, _ = stack
+    await _invocation_to_claim(persistence)
+    updated = await persistence.claim_invocation(_claim("a", expires_in=3600, attempt=2))
+    assert (updated.status, updated.worker_id, updated.attempts) == (
+        TaskState.CLAIMED,
+        "worker-a",
+        2,
+    )
+    assert await persistence.claim_invocation(_claim("b", expires_in=3600)) is None
+    assert (await persistence.get_invocation("inv-claim")).worker_id == "worker-a"
+    history = await persistence.get_execution_history("inv-claim")
+    [execution] = history.items
+    assert (execution.id, execution.status) == ("exe-a", ExecutionStatus.RUNNING)
+
+    assert await persistence.renew_execution_lease("exe-a", fence=1, lease_seconds=-5)
+    updated = await persistence.claim_invocation(_claim("b", expires_in=3600))
+    assert updated.worker_id == "worker-b"
+    history = await persistence.get_execution_history("inv-claim")
+    assert {item.id: item.status for item in history.items} == {
+        "exe-a": ExecutionStatus.LOST,
+        "exe-b": ExecutionStatus.RUNNING,
+    }
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_only_waiting_invocations_can_be_claimed(stack):
+    persistence, _, _ = stack
+    # Left by a worker of an older version that died between its two steps.
+    await _invocation_to_claim(persistence, TaskState.CLAIMED)
+    assert await persistence.claim_invocation(_claim("a", expires_in=-5)) is not None
+    for status in (TaskState.RUNNING, TaskState.SUCCEEDED, TaskState.RETRYING):
+        await _invocation_to_claim(persistence, status)
+        assert await persistence.claim_invocation(_claim("b", expires_in=60)) is None
+        assert (await persistence.get_invocation("inv-claim")).status is status
+    missing = dataclasses.replace(_claim("c", expires_in=60), invocation_id="missing")
+    assert await persistence.claim_invocation(missing) is None
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_concurrent_claims_have_one_winner(stack):
+    persistence, _, _ = stack
+    await _invocation_to_claim(persistence)
+    claims = [_claim(str(n), expires_in=3600) for n in range(8)]
+    results = await asyncio.gather(*(persistence.claim_invocation(claim) for claim in claims))
+    [winner] = [result for result in results if result is not None]
+    [execution] = (await persistence.get_execution_history("inv-claim")).items
+    assert execution.worker_id == winner.worker_id

@@ -63,6 +63,8 @@ What fencing does not cover:
 - **Backends without the `fenced_transitions` capability.** The worker logs a
   warning when it is created and compares only the status, so a stale owner can
   still overwrite the new owner's outcome. All built-in backends declare it.
+  Queues have the same split: without `fenced_claims`, a stale owner can requeue,
+  acknowledge or keep leasing the new owner's message.
 - **Rolling upgrades from a version without fencing.** Stored records keep
   their format and need no migration, and claims made by the previous version
   finish or are recovered normally. Workers of the previous version are not
@@ -91,15 +93,22 @@ What fencing does not cover:
 ## Duplicate delivery
 
 Redelivery of a message whose invocation is already terminal is detected by
-the claim CAS (status no longer in `{QUEUED, CLAIMED}`) and acked without
+the claim and acked without
 executing. Verified by `test_duplicate_delivery_is_executed_once`.
+
+A claim moves the invocation to `CLAIMED` and stores the attempt with its lease
+in one atomic operation. While that lease is valid, no other worker can claim
+the invocation; a duplicate message is deferred as described below. An
+invocation left `CLAIMED` by a dead worker can be claimed again once the lease
+has expired.
 
 A message whose invocation is still `RUNNING` is **never acked and never used
 to take the invocation over**. The worker cannot tell a crashed owner from a
 live one, so it returns the message to the queue with a delay (half its
 `lease_seconds`, at most 5 seconds) and counts it as `deferred`. Two things
 move a record from `RUNNING` back to `QUEUED`, each atomically: recovery, once
-the attempt's recorded lease has expired, and a draining worker handing back
+the attempt's recorded lease has expired (the attempt becomes `LOST` in the same
+operation), and a draining worker handing back
 its own task. After a crash the task therefore restarts within about the
 remaining lease plus one recovery interval plus one deferral delay. Verified on
 memory and SQLite by `tests/reliability/test_running_redelivery.py`.
@@ -124,6 +133,9 @@ SQLite file).
 A `fire_all` backlog is dispatched under one such claim, verified by
 `test_backlog_is_dispatched_once_by_two_schedulers`. If the scheduler crashes
 part-way, or the claim lease expires first, fires can be dispatched again.
+
+A `@schedule()` declaration has one stored schedule however many schedulers
+start, and however often: see [scheduling](../guides/scheduling.md#declaring-schedules-in-code).
 
 ## Clock drift
 
@@ -166,10 +178,16 @@ happens before the original message is acked.
 On backends with real transactions (SQLite, PostgreSQL), saving an invocation
 and its dispatch intent commit in **one transaction**; the engine relays
 outbox rows to the queue afterwards. This prevents committing a task record
-with no dispatch intent. The relay itself is at-least-once: a crash between
-enqueue and mark-sent can duplicate a *delivery* (not an execution) — handled
-by duplicate-delivery protection. Redis uses an atomic list relay with the
-same documented caveat.
+with no dispatch intent. Redis uses an atomic list relay.
+
+A scheduler claims records under a 30 second lease before relaying them, so any
+number of schedulers relay each record once. If one dies, another relays its
+records after the lease. The relay is still at-least-once: a crash between
+enqueue and mark-sent, or a queue call that stalls past the lease, can duplicate
+a *delivery*, which duplicate-delivery protection handles.
+
+**Rolling upgrades:** schedulers of an older version relay without a lease and
+their workers claim in two steps. Duplicates end once the last one has stopped.
 
 ## Workflow transitions
 
@@ -188,8 +206,21 @@ invocation id.
   same id and logs a warning.
 - The next advance comes from another step's completion or from the engine,
   which advances unfinished workflows every `cleanup_interval` (60 s), up to
-  100 running and 100 compensating ones per pass. Without a running engine only
+  100 running, 100 compensating and 100 suspended ones per pass. Each pass
+  continues with the workflows not visited yet, so none is starved, even while
+  new ones keep arriving. Without a running engine only
   completion events recover a workflow.
+
+**Cancelling between the save and the enqueue.** The cancelling process finds no
+invocation to cancel yet. The process that enqueues therefore reads the
+workflow again afterwards and cancels what it enqueued for steps that were
+cancelled meanwhile. Two small windows remain:
+
+- a worker can start the step in the moment between the enqueue and that check.
+  It is then cancelled like any running step, which only reaches a worker in
+  the same process;
+- if the enqueuing process crashes in that moment, the step runs although its
+  workflow is cancelled. The workflow stays cancelled and no later step runs.
 
 This is at-least-once, not exactly-once. A step can be enqueued twice if one
 enqueue call stalls for more than 30 seconds and then still succeeds. Backends

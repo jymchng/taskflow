@@ -33,7 +33,7 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from taskflow import __version__
-from taskflow.exceptions import ScheduleNotFoundError, TaskNotFoundError
+from taskflow.exceptions import PayloadTooLargeError, ScheduleNotFoundError, TaskNotFoundError
 from taskflow.scheduler.scheduler import Scheduler
 from taskflow.webadmin.errors import ApiError, error_payload
 from taskflow.webadmin.routes import router
@@ -110,6 +110,17 @@ def _install_error_handlers(app: FastAPI) -> None:
             "validation_error",
             "Request validation failed",
             "; ".join(details) or None,
+        )
+
+    @app.exception_handler(PayloadTooLargeError)
+    async def _handle_payload_too_large(
+        request: Request, exc: PayloadTooLargeError
+    ) -> JSONResponse:
+        return _error_response(
+            422,
+            "payload_too_large",
+            str(exc),
+            "send less data, or a reference to it, or raise payload_max_bytes on the scheduler",
         )
 
     @app.exception_handler(ScheduleNotFoundError)

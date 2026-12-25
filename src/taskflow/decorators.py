@@ -179,6 +179,7 @@ def schedule(
     tenant: str | None = None,
     tags: Sequence[str] = (),
     description: str | None = None,
+    key: str | None = None,
     **options: Any,
 ) -> Callable[[T], T]:
     """Attach a schedule specification to a task function.
@@ -187,7 +188,13 @@ def schedule(
     ``calendar_rule``, ``composite`` or ``on_event``. Multiple ``@schedule(...)``
     decorators may decorate the same function to express several schedules.
     Registration happens when the function is passed to
-    :meth:`Scheduler.register` (schedules are created on ``scheduler.start()``).
+    :meth:`Scheduler.register`. ``scheduler.start()`` then creates the
+    schedule, or updates the one a previous start stored, so each declaration
+    has one schedule however often schedulers start.
+
+    ``key`` names the declaration within its task, so that it is recognised
+    after any edit. Without it, a declaration is recognised by its content or
+    its position among the task's ``@schedule()`` decorators.
 
     Example::
 
@@ -244,12 +251,15 @@ def schedule(
         tags=tuple(tags),
         description=description,
         options=dict(options),
+        key=key,
     )
 
     def decorator(target: T) -> T:
         if not callable(target):
             _reject_bare_usage()
         existing: list[ScheduleSpec] = list(getattr(target, "__taskflow_schedules__", ()))
+        if key is not None and any(other.key == key for other in existing):
+            raise ValueError(f"@schedule(key={key!r}) is used twice on the same task")
         existing.append(spec)
         target.__taskflow_schedules__ = existing  # type: ignore[attr-defined]
         return target

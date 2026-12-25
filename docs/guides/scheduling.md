@@ -1,13 +1,29 @@
 # Guides: scheduling
 
+The examples on this page build on each other and run in order. They start from
+one task and one started scheduler (inside `async` code):
+
+```python
+from taskflow import Scheduler, schedule, task
+
+@task(name="reports.build")
+async def build_report(report_id: int = 0) -> int:
+    return report_id
+
+scheduler = Scheduler()
+scheduler.register(build_report)
+await scheduler.start()
+```
+
 ## One-shot
 
 ```python
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-handle = await scheduler.schedule_once(report_task, run_at=datetime(...), report_id=1)
-handle = await scheduler.enqueue_at(report_task, at=datetime(...), report_id=2)
-handle = await scheduler.enqueue_at(report_task, datetime=datetime(...), report_id=3)
+tomorrow = datetime.now(UTC) + timedelta(days=1)
+handle = await scheduler.schedule_once(build_report, run_at=tomorrow, report_id=1)
+handle = await scheduler.enqueue_at(build_report, at=tomorrow, report_id=2)
+handle = await scheduler.enqueue_at(build_report, datetime=tomorrow, report_id=3)
 ```
 
 `schedule_once`/`enqueue_at` create the invocation record immediately (status
@@ -58,10 +74,10 @@ repaired. Cancel it, and enqueue the work again if it is still needed.
 ## Intervals: fixed-rate vs fixed-delay
 
 ```python
-await scheduler.schedule_interval(poll, every=60.0, fixed_rate=True)   # grid anchored at start
-await scheduler.schedule_interval(poll, every=60.0, fixed_rate=False)  # measured from last fire
-await scheduler.schedule_interval(poll, every=60.0, max_runs=10,
-                                  start_at=datetime(...), end_at=datetime(...))
+await scheduler.schedule_interval(build_report, every=60.0, fixed_rate=True)   # grid anchored at start
+await scheduler.schedule_interval(build_report, every=60.0, fixed_rate=False)  # measured from last fire
+await scheduler.schedule_interval(build_report, every=60.0, max_runs=10,
+                                  start_at=tomorrow, end_at=tomorrow + timedelta(hours=1))
 ```
 
 - **fixed_rate**: fires land on `anchor + n*every` (anchor = `start_at` or
@@ -73,8 +89,8 @@ await scheduler.schedule_interval(poll, every=60.0, max_runs=10,
 ## Cron
 
 ```python
-await scheduler.schedule_cron(nightly, cron="0 3 * * *", timezone="Asia/Singapore")
-await scheduler.schedule_cron(cleanup, cron="0 */6 * * *")
+await scheduler.schedule_cron(build_report, cron="0 3 * * *", timezone="Asia/Singapore")
+await scheduler.schedule_cron(build_report, cron="0 */6 * * *")
 ```
 
 Five-field expressions with ranges, steps, lists, month/weekday names, the
@@ -97,14 +113,16 @@ Use `timezone="UTC"` for schedules that must ignore clock changes.
 ## Calendar rules
 
 ```python
-from datetime import time
+from datetime import date, time
 from taskflow.scheduler.calendar import CalendarRule
 
-await scheduler.schedule_calendar(standup, rule=CalendarRule.on_weekdays(
+await scheduler.schedule_calendar(build_report, rule=CalendarRule.on_weekdays(
     ["mon", "tue", "wed", "thu", "fri"], [time(9, 0)]))
-await scheduler.schedule_calendar(invoice, rule=CalendarRule.monthly(1, [time(6, 0)]))
-await scheduler.schedule_calendar(report, rule=CalendarRule.nth_weekday_of_month(-1, "fri", [time(17, 0)]))
-await scheduler.schedule_calendar(export, rule=CalendarRule.on_dates([date(2026, 12, 31)], [time(23, 0)]))
+await scheduler.schedule_calendar(build_report, rule=CalendarRule.monthly(1, [time(6, 0)]))
+await scheduler.schedule_calendar(build_report, rule=CalendarRule.nth_weekday_of_month(
+    -1, "fri", [time(17, 0)]))
+await scheduler.schedule_calendar(build_report, rule=CalendarRule.on_dates(
+    [date(2099, 12, 31)], [time(23, 0)]))
 ```
 
 Clock changes follow the rules for fixed cron times above: a skipped time runs
@@ -153,18 +171,82 @@ takes longer than `scheduler_lease_seconds`, can cause fires to be dispatched ag
 ## Managing schedules
 
 ```python
-schedule = await scheduler.schedule_interval(job, every=60.0)
-await schedule.pause()          # scheduler.pause_schedule(id)
-await schedule.resume()         # next run recomputed from now
-await schedule.cancel()         # status completed; no further fires
-await schedule.delete()
-await schedule.reschedule(cron="0 5 * * *", timezone="UTC")
-record = await scheduler.get_schedule_record(schedule.id)   # raw record
+hourly = await scheduler.schedule_interval(build_report, every=3600.0)
+await hourly.pause()          # scheduler.pause_schedule(id)
+await hourly.resume()         # next run recomputed from now
+await hourly.reschedule(trigger={"type": "cron", "expression": "0 5 * * *"}, timezone="UTC")
+record = await scheduler.get_schedule_record(hourly.id)   # raw record
 page = await scheduler.list_schedules(status="active")
+await hourly.cancel()         # status completed; no further fires
+await hourly.delete()
 ```
 
 Persisted schedules survive restarts (durable backends): on startup the engine
 re-claims due schedules and applies misfire policies to the paused window.
+
+## Declaring schedules in code
+
+```python
+@schedule(cron="0 3 * * *", key="nightly")
+@schedule(every=3600.0)
+@task(name="reports.refresh")
+async def refresh_reports(): ...
+
+scheduler.register(refresh_reports)   # before scheduler.start()
+```
+
+`scheduler.start()` gives every `@schedule()` declaration of a registered task
+one stored schedule. Restarts and several schedulers starting together do not
+add more: the write is atomic in the memory, SQLite, Redis and PostgreSQL
+backends. Processes with `engine_enabled=False` do not apply declarations.
+
+**What identifies a declaration.** The task name plus `key=`. Without a key, a
+declaration is recognised by its content, so reordering is safe, and otherwise
+by its position among the task's keyless declarations. If you edit, add and
+remove several keyless declarations of one task in the same release, a new one
+may take over the state of an old one, or the old one may be left behind; use
+`key=` where that matters. Renaming the task starts from scratch.
+
+**Two identical declarations** on one task share one schedule, and a warning is
+logged. Give them different keys to keep both.
+
+| On start | Effect on the stored schedule |
+|---|---|
+| Declaration unchanged | Nothing is written: pause, run count, next fire and console edits stay. |
+| Declaration changed | Only the changed fields are updated. The next fire is recomputed only if the trigger, timezone or `start_at` changed. A paused, disabled or cancelled schedule stays so; one that ended by itself (`max_runs`, `end_at`, one-shot fired) resumes if the change allows more runs. |
+| Edited in the console or API | The edit stays until the code changes that same field; then the code wins. |
+| Deleted in the console or API | It is created again. Pause it, or remove the declaration. |
+| Declaration removed | The schedule stays and **keeps firing**; a warning names it on every start. Delete it if you no longer need it. Declaring the same thing again picks it up. |
+
+During a rolling deployment, a restarted scheduler with the old code puts the
+old values back. The scheduler that started last wins.
+
+### Copies left by earlier versions
+
+Earlier versions added another copy of every declaration on each start, and all
+copies fire. They look exactly like schedules created with
+`schedule_interval()` or `schedule_cron()`, so taskflow never deletes them:
+
+- If one stored schedule equals the declaration, it is adopted, with its pause,
+  run count and next fire.
+- If there are several, or the only one with the same trigger differs in
+  another setting, the declaration is **not applied**. Nothing is added, the
+  stored schedules go on as before, and a warning lists their ids.
+
+To upgrade: stop all schedulers running the old version, back up the store, and
+start the new version **without changing the declarations in the same release**
+(changed ones cannot be matched, so a new schedule would be added). For each
+warning, keep one schedule, preferably the one with the state you want, and
+delete the others:
+
+```bash
+taskflow schedule list --json
+taskflow schedule delete <schedule-id>
+```
+
+The console and `scheduler.delete_schedule(id)` do the same, also for Redis and
+PostgreSQL. Then restart one scheduler: it adopts the schedule that is left and
+the warning is gone.
 
 ## Advanced triggers and policies
 
@@ -172,19 +254,21 @@ re-claims due schedules and applies misfire policies to the paused window.
 
 ```python
 # Thundering-herd protection: each fire shifts forward by up to 30s.
-await scheduler.schedule_interval(task, every=300, jitter=30.0)
+await scheduler.schedule_interval(build_report, every=300, jitter=30.0)
 
 # Aligned grid: fires at :00/:05/:10 ... regardless of creation time.
-await scheduler.schedule_interval(task, every=300, align_to=300)
+await scheduler.schedule_interval(build_report, every=300, align_to=300)
 ```
 
 Jitter is bounded by `every` (fires never cross grid slots); alignment snaps
-the fixed-rate grid to wall-clock multiples.
+the fixed-rate grid to wall-clock multiples. `@schedule(every=...)` takes both
+arguments too.
 
 ### Composite triggers (PRD 4.4)
 
 ```python
-from taskflow import CompositeTrigger, schedule
+from taskflow import CompositeTrigger
+from taskflow.scheduler.cron import CronTrigger
 
 combo = CompositeTrigger(
     operator="or",
@@ -192,18 +276,29 @@ combo = CompositeTrigger(
 )
 
 @schedule(composite=combo)
+@task(name="market.digest")
 async def market_digest(): ...
+
+scheduler.register(market_digest)   # before scheduler.start()
 ```
 
 Semantics: **OR** fires at the earliest member fire; **AND** fires only where
 every member fires simultaneously (jittered members are rejected); an
 optional `exclude=[...]` skips instants matched by the listed triggers.
 
+When a member has no more fires (for example a calendar rule whose dates have
+passed), an **AND** ends and its schedule is marked `completed`. An **OR**
+continues with its remaining members. Composites can be nested, also inside
+`exclude`; a nested composite's own exclusions apply.
+
 ### Event-driven schedules
 
 ```python
 @schedule(on_event="customer.created", overlap_policy="forbid")
+@task(name="customers.provision")
 async def provision(): ...
+
+scheduler.register(provision)   # before scheduler.start()
 ```
 
 See [events.md](events.md) — event schedules are never time-claimed.
@@ -219,7 +314,7 @@ See [events.md](events.md) — event schedules are never time-claimed.
 | `replace` | cancel the active invocation(s), then dispatch |
 
 ```python
-await scheduler.schedule_cron(task, cron="*/5 * * * *", overlap_policy="forbid")
+await scheduler.schedule_cron(build_report, cron="*/5 * * * *", overlap_policy="forbid")
 ```
 
 Enforcement reads active executions through the persisted `schedule_id`
@@ -228,6 +323,9 @@ linkage, so it holds across multiple schedulers.
 ### Schedule lifecycle and preview (PRD 4.7/4.9)
 
 ```python
+weekly = await scheduler.schedule_cron(build_report, cron="0 9 * * mon")
+sid = weekly.id
+
 await scheduler.disable_schedule(sid)     # persists, never fires
 await scheduler.enable_schedule(sid)
 cloned = await scheduler.clone_schedule(sid)

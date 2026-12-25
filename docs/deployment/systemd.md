@@ -39,8 +39,12 @@ sudo systemctl status taskflow-worker@1
 sudo systemctl edit taskflow-worker@1        # override TimeoutStopSec etc.
 ```
 
-- **Worker scaling**: instantiate more template units (`@1..@N`) or additional
-  hosts — claims are atomic, no coordination needed.
+- **Worker scaling**: instantiate more template units (`@1..@N`) on the same
+  host — claims are atomic, no coordination needed. Additional hosts cannot join
+  them: the `taskflow` CLI supports only the memory and SQLite backends, and a
+  SQLite file must not be shared between hosts, not even over NFS. To use more
+  hosts, run `Scheduler` and `Worker` from your own application code on Redis or
+  PostgreSQL.
 - **Graceful shutdown**: `TimeoutStopSec` must exceed `drain_grace`; systemd
   sends SIGTERM, workers drain and exit 0. Tasks still running at SIGKILL are
   recovered by lease expiry (at-least-once).

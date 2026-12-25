@@ -15,6 +15,9 @@ __all__ = ["HeartbeatManager"]
 class HeartbeatManager:
     """Periodically heartbeats the worker and renews the leases it holds.
 
+    Attempts are tracked by execution id, not by message: a worker can claim its
+    own message again while its previous attempt is still unwinding.
+
     Each in-flight attempt holds two leases: one on its execution record and
     one on its queue message. Both are renewed together, because recovery
     requeues an invocation as soon as the record's lease expires.
@@ -40,15 +43,15 @@ class HeartbeatManager:
         self._interval = max(1.0, interval)
         self._events = events
         self._task: asyncio.Task[None] | None = None
-        # message_id -> (claimed, context, lease_seconds, execution_id)
+        # execution_id -> (claimed, context, lease_seconds, execution_id)
         self._active: dict[str, tuple[Any, Any, float, str]] = {}
         self._failures = 0
 
     def track(self, claimed: Any, context: Any, *, lease_seconds: float, execution_id: str) -> None:
-        self._active[claimed.message.id] = (claimed, context, lease_seconds, execution_id)
+        self._active[execution_id] = (claimed, context, lease_seconds, execution_id)
 
-    def untrack(self, message_id: str) -> None:
-        self._active.pop(message_id, None)
+    def untrack(self, execution_id: str) -> None:
+        self._active.pop(execution_id, None)
 
     @property
     def failures(self) -> int:
@@ -78,11 +81,10 @@ class HeartbeatManager:
             await self._renew_leases()
 
     async def _renew_leases(self) -> None:
-        for message_id, entry in list(self._active.items()):
-            claimed, context, lease_seconds, execution_id = entry
+        for claimed, context, lease_seconds, execution_id in list(self._active.values()):
             try:
                 owned = await self._renew_execution(claimed, execution_id, lease_seconds)
-                if message_id not in self._active:
+                if execution_id not in self._active:
                     continue  # finished while renewing: nothing left to hold
                 if owned:
                     await self._queue.renew_lease(claimed, lease_seconds=lease_seconds)
@@ -91,11 +93,11 @@ class HeartbeatManager:
                     "execution %s is no longer owned by this worker; cancelling local execution",
                     execution_id,
                 )
-                self.untrack(message_id)
+                self.untrack(execution_id)
             except Exception as exc:
                 logger.warning(
                     "lease renewal failed for message %s: %r; cancelling local execution",
-                    message_id,
+                    claimed.message.id,
                     exc,
                 )
             self._failures += 1

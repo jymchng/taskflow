@@ -105,7 +105,7 @@ await handle.cancel()              # cancels running steps, marks cancelled
 ```
 
 Workflow history is queryable: `scheduler.get_workflow(handle.id)` and
-`scheduler.list_workflows(status=...)`.
+`scheduler.list_workflows(status=...)`, which returns the newest first.
 
 ## Compensation, suspension and retry (0.2.0+)
 
@@ -122,8 +122,9 @@ workflow = Workflow(steps=[
 ])
 
 # Suspend on an external event: the workflow parks, no worker is occupied.
+# When the event arrives, approve(payload) runs. After a day it fails instead.
 workflow = Workflow(steps=[
-    Step(task=approve, wait_for_event="approval.received"),
+    Step(task=approve, wait_for_event="approval.received", wait_timeout=86400),
 ])
 
 # Map fan-out/fan-in: one invocation per item, ordered results joined.
@@ -135,14 +136,74 @@ workflow = Workflow(steps=[Step(task=resize, map_over=[640, 1280, 1920])])
 - **Suspension** also applies to an entry step: the workflow parks right after
   it starts. The whole workflow is suspended, so parallel siblings that are not
   running yet start after the resume. It resumes when the awaited application
-  event is emitted (its payload becomes the step result) or an operator calls
-  `await scheduler.resume_workflow(workflow_id)`.
+  event is emitted or an operator calls
+  `await scheduler.resume_workflow(workflow_id)`. See [wait steps](#wait-steps).
 - **Failed-node retry** (`scheduler.retry_workflow(id)` or `handle.retry()`)
   resets failed/skipped nodes without re-running successes.
 - **Versioning** records the workflow definition version on every execution;
   `scheduler.workflow_graph(id)` returns a serializable DAG view (the CLI
   renders it as ASCII with `taskflow workflow graph <id>`, and the web console
   draws it at `/workflows/<id>`).
+
+### Value types
+
+Inputs, step arguments, map items, compensation arguments and event payloads
+keep their types on every backend: datetimes, tuples, sets, bytes, `Decimal`,
+`UUID`, `SecretRef`, non-finite floats, enums, dataclasses and pydantic models,
+also nested. The limits are those of the default JSON serializer: string and
+integer enums become plain values, dict keys must be strings (others become
+strings), and other objects are stored as text. The memory backend stores no
+JSON and therefore keeps even those. On PostgreSQL, `emit_event` rejects payloads
+with `nan` or infinity, because its event log cannot store them.
+
+The stored document holds the plain JSON earlier versions wrote, plus a `typed`
+list for the values plain JSON cannot represent. Documents of earlier versions
+load as before, with the values already turned into strings and lists.
+
+During a rolling upgrade, older instances read the plain values, as they always
+did, and carry the typed ones along, so a step enqueued by an older instance
+still gets strings and lists while one enqueued by an upgraded instance gets the
+real types. If a process cannot import an enum or model class, it sees the plain
+value and logs a warning; the typed copy is kept for the others.
+
+### Wait steps
+
+**With or without a task.** Without a task, the event payload is the step's
+result. With a task (or `map_over`), the step behaves like a wait step followed
+by that task: once the event arrives the task runs, and its return value is the
+step's result. A task without declared args receives the payload as its only
+argument, not its parents' results; after a manual resume it receives nothing.
+Retrying a failed task does not wait for the event again.
+
+**Timeout.** `wait_timeout` is in seconds and counts from the moment the step
+starts waiting. When it passes, the step fails with a "timed out" error and
+`on_failure` applies as for any failed step, including compensation. An event
+emitted later does not count, but a manual resume that comes before the timeout
+is applied still does. The engine applies timeouts every `cleanup_interval`
+(60 s), to up to 100 suspended workflows per pass, so expect a delay of about a
+minute, more with hundreds of suspended workflows. Emitting
+any application event also applies the timeouts that have passed. Retrying the workflow waits again with a new timeout.
+
+**Several waits.** While the workflow is suspended:
+
+- an event reaches every step that is currently waiting for it;
+- if no step waits for it yet, it is kept for the first later step that will.
+  One event is kept per step; further ones are ignored;
+- two consecutive waits for the same event type need two events.
+
+Events emitted while the workflow is running are not kept. Every workflow that
+is suspended when the event is emitted gets it, however many there are;
+`emit_event` returns when all have been served. If one resumes for another
+reason in the meantime, the event is kept for its next step that waits for it.
+A manual resume ends
+one wait, the one shown in `state["waiting_on"]`. Events are matched by type
+only, so an event reaches every suspended workflow with a step for that type.
+
+**Workflows suspended by 0.3.0 or earlier** follow the same rules when they
+resume. In particular, a waiting step's task now runs, and a `wait_timeout`
+starts counting when the upgraded engine first sees the workflow. Upgrade all
+schedulers and workers together: an older process does not know that a step's
+event has already arrived and can suspend the workflow again.
 
 ## Honest scope
 

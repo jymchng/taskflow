@@ -26,11 +26,11 @@ import hashlib
 import json
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
-from taskflow._utils import from_epoch, new_token, to_utc, utcnow
+from taskflow._utils import from_epoch, new_id, new_token, to_utc, utcnow
 from taskflow.core.invocation import TaskInvocation
 from taskflow.core.messages import ClaimedMessage, LeaseInfo, QueueStats, TaskMessage
 from taskflow.core.states import ExecutionStatus, ScheduleStatus, TaskState
@@ -47,6 +47,10 @@ from taskflow.persistence.models import (
     WorkerRecord,
 )
 from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.workflow_documents import (
+    dump_workflow_document,
+    load_workflow_document,
+)
 from taskflow.queue.capabilities import QueueCapabilities
 from taskflow.results.protocols import ResultRecord
 from taskflow.serialization.json_serializer import JSONSerializer
@@ -94,8 +98,8 @@ return moved
 # have ready messages, kept up to date by every push. Priority 0 is always tried
 # because versions without the index push there most. Exhausted priorities stay
 # listed (cheap, and it helps those versions) until there are more than 64.
-# KEYS[4] counts deliveries per message; every claim bumps it, so it also tells
-# the current owner's claim from an earlier one (see _LUA_REJECT).
+# KEYS[4] counts deliveries per message; KEYS[5] holds the fence of each message's
+# current claim (see _LUA_OWNED_FN).
 _LUA_CLAIM = """
 local processing = KEYS[1]
 local now = tonumber(ARGV[1])
@@ -108,7 +112,11 @@ for _, priority in ipairs(priorities) do
     local fence = redis.call('INCR', processing .. ':fence')
     redis.call('ZADD', processing, now + lease, member)
     local ok, payload = pcall(cjson.decode, member)
-    local deliveries = ok and redis.call('HINCRBY', KEYS[4], payload.id, 1) or 1
+    local deliveries = 1
+    if ok then
+      deliveries = redis.call('HINCRBY', KEYS[4], payload.id, 1)
+      redis.call('HSET', KEYS[5], payload.id, string.format('%.0f', fence))
+    end
     return {member, fence, deliveries}
   end
   if #priorities > 64 then redis.call('ZREM', KEYS[3], priority) end
@@ -136,18 +144,40 @@ end
 return recovered
 """
 
-_LUA_RENEW = """
-if redis.call('ZSCORE', KEYS[1], ARGV[1]) then
-  redis.call('ZADD', KEYS[1], 'GT', 'XX', tonumber(ARGV[2]), ARGV[1])
-  return tonumber(ARGV[2])
+# Scripts using this share KEYS: in-flight set, delivery counts, claim fences; and
+# ARGV: member, message id, then the caller's fence and delivery count ('' for a
+# caller that names no claim and means whichever is in flight).
+# The fence never repeats. The count catches claims made by versions that do not
+# record a fence and so leave the one of an earlier claim behind.
+_LUA_OWNED_FN = """
+local function owned()
+  if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return false end
+  if ARGV[3] == '' then return true end
+  if redis.call('HGET', KEYS[3], ARGV[2]) ~= ARGV[3] then return false end
+  local count = redis.call('HGET', KEYS[2], ARGV[2])
+  return not count or count == ARGV[4]
 end
-return nil
 """
 
-_LUA_ACK = """
-local n = redis.call('ZREM', KEYS[1], ARGV[1])
-return n
+_LUA_RENEW = (
+    _LUA_OWNED_FN
+    + """
+if not owned() then return 0 end
+redis.call('ZADD', KEYS[1], 'GT', 'XX', tonumber(ARGV[5]), ARGV[1])
+return 1
 """
+)
+
+_LUA_ACK = (
+    _LUA_OWNED_FN
+    + """
+if not owned() then return 0 end
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[2])
+redis.call('HDEL', KEYS[3], ARGV[2])
+return 1
+"""
+)
 
 # Reserves an idempotency key together with its invocation record, so a reserved
 # key always leads to a readable record. Returns the existing invocation id, or
@@ -163,23 +193,25 @@ return nil
 """
 
 # Moves an in-flight message to the delayed set or its ready list, or drops it.
-# ARGV[3] is the delivery the caller claimed ('' when unknown): a caller whose
-# lease was taken over by a later delivery must not touch the message.
-_LUA_REJECT = """
-local member, id, delivery, target, value = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
-if not redis.call('ZSCORE', KEYS[1], member) then return 0 end
-if delivery ~= '' and redis.call('HGET', KEYS[2], id) ~= delivery then return 0 end
+# A caller whose lease was taken over by a later delivery must not touch it.
+_LUA_REJECT = (
+    _LUA_OWNED_FN
+    + """
+if not owned() then return 0 end
+local member, id, target, value = ARGV[1], ARGV[2], ARGV[5], ARGV[6]
 if target == 'delayed' then
-  redis.call('ZADD', KEYS[3], value, member)
+  redis.call('ZADD', KEYS[4], value, member)
 elseif target == 'ready' then
-  redis.call('LPUSH', KEYS[4] .. ':' .. value, member)
-  redis.call('ZADD', KEYS[5], value, value)
+  redis.call('LPUSH', KEYS[5] .. ':' .. value, member)
+  redis.call('ZADD', KEYS[6], value, value)
 else
   redis.call('HDEL', KEYS[2], id)
 end
 redis.call('ZREM', KEYS[1], member)
+redis.call('HDEL', KEYS[3], id)
 return 1
 """
+)
 
 # Outbox scripts share KEYS: pending list, in-flight list, claims by record id.
 # Every in-flight record has a claim with an expiry, so a dispatcher that dies or
@@ -287,6 +319,32 @@ redis.call('RPUSH', KEYS[2], ARGV[2])
 return 1
 """
 
+# Takes the arguments of _LUA_START_EXECUTION plus the invocation (KEYS[3]) and
+# the prefix of the status index (KEYS[4]).
+_LUA_CLAIM_INVOCATION = (
+    """
+local status = redis.call('HGET', KEYS[3], 'status')
+if status == '"claimed"' then
+  for _, id in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
+    local lease = redis.call('HMGET', ARGV[1] .. id, 'status', 'lease_expires')
+    if lease[1] == '"running"' and (tonumber(lease[2] or '') or 0) > tonumber(ARGV[3]) then
+      return 0
+    end
+  end
+elseif status ~= '"queued"' then
+  return 0
+end
+local execution = {}
+for i = 4, #ARGV, 2 do execution[ARGV[i]] = ARGV[i + 1] end
+local member = cjson.decode(execution['invocation_id'])
+redis.call('HSET', KEYS[3], 'status', '"claimed"', 'worker_id', execution['worker_id'],
+           'attempts', execution['attempt'], 'updated_at', ARGV[3])
+redis.call('SREM', KEYS[4] .. ':' .. cjson.decode(status), member)
+redis.call('SADD', KEYS[4] .. ':claimed', member)
+"""
+    + _LUA_START_EXECUTION
+)
+
 _LUA_RENEW_EXECUTION = """
 if redis.call('HGET', KEYS[1], 'status') ~= '"running"' then return 0 end
 if redis.call('HGET', KEYS[1], 'fence') ~= ARGV[1] then return 0 end
@@ -294,13 +352,24 @@ redis.call('HSET', KEYS[1], 'lease_expires', ARGV[2])
 return 1
 """
 
-_LUA_EXPIRE_EXECUTION = """
-if redis.call('HGET', KEYS[1], 'status') ~= '"running"' then return 0 end
-local lease = tonumber(redis.call('HGET', KEYS[1], 'lease_expires') or '')
+# Requeues the invocation in the same step: an execution that is no longer
+# running is not looked at again. Takes the arguments of _LUA_CAS and the
+# execution (KEYS[3]).
+_LUA_EXPIRE_EXECUTION = (
+    """
+if redis.call('HGET', KEYS[3], 'status') ~= '"running"' then return 0 end
+local lease = tonumber(redis.call('HGET', KEYS[3], 'lease_expires') or '')
 if not lease or lease > tonumber(ARGV[1]) then return 0 end
-redis.call('HSET', KEYS[1], 'status', '"lost"', 'finished_at', ARGV[1])
+redis.call('HSET', KEYS[3], 'status', '"lost"', 'finished_at', ARGV[1])
+local function requeue()
+"""
+    + _LUA_CAS
+    + """
+end
+requeue()
 return 1
 """
+)
 
 # Due entries one claim script call may examine on top of its claim limit.
 _CLAIM_SCAN_BUDGET = 1000
@@ -358,6 +427,26 @@ end
 return 1
 """
 
+# ARGV: expected revision ('' = must not exist), id, due time ('' = not due),
+# then field/value pairs.
+_LUA_COMPARE_AND_SAVE_SCHEDULE = """
+local key = KEYS[1]
+if ARGV[1] == '' then
+  if redis.call('EXISTS', key) == 1 then return 0 end
+else
+  local revision = redis.call('HGET', key, 'revision')
+  if not revision or cjson.decode(revision) ~= tonumber(ARGV[1]) then return 0 end
+end
+redis.call('HSET', key, unpack(ARGV, 4))
+if ARGV[3] ~= '' then
+  redis.call('ZADD', KEYS[2], ARGV[3], ARGV[2])
+else
+  redis.call('ZREM', KEYS[2], ARGV[2])
+end
+redis.call('SADD', KEYS[3], ARGV[2])
+return 1
+"""
+
 _LUA_RELEASE_SCHEDULE = """
 local key = KEYS[1]
 local current = redis.call('HGET', key, 'locked_by')
@@ -379,16 +468,37 @@ end
 return 1
 """
 
+# How long an abandoned iter_workflows() copy of ids stays in Redis.
+_WORKFLOW_ITER_TTL = 3600
+
 # Compares the raw document text: decoding it here would turn empty JSON arrays
-# into objects. KEYS: document, ids, new status set, old status set.
+# into objects. KEYS: document, ids, new status set, old status set, creation
+# times. Only a new document gets a creation time: that of a workflow stored by an
+# earlier version is unknown, and it must not look new after its next save.
 _LUA_SAVE_WORKFLOW = """
 if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
 redis.call('SET', KEYS[1], ARGV[2])
 redis.call('SADD', KEYS[2], ARGV[3])
 redis.call('SREM', KEYS[4], ARGV[3])
 redis.call('SADD', KEYS[3], ARGV[3])
+if ARGV[1] == '' then redis.call('ZADD', KEYS[5], ARGV[4], ARGV[3]) end
 return 1
 """
+
+# Earlier versions left workflows in the set of an old status. Checks the status
+# again, so a workflow that has just returned to it stays listed. KEYS: status set,
+# document prefix. ARGV: status, then workflow ids.
+_LUA_DROP_STALE_STATUS = """
+for i = 2, #ARGV do
+  local raw = redis.call('GET', KEYS[2] .. ':' .. ARGV[i])
+  local ok, document = pcall(cjson.decode, raw or '{"status":""}')
+  if ok and (document.status or 'running') ~= ARGV[1] then redis.call('SREM', KEYS[1], ARGV[i]) end
+end
+return 1
+"""
+
+# Workflow documents read, or stale set entries removed, per Redis call.
+_WORKFLOW_BATCH = 200
 
 _LUA_LOCK_ACQUIRE = """
 local lock_key = KEYS[1]
@@ -535,9 +645,6 @@ class RedisQueue(_RedisBase):
         self._serializer = JSONSerializer(allow_all=True)
         self._recover_limit = 200
         self._next_priority_scan = 0.0
-        # Deliveries claimed through this object and not yet settled, by message.
-        # 0 marks a refused reject: it matches no delivery, so retries fail too.
-        self._claims: dict[tuple[str, str], list[int]] = {}
 
     def capabilities(self) -> QueueCapabilities:
         return QueueCapabilities(
@@ -555,6 +662,7 @@ class RedisQueue(_RedisBase):
             queue_pause=True,
             purge=True,
             capacity_limits=False,
+            fenced_claims=True,
         )
 
     # -- helpers ----------------------------------------------------------
@@ -576,6 +684,12 @@ class RedisQueue(_RedisBase):
 
     def _processing_key(self, queue: str) -> str:
         return self.key("q", queue, "processing")
+
+    def _deliveries_key(self, queue: str) -> str:
+        return self.key("q", queue, "deliveries")
+
+    def _claims_key(self, queue: str) -> str:
+        return self.key("q", queue, "claims")
 
     def _paused_key(self, queue: str) -> str:
         return self.key("q", queue, "paused")
@@ -677,11 +791,12 @@ class RedisQueue(_RedisBase):
             )
             result = await self._eval(
                 _LUA_CLAIM,
-                4,
+                5,
                 self._processing_key(queue),
                 self.key("q", queue, "ready"),
                 self._priorities_key(queue),
-                self.key("q", queue, "deliveries"),
+                self._deliveries_key(queue),
+                self._claims_key(queue),
                 now.timestamp(),
                 lease_seconds,
             )
@@ -690,8 +805,6 @@ class RedisQueue(_RedisBase):
                 # Recovery requeues the same payload, so the counter hash is
                 # authoritative for the delivery count.
                 message.delivery_count = int(result[2])
-                earlier = [d for d in self._claims.get((queue, message.id), ()) if d]
-                self._claims[queue, message.id] = [*earlier, message.delivery_count]
                 lease = LeaseInfo(
                     token=new_token(),
                     expires_at=now + timedelta(seconds=lease_seconds),
@@ -741,15 +854,11 @@ class RedisQueue(_RedisBase):
                 return
 
     async def renew_lease(self, claimed: ClaimedMessage, *, lease_seconds: float) -> datetime:
-        raw = await self._find_member(claimed.message.queue, claimed.message.id)
-        if raw is None:
-            raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
-        now = await self.now()
-        new_expiry = now + timedelta(seconds=lease_seconds)
-        result = await self._eval(
-            _LUA_RENEW, 1, self._processing_key(claimed.message.queue), raw, new_expiry.timestamp()
-        )
-        if not result:
+        new_expiry = await self.now() + timedelta(seconds=lease_seconds)
+        message = claimed.message
+        if not await self._eval_owned(
+            _LUA_RENEW, message.queue, message.id, claimed, args=(new_expiry.timestamp(),)
+        ):
             raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
         return new_expiry
 
@@ -764,32 +873,53 @@ class RedisQueue(_RedisBase):
                 continue
         return None
 
-    async def acknowledge(self, message_id: str, *, queue: str) -> None:
-        removed = await self._remove_from_processing(queue, message_id)
-        if not removed:
-            raise MessageNotFoundError(f"message {message_id} is not in flight")
-        self._claims.pop((queue, message_id), None)
-        await self.client.hdel(self.key("q", queue, "deliveries"), message_id)
+    async def acknowledge(
+        self, message_id: str, *, queue: str, claim: ClaimedMessage | None = None
+    ) -> None:
+        if not await self._eval_owned(_LUA_ACK, queue, message_id, claim):
+            raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
 
-    async def _remove_from_processing(self, queue: str, message_id: str) -> bool:
-        raw = await self._find_member(queue, message_id)
-        if raw is None:
+    async def _eval_owned(
+        self,
+        script: str,
+        queue: str,
+        message_id: str,
+        claim: ClaimedMessage | None,
+        *,
+        keys: tuple[str, ...] = (),
+        args: tuple[Any, ...] = (),
+        member: str | None = None,
+    ) -> bool:
+        """Run a script built on ``_LUA_OWNED_FN``; False when it refused."""
+        member = member or await self._find_member(queue, message_id)
+        if member is None:
             return False
-        await self.client.zrem(self._processing_key(queue), raw)
-        return True
+        done = await self._eval(
+            script,
+            3 + len(keys),
+            self._processing_key(queue),
+            self._deliveries_key(queue),
+            self._claims_key(queue),
+            *keys,
+            member,
+            message_id,
+            str(claim.lease.fence) if claim is not None else "",
+            str(claim.message.delivery_count) if claim is not None else "",
+            *args,
+        )
+        return bool(int(done or 0))
 
     async def reject(
-        self, message_id: str, *, queue: str, requeue: bool = False, delay: float | None = None
+        self,
+        message_id: str,
+        *,
+        queue: str,
+        requeue: bool = False,
+        delay: float | None = None,
+        claim: ClaimedMessage | None = None,
     ) -> None:
-        claims = self._claims.get((queue, message_id), [])
-        if len(claims) > 1:
-            # This object lost the lease and later claimed the message again; the
-            # id alone does not say which claim is settled here. Refusing is safe
-            # either way: the lease expires at the latest and redelivers.
-            del claims[0]
-            raise MessageNotFoundError(f"message {message_id} was claimed again; not rejected")
         member = await self._find_member(queue, message_id)
-        rejected = 0
+        rejected = False
         if member is not None:
             target, value = "drop", ""
             if requeue and delay:
@@ -797,25 +927,21 @@ class RedisQueue(_RedisBase):
                 value = str((utcnow() + timedelta(seconds=delay)).timestamp())
             elif requeue:
                 target, value = "ready", str(self._decode_message(member).priority)
-            rejected = await self._eval(
+            rejected = await self._eval_owned(
                 _LUA_REJECT,
-                5,
-                self._processing_key(queue),
-                self.key("q", queue, "deliveries"),
-                self._delayed_key(queue),
-                self.key("q", queue, "ready"),
-                self._priorities_key(queue),
-                member,
+                queue,
                 message_id,
-                str(claims[0]) if claims else "",
-                target,
-                value,
+                claim,
+                keys=(
+                    self._delayed_key(queue),
+                    self.key("q", queue, "ready"),
+                    self._priorities_key(queue),
+                ),
+                args=(target, value),
+                member=member,
             )
-        if rejected:
-            self._claims.pop((queue, message_id), None)
-        else:
-            self._claims[queue, message_id] = [0]
-            raise MessageNotFoundError(f"message {message_id} is not in flight for this owner")
+        if not rejected:
+            raise MessageNotFoundError(f"message {message_id} is not in flight for this claim")
 
     async def recover_expired(self) -> int:
         """Recover expired leases on every queue seen by this deployment."""
@@ -849,7 +975,7 @@ class RedisQueue(_RedisBase):
             count += await self.client.llen(self._ready_key(queue, priority))
             await self.client.delete(self._ready_key(queue, priority))
         await self.client.delete(self._delayed_key(queue))
-        await self.client.delete(self._processing_key(queue))
+        await self.client.delete(self._processing_key(queue), self._claims_key(queue))
         return count
 
     async def pause(self, queue: str) -> None:
@@ -1185,7 +1311,19 @@ class RedisPersistence(_RedisBase):
         return await self.get_invocation(existing_id)
 
     # -- executions ----------------------------------------------------------
+    async def claim_invocation(self, execution: ExecutionRecord) -> TaskInvocation | None:
+        claimed = await self._store_execution(
+            _LUA_CLAIM_INVOCATION,
+            execution,
+            self._inv_key(execution.invocation_id),
+            self.key("idx", "inv", "status"),
+        )
+        return await self.get_invocation(execution.invocation_id) if claimed else None
+
     async def start_execution(self, record: ExecutionRecord) -> None:
+        await self._store_execution(_LUA_START_EXECUTION, record)
+
+    async def _store_execution(self, script: str, record: ExecutionRecord, *keys: str) -> bool:
         mapping = {
             "id": record.id,
             "invocation_id": record.invocation_id,
@@ -1203,16 +1341,18 @@ class RedisPersistence(_RedisBase):
             "lease_expires": record.lease_expires_at.timestamp() if record.lease_expires_at else None,
         }
         fields = [part for k, v in mapping.items() for part in (k, json.dumps(v, default=str))]
-        await self._eval(
-            _LUA_START_EXECUTION,
-            2,
+        stored = await self._eval(
+            script,
+            2 + len(keys),
             self.key("exe", record.id),
             self.key("idx", "exe", record.invocation_id),
+            *keys,
             self.key("exe", ""),
             record.id,
             json.dumps((await self.now()).timestamp()),
             *fields,
         )
+        return bool(int(stored or 0))
 
     async def complete_execution(
         self,
@@ -1316,17 +1456,23 @@ class RedisPersistence(_RedisBase):
                 if float(json.loads(lease)) > to_utc(now).timestamp():
                     continue
                 # Re-checked atomically: the owner may have renewed since the read.
-                if not await self._eval(_LUA_EXPIRE_EXECUTION, 1, key, json.dumps(now.timestamp())):
-                    continue
                 record = self._to_execution(mapping)
+                expired = await self._eval(
+                    _LUA_EXPIRE_EXECUTION,
+                    3,
+                    self._inv_key(record.invocation_id),
+                    self.key("idx", "inv", "status"),
+                    key,
+                    now.timestamp(),
+                    json.dumps({"status": TaskState.QUEUED.value, "worker_id": None}),
+                    record.invocation_id,
+                    json.dumps(TaskState.CLAIMED.value),
+                    json.dumps(TaskState.RUNNING.value),
+                )
+                if not expired:
+                    continue
                 record.status = ExecutionStatus.LOST
                 record.finished_at = now
-                await self.transition_invocation(
-                    record.invocation_id,
-                    to_status=TaskState.QUEUED,
-                    expected_from=frozenset({TaskState.CLAIMED, TaskState.RUNNING}),
-                    worker_id=None,
-                )
                 lost.append(record)
             if cursor == 0:
                 break
@@ -1349,7 +1495,48 @@ class RedisPersistence(_RedisBase):
         if existing is not None and record.revision == int(json.loads(existing)):
             # Mutation without an explicit revision bump: bump for the caller.
             record.revision += 1
-        mapping = {
+        mapping = self._schedule_mapping(record)
+        # One transaction: a due entry must never disagree with the stored status,
+        # or a concurrent resume could be dropped from the due set.
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(key, mapping=self._encode_record(mapping))
+        if record.status is ScheduleStatus.ACTIVE and record.next_run_at is not None:
+            pipe.zadd(self.key("sch", "due"), {record.id: record.next_run_at.timestamp()})
+        else:
+            pipe.zrem(self.key("sch", "due"), record.id)
+        pipe.sadd(self.key("sch", "all"), record.id)
+        if invocation is not None:
+            self._add_invocation(pipe, invocation)
+        await pipe.execute()
+
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        mapping = self._schedule_mapping(record)
+        if expected_revision is not None:
+            mapping["revision"] = expected_revision + 1
+            # The claim belongs to the engine that holds it.
+            del mapping["locked_by"], mapping["lease_expires"]
+        due = record.status is ScheduleStatus.ACTIVE and record.next_run_at is not None
+        saved = await self._eval(
+            _LUA_COMPARE_AND_SAVE_SCHEDULE,
+            3,
+            self.key("sch", record.id),
+            self.key("sch", "due"),
+            self.key("sch", "all"),
+            "" if expected_revision is None else expected_revision,
+            record.id,
+            mapping["next_run_at"] if due else "",
+            *(part for field in self._encode_record(mapping).items() for part in field),
+        )
+        if not int(saved or 0):
+            return False
+        record.revision = mapping["revision"]
+        return True
+
+    @staticmethod
+    def _schedule_mapping(record: ScheduleRecord) -> dict[str, Any]:
+        return {
             "id": record.id,
             "task_name": record.task_name,
             "args": list(record.args),
@@ -1377,18 +1564,6 @@ class RedisPersistence(_RedisBase):
             "overlap_policy": record.overlap_policy,
             "tenant": record.tenant,
         }
-        # One transaction: a due entry must never disagree with the stored status,
-        # or a concurrent resume could be dropped from the due set.
-        pipe = self.client.pipeline(transaction=True)
-        pipe.hset(key, mapping=self._encode_record(mapping))
-        if record.status is ScheduleStatus.ACTIVE and record.next_run_at is not None:
-            pipe.zadd(self.key("sch", "due"), {record.id: record.next_run_at.timestamp()})
-        else:
-            pipe.zrem(self.key("sch", "due"), record.id)
-        pipe.sadd(self.key("sch", "all"), record.id)
-        if invocation is not None:
-            self._add_invocation(pipe, invocation)
-        await pipe.execute()
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         mapping = await self.client.hgetall(self.key("sch", schedule_id))
@@ -1939,36 +2114,82 @@ class RedisPersistence(_RedisBase):
                 return False
             saved = await self._eval(
                 _LUA_SAVE_WORKFLOW,
-                4,
+                5,
                 key,
                 self.key("wf", "ids"),
                 self.key("wf", "status", status),
                 self.key("wf", "status", stored.get("status", status)),
+                self.key("wf", "created"),
                 raw or "",
-                json.dumps({**document, "revision": revision + 1}, default=str),
+                dump_workflow_document({**document, "revision": revision + 1}),
                 workflow_id,
+                utcnow().timestamp(),
             )
             if int(saved or 0):
                 return True
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         raw = await self.client.get(self.key("wf", workflow_id))
-        return json.loads(raw) if raw else None
+        return load_workflow_document(raw) if raw else None
 
     async def list_workflows(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0
     ) -> Page:
-        if status is not None:
-            ids = list(await self.client.smembers(self.key("wf", "status", status)))
+        if status is None:
+            ids = await self.client.smembers(self.key("wf", "ids"))
         else:
-            ids = list(await self.client.smembers(self.key("wf", "ids")))
-        documents: list[dict[str, Any]] = []
-        for workflow_id in ids:
-            document = await self.get_workflow_state(workflow_id)
-            if document is not None:
-                documents.append(document)
-        total = len(documents)
-        return Page(items=documents[offset : offset + limit], total=total, offset=offset, limit=limit)
+            ids = await self._workflow_ids_with_status(status)
+        created = dict(await self.client.zrange(self.key("wf", "created"), 0, -1, withscores=True))
+        # Workflows of earlier versions have no creation time and come last.
+        ordered = sorted(ids, key=lambda i: (created.get(i, float("-inf")), i), reverse=True)
+        raws = await self._workflow_texts(ordered[offset : offset + limit])
+        items = [load_workflow_document(raw) for raw in raws if raw]
+        return Page(items=items, total=len(ordered), offset=offset, limit=limit)
+
+    async def _workflow_texts(self, ids: Sequence[str]) -> list[str | None]:
+        texts: list[str | None] = []
+        for start in range(0, len(ids), _WORKFLOW_BATCH):
+            batch = ids[start : start + _WORKFLOW_BATCH]
+            texts += await self.client.mget([self.key("wf", i) for i in batch])
+        return texts
+
+    async def _workflow_ids_with_status(self, status: str) -> list[str]:
+        """Ids in the set of ``status``, without entries of an old status."""
+        key = self.key("wf", "status", status)
+        members = list(await self.client.smembers(key))
+        current: list[str] = []
+        stale: list[str] = []
+        for start in range(0, len(members), _WORKFLOW_BATCH):
+            batch = members[start : start + _WORKFLOW_BATCH]
+            for workflow_id, raw in zip(batch, await self._workflow_texts(batch), strict=True):
+                if raw and json.loads(raw).get("status", "running") == status:
+                    current.append(workflow_id)
+                else:
+                    stale.append(workflow_id)
+        for start in range(0, len(stale), _WORKFLOW_BATCH):
+            batch = stale[start : start + _WORKFLOW_BATCH]
+            await self._eval(_LUA_DROP_STALE_STATUS, 2, key, self.key("wf"), status, *batch)
+        return current
+
+    async def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        # The ids are copied inside Redis in one step and popped from the copy, so
+        # status changes meanwhile neither hide nor repeat a workflow.
+        pending = self.key("wf", "iter", new_id("iter"))
+        sources = [self.key("wf", "status", status) for status in statuses]
+        if not await self.client.sunionstore(pending, sources):
+            return
+        while True:
+            await self.client.expire(pending, _WORKFLOW_ITER_TTL)
+            ids = await self.client.spop(pending, batch_size)
+            if not ids:
+                return
+            raws = await self.client.mget([self.key("wf", workflow_id) for workflow_id in ids])
+            documents = [load_workflow_document(raw) for raw in raws if raw]
+            batch = [d for d in documents if d.get("status", "running") in statuses]
+            if batch:
+                yield batch
 
     # -- outbox ----------------------------------------------------------------------
     def _outbox_keys(self) -> tuple[str, str, str]:
@@ -2030,7 +2251,7 @@ class RedisPersistence(_RedisBase):
     async def record_outbox_failure(self, outbox_ids: Sequence[str], error: str) -> None:
         members = await self.client.lrange(self.key("outbox", "processing"), 0, -1)
         wanted = set(outbox_ids)
-        for raw in members:
+        for raw in reversed(members):  # each goes to the front: keeps their order
             data = json.loads(raw)
             if data.get("id") in wanted:
                 data["attempts"] = int(data.get("attempts", 0)) + 1

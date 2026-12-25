@@ -26,6 +26,7 @@ __all__ = [
     "LeaseLostError",
     "MessageNotFoundError",
     "NotFoundError",
+    "PayloadTooLargeError",
     "QueueError",
     "QueueFullError",
     "RateLimitExceededError",
@@ -204,6 +205,10 @@ class InvalidTransitionError(StateError):
 
 class SerializationError(TaskflowError):
     """A value could not be serialized."""
+
+
+class PayloadTooLargeError(SerializationError):
+    """New work was refused: its arguments exceed ``payload_max_bytes``."""
 
 
 class DeserializationError(SerializationError):

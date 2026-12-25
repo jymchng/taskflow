@@ -132,3 +132,9 @@ def test_adaptive_concurrency_env_overrides(monkeypatch):
     assert config.worker_min_concurrency == 2
     assert config.worker_max_concurrency == 9
     assert config.worker_target_latency == pytest.approx(0.75)
+
+
+def test_queue_name_with_a_trailing_newline_is_rejected():
+    with pytest.raises(ConfigurationError, match="not a valid queue name"):
+        SchedulerConfig(default_queue="jobs\n").validate()
+    SchedulerConfig(default_queue="jobs").validate()
