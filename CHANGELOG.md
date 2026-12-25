@@ -47,6 +47,13 @@ versions follow [Semantic Versioning](https://semver.org).
   finished task. It looks up unfinished invocations only. An attempt left open
   by a worker that died after its task had finished is marked `lost` some passes
   later; see `docs/backends/redis.md`.
+- Redis: lists of invocations, events, dead letters and schedules are read in
+  pipelines instead of one round trip per stored record. A page of 100,000
+  invocations took 100,002 round trips and now takes 3 without a filter.
+- The check behind `overlap_policy` asks for unfinished runs only, through the
+  new `InvocationFilter.statuses`. It no longer slows down with finished tasks,
+  and it sees an active run even when 50 newer ones have finished; the policy
+  was ignored then. Custom backends that ignore `statuses` work as before.
 - Starting a workflow takes one write transaction less: its first save already
   contains the first steps' reservations. If the process dies right after that
   save, recovery enqueues the steps once the 60-second reservation has expired.

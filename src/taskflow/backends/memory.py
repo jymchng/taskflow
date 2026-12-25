@@ -1127,6 +1127,8 @@ def _schedule_sort_key(schedule: ScheduleRecord) -> float:
 def _matches_filter(invocation: TaskInvocation, filter: InvocationFilter) -> bool:
     if filter.status is not None and invocation.status is not filter.status:
         return False
+    if filter.statuses and invocation.status not in filter.statuses:
+        return False
     if filter.task_name is not None and invocation.task_name != filter.task_name:
         return False
     if filter.queue is not None and invocation.queue != filter.queue:

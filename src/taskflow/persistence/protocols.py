@@ -85,7 +85,11 @@ class Page:
 
 @dataclass(frozen=True, slots=True)
 class InvocationFilter:
-    """Filters for administrative listing of invocations."""
+    """Filters for administrative listing of invocations.
+
+    ``statuses`` matches any of several states. A backend that does not know it
+    returns more than asked for, so callers check the states of what they get.
+    """
 
     status: TaskState | None = None
     task_name: str | None = None
@@ -98,6 +102,7 @@ class InvocationFilter:
     tags: tuple[str, ...] = ()
     since: datetime | None = None
     until: datetime | None = None
+    statuses: tuple[TaskState, ...] = ()
 
 
 @runtime_checkable

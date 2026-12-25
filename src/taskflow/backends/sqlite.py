@@ -927,6 +927,9 @@ class SQLitePersistence:
         if filter.status is not None:
             clauses.append("status=?")
             params.append(filter.status.value)
+        if filter.statuses:
+            clauses.append(f"status IN ({', '.join('?' * len(filter.statuses))})")
+            params.extend(state.value for state in filter.statuses)
         if filter.task_name is not None:
             clauses.append("task_name=?")
             params.append(filter.task_name)

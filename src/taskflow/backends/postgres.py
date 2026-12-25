@@ -907,6 +907,9 @@ class PostgresPersistence(_PGBase):
         if filter.status is not None:
             clauses.append("status=%s")
             params.append(filter.status.value)
+        if filter.statuses:
+            clauses.append("status = ANY(%s)")
+            params.append([state.value for state in filter.statuses])
         if filter.task_name is not None:
             clauses.append("task_name=%s")
             params.append(filter.task_name)
