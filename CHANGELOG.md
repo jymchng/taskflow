@@ -52,6 +52,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- `bulk_retry_dead_letters` no longer stops with `ConfigurationError` at a run
+  that was already retried. It skips resolved dead letters, retries a run with
+  several open ones once, goes on after an entry that cannot be retried, and
+  lists those in `failed` on the returned list.
+- A manual retry whose enqueue fails puts the run back to `failed` or
+  `timed_out`. It stayed `queued` without a message before and never ran.
 - One-shot runs (`schedule_once`, `enqueue_at`, `once` schedules in the web
   console) are no longer lost when `run_at` has passed or passes while they are
   saved: they run at once, subject to the misfire policy. Pausing and resuming,

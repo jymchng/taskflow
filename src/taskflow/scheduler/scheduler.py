@@ -44,6 +44,7 @@ from taskflow.dispatcher.routing import Router, RoutingStrategy
 from taskflow.events.bus import EventBus, Subscription
 from taskflow.exceptions import (
     ConfigurationError,
+    NotFoundError,
     PayloadTooLargeError,
     ScheduleNotFoundError,
     SerializationError,
@@ -73,7 +74,18 @@ _UNSUCCESSFUL = frozenset({TaskState.FAILED, TaskState.TIMED_OUT, TaskState.CANC
 #: How long ``result()`` waits for the error of a task already marked unsuccessful.
 _RESULT_GRACE_SECONDS = 1.0
 
-__all__ = ["Scheduler"]
+__all__ = ["BulkRetryResult", "Scheduler"]
+
+#: Dead letters read per call by ``bulk_retry_dead_letters``.
+_DEAD_LETTER_PAGE = 10_000
+
+
+class BulkRetryResult(list[str]):
+    """Ids of the retried dead letters; ``failed`` maps the others to the reason."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed: dict[str, str] = {}
 
 
 class Scheduler:
@@ -1493,9 +1505,20 @@ class Scheduler:
             raise ConfigurationError(f"task {task_id} changed state concurrently")
         # Discard the stale failure record so handle.result() waits for the retry.
         await self.results.delete_result(task_id)
-        message = self._build_message(updated, None)
-        self._encode_payload(updated, message)  # accepted earlier: no size check
-        await self.dispatcher.enqueue_message(message)
+        try:
+            message = self._build_message(updated, None)
+            self._encode_payload(updated, message)  # accepted earlier: no size check
+            await self.dispatcher.enqueue_message(message)
+        except Exception:
+            # QUEUED without a message would never run and could not be retried.
+            await self.persistence.transition_invocation(
+                task_id,
+                to_status=invocation.status,
+                expected_from=frozenset({TaskState.QUEUED}),
+                attempts=invocation.attempts,
+                finished_at=invocation.finished_at,
+            )
+            raise
         await self._audit(
             "task.retry",
             "invocation",
@@ -1592,15 +1615,52 @@ class Scheduler:
 
     async def bulk_retry_dead_letters(
         self, *, limit: int = 100, actor: str = "api"
-    ) -> list[str]:
-        """Retry every active dead letter (bounded); returns retried ids."""
-        retried: list[str] = []
-        page = await self.list_dead_letters(limit=limit)
-        for record in list(page.items):
-            handle = await self.retry_dead_letter(record.id, actor=actor)
-            if handle is not None:
-                retried.append(record.id)
-        return retried
+    ) -> BulkRetryResult:
+        """Retry the runs of up to *limit* open dead letters, newest first.
+
+        Returns the ids of the retried dead letters. One that cannot be retried
+        does not stop the others: it stays open, and ``failed`` on the returned
+        list maps its id to the reason. A run with several open dead letters is
+        retried once, for the newest; that resolves the others too.
+        """
+        runs: dict[str, list[str]] = {}
+        offset = 0
+        while True:
+            page = await self.list_dead_letters(limit=_DEAD_LETTER_PAGE, offset=offset)
+            for record in page.items:
+                if not record.resolved:
+                    runs.setdefault(record.invocation_id, []).append(record.id)
+            offset += len(page.items)
+            if not page.items or offset >= page.total:
+                break
+
+        result = BulkRetryResult()
+        attempts = 0
+        for newest, *older in runs.values():
+            if attempts >= limit:
+                break
+            entry = newest
+            try:
+                current = await self.get_dead_letter(newest)
+                if current is None or current.resolved:
+                    continue  # someone else handled it since it was listed
+                if await self.retry_dead_letter(newest, actor=actor) is None:
+                    continue
+                result.append(newest)
+                attempts += 1
+                for entry in older:
+                    await self.persistence.resolve_dead_letter(entry, now=utcnow())
+            except (NotFoundError, ConfigurationError) as exc:
+                # Nothing to retry (run gone or no longer failed): does not use
+                # up the limit, or such entries would hide the ones behind them.
+                result.failed[entry] = f"{type(exc).__name__}: {exc}"
+            except Exception as exc:
+                attempts += 1
+                result.failed[entry] = f"{type(exc).__name__}: {exc}"
+                logger.warning("could not retry dead letter %s", entry, exc_info=True)
+        if result.failed:
+            logger.warning("%d dead letter(s) could not be retried", len(result.failed))
+        return result
 
     async def export_dead_letters(self, *, include_archived: bool = True) -> list[dict[str, Any]]:
         """Serializable dead-letter dump (inspection/export, PRD 8.4)."""

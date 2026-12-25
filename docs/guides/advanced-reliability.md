@@ -108,8 +108,16 @@ handle = await scheduler.retry_dead_letter(
 await scheduler.archive_dead_letter(letter.id, actor="ops-oncall")
 await scheduler.discard_dead_letter(letter.id, actor="ops-oncall")   # destructive
 data = await scheduler.export_dead_letters()                        # JSON export
-await scheduler.bulk_retry_dead_letters(actor="ops-oncall")
+outcome = await scheduler.bulk_retry_dead_letters(limit=100, actor="ops-oncall")
+print(list(outcome))    # ids of the retried dead letters
+print(outcome.failed)   # {id: reason} of those that could not be retried
 ```
+
+A bulk retry takes the newest open dead letters first and retries each run once,
+even if it has several; the older ones are resolved with it. An entry that
+cannot be retried, for example because its run was deleted or has succeeded
+since, stays open and does not stop the others. Archive or discard it when it is
+no longer needed.
 
 CLI: `taskflow dead-letter list|inspect|retry|archive|discard|export`
 (discard requires `--yes`).
