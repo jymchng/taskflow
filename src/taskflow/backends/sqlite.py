@@ -22,8 +22,9 @@ import asyncio
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +56,7 @@ __all__ = [
     "SQLiteResultStore",
 ]
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 
 # Migration DDL: additive, idempotent, applied to databases created with
 # schema version 1. New deployments get the same shape from _DDL.
@@ -290,6 +291,7 @@ CREATE TABLE IF NOT EXISTS workflows (
     created_at REAL,
     updated_at REAL
 );
+CREATE INDEX IF NOT EXISTS idx_workflows_status ON workflows (status, id);
 
 CREATE TABLE IF NOT EXISTS locks (
     key TEXT PRIMARY KEY,
@@ -1737,6 +1739,26 @@ class SQLitePersistence:
             return Page(items=[json.loads(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
 
         return await self._db.run(_read)
+
+    async def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        # One statement per batch, so a workflow that moves between the statuses
+        # is seen under one of them; one index range per status.
+        ranges = " UNION ALL ".join(
+            """SELECT * FROM (SELECT id, document_json FROM workflows
+                              WHERE status=? AND id>? ORDER BY id LIMIT ?)"""
+            for _ in statuses
+        )
+
+        def _read(after: str) -> list[sqlite3.Row]:
+            params = [value for status in statuses for value in (status, after, batch_size)]
+            return self._db.query(f"{ranges} ORDER BY id LIMIT ?", (*params, batch_size))
+
+        after = ""
+        while rows := await self._db.run(partial(_read, after)):
+            after = rows[-1]["id"]
+            yield [json.loads(row["document_json"]) for row in rows]
 
     # -- outbox ---------------------------------------------------------------------
     async def consume_outbox(

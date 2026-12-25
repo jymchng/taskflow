@@ -20,7 +20,7 @@ import dataclasses
 import heapq
 import itertools
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -941,6 +941,18 @@ class MemoryPersistence:
             ]
             items = [_workflow_document(w) for w in records[offset : offset + limit]]
         return Page(items=items, total=len(records), offset=offset, limit=limit)
+
+    async def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        async with self._lock:
+            ids = [w.id for w in self._workflows.values() if w.status in statuses]
+        for start in range(0, len(ids), batch_size):
+            async with self._lock:
+                records = [self._workflows.get(i) for i in ids[start : start + batch_size]]
+                batch = [_workflow_document(w) for w in records if w and w.status in statuses]
+            if batch:
+                yield batch
 
     # -- outbox ---------------------------------------------------------------
     async def consume_outbox(

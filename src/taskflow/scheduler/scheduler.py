@@ -417,7 +417,7 @@ class Scheduler:
             )
         )
         # Workflows suspended on a wait_for_event step resume from this event.
-        await self._resume_suspended_workflows(event.event_type, dict(event.payload))
+        await self._workflows.deliver_event(event.event_type, dict(event.payload))
         return event
 
     def on(self, event_type: type, handler: Callable[[Any], Any]) -> Subscription:
@@ -1826,26 +1826,6 @@ class Scheduler:
             await self._workflows.advance(workflow_id)
         except Exception:
             logger.exception("workflow %s advance failed", workflow_id)
-
-    async def _resume_suspended_workflows(self, event_type: str, payload: Any) -> int:
-        """Resume workflows suspended on a wait step matching *event_type*."""
-        try:
-            page = await self.persistence.list_workflows(status="suspended", limit=500)
-        except Exception:
-            return 0
-        resumed = 0
-        for document in page.items:
-            workflow_id = document.get("id")
-            if workflow_id is None:
-                continue
-            try:
-                if await self._workflows.resume_with_event(
-                    workflow_id, event_type=event_type, payload=payload
-                ):
-                    resumed += 1
-            except Exception:
-                logger.exception("failed to resume workflow %s on event %s", workflow_id, event_type)
-        return resumed
 
 
 # --------------------------------------------------------------------------- #

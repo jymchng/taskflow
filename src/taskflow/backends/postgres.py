@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -284,6 +284,7 @@ CREATE TABLE IF NOT EXISTS tf_workflows (
     created_at DOUBLE PRECISION,
     updated_at DOUBLE PRECISION
 );
+CREATE INDEX IF NOT EXISTS tf_workflows_status_idx ON tf_workflows (status, id);
 
 CREATE TABLE IF NOT EXISTS tf_locks (
     key TEXT PRIMARY KEY,
@@ -1522,6 +1523,26 @@ class PostgresPersistence(_PGBase):
             (*params, limit, offset),
         )
         return Page(items=[dict(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
+
+    async def iter_workflows(
+        self, statuses: Sequence[str], *, batch_size: int = 100
+    ) -> AsyncIterator[list[dict[str, Any]]]:
+        # One statement per batch, so a workflow that moves between the statuses
+        # is seen under one of them; one index range per status.
+        ranges = " UNION ALL ".join(
+            """(SELECT id, document_json FROM tf_workflows
+                WHERE status=%s AND id>%s ORDER BY id LIMIT %s)"""
+            for _ in statuses
+        )
+        query = f"SELECT * FROM ({ranges}) AS batch ORDER BY id LIMIT %s"
+        after = ""
+        while True:
+            params = [value for status in statuses for value in (status, after, batch_size)]
+            rows = await self._fetchall(query, (*params, batch_size))
+            if not rows:
+                return
+            after = rows[-1]["id"]
+            yield [dict(row["document_json"]) for row in rows]
 
     # -- outbox ----------------------------------------------------------------------
     async def consume_outbox(

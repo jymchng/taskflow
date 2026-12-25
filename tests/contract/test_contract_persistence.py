@@ -684,6 +684,40 @@ async def test_workflow_list_returns_documents(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_iter_workflows_survives_status_changes(stack):
+    """Nothing is skipped or repeated while the listed workflows change status."""
+    persistence, _results, _coord = stack
+    await persistence.connect()
+
+    async def save(workflow_id: str, status: str) -> None:
+        document = {"id": workflow_id, "definition": {"steps": []}, "state": {}, "status": status}
+        await persistence.save_workflow_state(workflow_id, document)
+
+    active = {f"wf{n:02}": ("suspended", "running")[n % 2] for n in range(11)}
+    for workflow_id, status in active.items():
+        await save(workflow_id, status)
+    await save("done", "completed")
+
+    seen: list[str] = []
+    async for batch in persistence.iter_workflows(("suspended", "running"), batch_size=3):
+        assert 0 < len(batch) <= 3
+        for document in batch:
+            assert document == await persistence.get_workflow_state(document["id"])
+        seen += [document["id"] for document in batch]
+        for workflow_id, status in active.items():
+            if workflow_id in seen:
+                await save(workflow_id, "completed")  # the list shrinks
+            else:  # the rest moves to the other status and back
+                active[workflow_id] = "running" if status == "suspended" else "suspended"
+                await save(workflow_id, active[workflow_id])
+    assert sorted(seen) == sorted(active)
+
+    batches = [b async for b in persistence.iter_workflows(("completed",), batch_size=100)]
+    assert [len(batch) for batch in batches] == [12]
+    assert [b async for b in persistence.iter_workflows(("failed",))] == []
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_result_store(stack):
     _persistence, results, _coord = stack
     await results.connect()
