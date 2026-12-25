@@ -321,7 +321,13 @@ class PersistenceBackend(Protocol):
     # -- workflows -------------------------------------------------------
     async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None: ...
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None: ...
-    async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page: ...
+    async def list_workflows(self, *, status: str | None = None, limit: int = 50, offset: int = 0) -> Page:
+        """One page of workflow documents.
+
+        Items are the same ``dict`` documents ``get_workflow_state`` returns,
+        never backend-specific record objects.
+        """
+        ...
 
     # -- outbox ----------------------------------------------------------
     async def consume_outbox(

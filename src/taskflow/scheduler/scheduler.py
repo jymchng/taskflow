@@ -1711,12 +1711,7 @@ class Scheduler:
             return 0
         resumed = 0
         for document in page.items:
-            # Backends return either document dicts (sqlite/redis/postgres)
-            # or WorkflowRecord objects (memory); extract the id from either.
-            if isinstance(document, dict):
-                workflow_id = document.get("id")
-            else:
-                workflow_id = getattr(document, "id", None)
+            workflow_id = document.get("id")
             if workflow_id is None:
                 continue
             try:

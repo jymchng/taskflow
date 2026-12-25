@@ -50,6 +50,10 @@ versions follow [Semantic Versioning](https://semver.org).
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.
+- Memory backend parity: `list_workflows` returns workflow documents (dicts),
+  newest first, instead of `WorkflowRecord` objects, which made
+  `GET /api/workflows` return 500. The protocol documents the item type and
+  the contract suite checks it on every backend.
 
 ### Performance
 
