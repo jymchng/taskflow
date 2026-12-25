@@ -20,7 +20,7 @@ LISTS = ["/api/schedules", "/api/runs", "/api/workflows", "/api/submissions"]
 
 @pytest.fixture
 def client(app):
-    with TestClient(app, raise_server_exceptions=False) as test_client:
+    with TestClient(app, base_url="http://localhost", raise_server_exceptions=False) as test_client:
         yield test_client
 
 

@@ -256,7 +256,9 @@ def test_workflow_responses_match_on_memory_and_sqlite(client: TestClient, tmp_p
         Settings(data_dir=tmp_path / "memory"),
         scheduler=Scheduler(config=SchedulerConfig(builtin_worker=False)),
     )
-    with TestClient(memory_app, raise_server_exceptions=False) as memory_client:
+    with TestClient(
+        memory_app, base_url="http://localhost", raise_server_exceptions=False
+    ) as memory_client:
         for document in (_running(), _completed(), _failed()):
             _seed(client, document)
             _seed(memory_client, document)

@@ -44,6 +44,7 @@ from taskflow.exceptions import (
 from taskflow.scheduler.scheduler import Scheduler
 from taskflow.webadmin.auth import TokenForChanges, document_api_token
 from taskflow.webadmin.errors import ApiError, error_payload
+from taskflow.webadmin.hosts import AllowedHosts
 from taskflow.webadmin.routes import router
 from taskflow.webadmin.service import WebAdminService
 from taskflow.webadmin.settings import Settings
@@ -258,6 +259,11 @@ def create_app(
     # Added first, so that it runs inside CORS and a console on another origin can
     # read the refusal.
     app.add_middleware(TokenForChanges)
+    any_host = "*" in settings.allowed_hosts or (
+        settings.api_token is not None and not settings.allowed_hosts
+    )
+    if not any_host:
+        app.add_middleware(AllowedHosts, names=settings.allowed_hosts)
 
     if settings.cors_origins:
         app.add_middleware(

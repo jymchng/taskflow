@@ -67,6 +67,7 @@ variable:
 | Start the scheduler | `TASKFLOW_WEBADMIN_SCHEDULER` | `true` |
 | OpenAPI title | `TASKFLOW_WEBADMIN_TITLE` | `taskflow web console` |
 | API token for changes and submissions | `TASKFLOW_WEBADMIN_API_TOKEN` | none (open access) |
+| Allowed host names (comma separated) | `TASKFLOW_WEBADMIN_ALLOWED_HOSTS` | see [Host names](#host-names) |
 
 The data directory and database parent are created on startup.
 
@@ -119,7 +120,9 @@ app = create_app(tasks=[nightly_report])
 
 `create_app(settings=..., scheduler=..., service=...)` also accepts an existing
 `Scheduler` or `WebAdminService` for embedding; the app owns their
-start/stop lifecycle for the duration of its lifespan.
+start/stop lifecycle for the duration of its lifespan. In tests without an API
+token, use `TestClient(app, base_url="http://localhost")`: the console refuses
+the client's default host name, `testserver` (see [Host names](#host-names)).
 
 ## API
 
@@ -476,6 +479,35 @@ and error text. Task arguments and results are not shown there.
 
 In the console, save the token under Settings. An action refused without it
 says so and links there; a half-filled form keeps its input meanwhile.
+
+## Host names
+
+A website can point its own domain at `127.0.0.1` (DNS rebinding) and so reach a
+console that listens on your machine only. The console therefore checks the host
+name each request is addressed to:
+
+| Configuration | Accepted besides `localhost`, `*.localhost` and IP addresses |
+|---|---|
+| no API token (default) | nothing |
+| API token set | any name |
+| `TASKFLOW_WEBADMIN_ALLOWED_HOSTS` set, with or without a token | the listed names |
+| `TASKFLOW_WEBADMIN_ALLOWED_HOSTS=*` | any name: the check is off |
+
+Anything else gets `400 host_not_allowed`. Set the names that people and
+programs use to reach the console, without scheme or port. `*.example.com`
+covers every name below `example.com`, but not `example.com` itself:
+
+```bash
+TASKFLOW_WEBADMIN_ALLOWED_HOSTS=console.example.com,web taskflow web serve
+```
+
+- **Reverse proxy:** list the public name if the proxy passes it on, as Caddy
+  and Traefik do. nginx sends the name in `proxy_pass` instead, unless you set
+  `proxy_set_header Host $host`. `X-Forwarded-Host` is not read.
+- **Docker and Kubernetes:** list the service name, such as `web`, if other
+  containers call `http://web:8000`. Health checks on an IP address need nothing.
+- **With a token,** a website could still view what needs no token. Set the
+  names to prevent that too.
 
 ## Development
 

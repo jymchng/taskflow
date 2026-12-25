@@ -299,14 +299,15 @@ class WebAdminService:
                 )
             else:
                 assert isinstance(trigger, OnceTriggerIn)
-                created = await self.scheduler.schedule_once(
+                # Not schedule_once(): it would take a kwarg called "tags" as its own.
+                created = await self.scheduler._schedule_once(
                     payload.task_name,
-                    *payload.args,
+                    tuple(payload.args),
+                    payload.kwargs,
                     run_at=trigger.run_at,
                     queue=payload.queue,
                     misfire_policy=payload.misfire_policy or "fire_once",
                     description=payload.description,
-                    **payload.kwargs,
                 )
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
             raise ApiError(

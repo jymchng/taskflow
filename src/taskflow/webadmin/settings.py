@@ -17,12 +17,17 @@ dispatch_batch_size    TASKFLOW_WEBADMIN_DISPATCH_BATCH_SIZE    ``100``
 scheduler_enabled      TASKFLOW_WEBADMIN_SCHEDULER              ``true``
 title                  TASKFLOW_WEBADMIN_TITLE                  ``taskflow web console``
 api_token              TASKFLOW_WEBADMIN_API_TOKEN              ``None`` (open access)
+allowed_hosts          TASKFLOW_WEBADMIN_ALLOWED_HOSTS          empty (see below)
 =======================  =========================================  ==========================
 
 ``api_token`` guards every request that changes something and the remote
 submission endpoints; other reads stay open. When it is unset the whole
 API stays open, matching the console's documented localhost default; set it
 before exposing the service beyond localhost.
+
+``allowed_hosts`` lists the host names the console answers to, besides
+``localhost`` and IP addresses. When it is empty, a console without a token
+answers to those only and one with a token to any name. ``*`` allows any name.
 """
 
 from __future__ import annotations
@@ -30,6 +35,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from taskflow.webadmin.hosts import parse_allowed_hosts
 
 __all__ = ["ENV_PREFIX", "Settings"]
 
@@ -91,6 +98,7 @@ class Settings:
     scheduler_enabled: bool = True
     title: str = "taskflow web console"
     api_token: str | None = None
+    allowed_hosts: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         # Accept plain strings (env/dicts) while exposing Paths at runtime.
@@ -100,6 +108,7 @@ class Settings:
         if self.web_dist_dir is not None:
             object.__setattr__(self, "web_dist_dir", Path(self.web_dist_dir))
         object.__setattr__(self, "cors_origins", tuple(self.cors_origins))
+        object.__setattr__(self, "allowed_hosts", parse_allowed_hosts(self.allowed_hosts))
         if self.tick_interval <= 0:
             raise ValueError(f"tick_interval must be positive, got {self.tick_interval!r}")
         if self.dispatch_batch_size <= 0:
@@ -139,4 +148,5 @@ class Settings:
             scheduler_enabled=_env_bool("SCHEDULER", True),
             title=_env("TITLE") or "taskflow web console",
             api_token=_env("API_TOKEN"),
+            allowed_hosts=parse_allowed_hosts(_env("ALLOWED_HOSTS") or ""),
         )

@@ -171,6 +171,7 @@ Every error uses the console envelope:
 
 | Status | Codes |
 |---|---|
+| 400 | `host_not_allowed` (see [Host names](web-console.md#host-names)) |
 | 401 | `authentication_required`, `invalid_auth_scheme` |
 | 403 | `invalid_token` |
 | 404 | `submission_not_found` |
