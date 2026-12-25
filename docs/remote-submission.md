@@ -105,9 +105,9 @@ All routes live under `/api` on the webadmin service. Interactive docs:
 ```
 
 Only `task_name` is required; `args`, `kwargs`, `queue`, `priority`, `delay`
-and `idempotency_key` are optional. `delay` is seconds (>= 0) before the
-invocation becomes ready; `priority` is an integer (higher first, per the queue
-backend).
+and `idempotency_key` are optional. `delay` is seconds (`0` to `250000000000`) before the
+invocation becomes ready; `priority` is a 32-bit integer (higher first, per the
+queue backend).
 
 Response `201` (or `200` on an idempotent replay):
 

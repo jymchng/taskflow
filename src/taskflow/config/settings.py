@@ -225,6 +225,16 @@ class SchedulerConfig:
             target_latency=self.worker_target_latency,
         )
 
+    def executor_concurrency(self) -> int:
+        """Most tasks the worker may ever run at once.
+
+        Sizes the default executor: a smaller one would stop an adaptive
+        worker from growing past its starting concurrency.
+        """
+        if self.worker_adaptive_concurrency:
+            return max(self.worker_concurrency, self.worker_max_concurrency)
+        return self.worker_concurrency
+
 
 @dataclass(slots=True)
 class WorkerConfig:
@@ -264,8 +274,10 @@ class WorkerConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkerConfig:
-        known = {f.name for f in fields(cls)}
-        filtered = {k: v for k, v in data.items() if k in known}
+        unknown = sorted(set(data) - {f.name for f in fields(cls)}, key=str)
+        if unknown:
+            raise ConfigurationError(f"unknown WorkerConfig fields: {unknown}")
+        filtered = dict(data)
         if isinstance(filtered.get("queues"), str):
             filtered["queues"] = tuple(q.strip() for q in filtered["queues"].split(",") if q.strip())
         if isinstance(filtered.get("queues"), list):

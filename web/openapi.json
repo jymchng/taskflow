@@ -108,6 +108,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "description": "Number of items to skip before the page starts.",
               "default": 0,
@@ -508,6 +509,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "description": "Number of items to skip before the page starts.",
               "default": 0,
@@ -658,6 +660,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "description": "Number of items to skip before the page starts.",
               "default": 0,
@@ -925,6 +928,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "maximum": 9223372036854775807,
               "minimum": 0,
               "default": 0,
               "title": "Offset"
@@ -1350,7 +1354,8 @@
           },
           "seconds": {
             "type": "number",
-            "exclusiveMinimum": 0.0,
+            "maximum": 250000000000.0,
+            "minimum": 1e-06,
             "title": "Seconds",
             "description": "Seconds between fires."
           },
@@ -1457,7 +1462,7 @@
             "type": "string",
             "format": "date-time",
             "title": "Run At",
-            "description": "ISO-8601 instant; naive values are treated as UTC."
+            "description": "ISO-8601 instant; naive values are treated as UTC. Must fall in the years 1 to 9999 once converted to UTC."
           }
         },
         "additionalProperties": false,
@@ -1687,7 +1692,8 @@
           "queue": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,100}$"
               },
               {
                 "type": "null"
@@ -1710,6 +1716,7 @@
             "anyOf": [
               {
                 "type": "integer",
+                "maximum": 2147483647.0,
                 "exclusiveMinimum": 0.0
               },
               {
@@ -1951,7 +1958,8 @@
           "queue": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,100}$"
               },
               {
                 "type": "null"
@@ -1974,6 +1982,7 @@
             "anyOf": [
               {
                 "type": "integer",
+                "maximum": 2147483647.0,
                 "exclusiveMinimum": 0.0
               },
               {
@@ -2138,7 +2147,8 @@
           "queue": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,100}$"
               },
               {
                 "type": "null"
@@ -2149,7 +2159,9 @@
           "priority": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "maximum": 2147483647.0,
+                "minimum": -2147483648.0
               },
               {
                 "type": "null"
@@ -2161,6 +2173,7 @@
             "anyOf": [
               {
                 "type": "number",
+                "maximum": 250000000000.0,
                 "minimum": 0.0
               },
               {

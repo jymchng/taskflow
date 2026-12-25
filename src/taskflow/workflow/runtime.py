@@ -21,14 +21,31 @@ whenever a member task completes (the worker calls
   DAG-validated against the existing definition, persisted, then scheduled by
   the normal advance path;
 * the definition version is recorded on every execution (WF-008);
+* every transition is a compare-and-set on the document ``revision``: it is
+  computed on a private copy, saved, and only the winner runs its side
+  effects; a loser reloads and starts over. Steps are *reserved* first (the
+  invocation id is saved, then enqueued), so concurrent completions cannot
+  enqueue a step twice;
+* a crash between reserving and enqueuing leaves a reservation without an
+  invocation. Once it is older than the dispatch lease, the next advance
+  enqueues it again under the same id. ``recover`` (driven by the engine)
+  provides that advance when no completion event will;
+* a reservation refused for its payload size fails its step or map member in
+  a transition of its own (a crash before that is recovered as above, and
+  refused again);
 * delivery of member tasks is at-least-once; workflow coordination itself is
-  *not* a durable-execution engine — a scheduler crash mid-advance is
-  recovered by the next completion event or manual re-advance.
+  *not* a durable-execution engine and needs a running scheduler.
 """
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
+import random
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -41,7 +58,7 @@ from taskflow.events.events import (
     WorkflowStepStarted,
     WorkflowStepSucceeded,
 )
-from taskflow.exceptions import PayloadTooLargeError
+from taskflow.exceptions import PayloadTooLargeError, TaskflowError
 from taskflow.workflow.graph import validate_dependency_graph
 from taskflow.workflow.workflow import (
     Step,
@@ -63,12 +80,212 @@ _TERMINAL_STEP_STATUSES = frozenset({"succeeded", "failed", "cancelled", "skippe
 # and compensating executions are rejected (WF-009).
 _STEP_ADDABLE_STATUSES = frozenset({"running", "suspended"})
 
+# A reservation this old without an invocation belongs to a crashed process.
+# The process that made it stops dispatching at half the lease, so the two
+# never overlap unless a single enqueue call stalls for the other half.
+_DISPATCH_LEASE_SECONDS = 60.0
+# Every lost compare-and-set means another process made progress, so running
+# out of attempts means the backend is broken, not busy.
+_MAX_SAVE_ATTEMPTS = 100
+
+
+@dataclass(frozen=True, slots=True)
+class _Dispatch:
+    """One reserved invocation to enqueue."""
+
+    kind: str  # "step" | "member" | "compensation"
+    step_name: str
+    index: int = 0  # map member
+
+    def slot(self, document: dict[str, Any]) -> dict[str, Any]:
+        """The part of the document holding this invocation's reservation."""
+        info: dict[str, Any] = document["state"]["steps"][self.step_name]
+        if self.kind == "member":
+            member: dict[str, Any] = info["fanout"][self.index]
+            return member
+        if self.kind == "compensation":
+            compensation: dict[str, Any] = info["compensation"]
+            return compensation
+        return info
+
+
+@dataclass(slots=True)
+class _Effects:
+    """What a transition does to the outside world, once its save has won."""
+
+    now: datetime
+    events: list[Any] = field(default_factory=list)
+    cancels: list[str] = field(default_factory=list)
+    dispatches: list[_Dispatch] = field(default_factory=list)
+
+    def reserve(self, document: dict[str, Any], dispatch: _Dispatch) -> str:
+        """Assign the invocation id now; enqueue it after the save."""
+        slot = dispatch.slot(document)
+        invocation_id = new_id("inv")
+        slot["invocation_id"] = invocation_id
+        slot["status"] = "running"
+        slot["reserved_at"] = self.now.isoformat()
+        self.dispatches.append(dispatch)
+        return invocation_id
+
+    def check_reservation(self, document: dict[str, Any], dispatch: _Dispatch) -> None:
+        """Dispatch a reservation again when its owner crashed before enqueuing."""
+        slot = dispatch.slot(document)
+        reserved_at = slot.get("reserved_at")
+        if reserved_at is None:
+            return  # not made by a reservation, or its invocation was seen
+        if (self.now - datetime.fromisoformat(reserved_at)).total_seconds() < _DISPATCH_LEASE_SECONDS:
+            return
+        logger.warning(
+            "workflow %s: invocation %s of step %s was reserved but never enqueued; enqueuing it",
+            document.get("id"),
+            slot["invocation_id"],
+            dispatch.step_name,
+        )
+        slot["reserved_at"] = self.now.isoformat()
+        self.dispatches.append(dispatch)
+
 
 class WorkflowRuntime:
     """Creates and advances workflow executions."""
 
     def __init__(self, scheduler: Any) -> None:
         self._scheduler = scheduler
+        self._recovery_offsets: dict[str, int] = {}
+
+    # ------------------------------------------------------------------ #
+    # Atomic transitions
+    # ------------------------------------------------------------------ #
+    async def _transition(
+        self,
+        workflow_id: str,
+        change: Callable[[dict[str, Any], _Effects], Awaitable[bool]],
+    ) -> bool:
+        """Apply *change* to the document atomically, then run its effects.
+
+        *change* edits the document it is given and may run several times, so
+        it must record side effects in the :class:`_Effects` instead of
+        performing them. Returns its result (``False`` for a missing workflow).
+        """
+        persistence = self._scheduler.persistence
+        for attempt in range(_MAX_SAVE_ATTEMPTS):
+            document = await persistence.get_workflow_state(workflow_id)
+            if document is None:
+                logger.warning("workflow %s has no persisted state", workflow_id)
+                return False
+            before = copy.deepcopy(document)
+            effects = _Effects(now=await persistence.now())
+            result = await change(document, effects)
+            if document == before:
+                return result
+            if await persistence.save_workflow_state(
+                workflow_id, document, expected_revision=int(before.get("revision") or 0)
+            ):
+                await self._run_effects(workflow_id, document, effects)
+                return result
+            await asyncio.sleep(random.uniform(0.0, min(0.1, 0.001 * 2 ** min(attempt, 7))))
+        raise TaskflowError(f"workflow {workflow_id} could not be saved: too many conflicts")
+
+    async def _run_effects(
+        self, workflow_id: str, document: dict[str, Any], effects: _Effects
+    ) -> None:
+        deadline = time.monotonic() + _DISPATCH_LEASE_SECONDS / 2
+        for event in effects.events:
+            self._emit(event)
+        for invocation_id in effects.cancels:
+            try:
+                await self._scheduler.handle_cancel(invocation_id)
+            except Exception:
+                logger.debug("could not cancel %s of %s", invocation_id, workflow_id, exc_info=True)
+        first_error: Exception | None = None
+        replaced: list[tuple[_Dispatch, str, str]] = []
+        refused: list[tuple[_Dispatch, str, str]] = []
+        for dispatch in effects.dispatches:
+            if time.monotonic() > deadline:
+                logger.warning("workflow %s: dispatch is slow; recovery will finish it", workflow_id)
+                break
+            reserved = dispatch.slot(document)["invocation_id"]
+            try:
+                actual = await self._dispatch(workflow_id, document, dispatch)
+            except PayloadTooLargeError as exc:
+                # Enqueuing it again cannot help, unlike the errors below.
+                refused.append((dispatch, reserved, f"{type(exc).__name__}: {exc}"))
+                continue
+            except Exception as exc:
+                # The reservation stays; it is retried once its lease expires.
+                logger.warning(
+                    "workflow %s: could not enqueue step %s", workflow_id, dispatch.step_name
+                )
+                first_error = first_error or exc
+                continue
+            if actual != reserved:
+                replaced.append((dispatch, reserved, actual))
+        if replaced:
+            await self._adopt(workflow_id, replaced)
+        if refused:
+            await self._fail_refused(workflow_id, refused)
+        if first_error is not None:
+            raise first_error
+
+    async def _adopt(self, workflow_id: str, replaced: list[tuple[_Dispatch, str, str]]) -> None:
+        """Follow the invocations an ``idempotency_key`` resolved to instead."""
+
+        async def change(document: dict[str, Any], effects: _Effects) -> bool:
+            for dispatch, reserved, actual in replaced:
+                slot = dispatch.slot(document)
+                if slot.get("invocation_id") == reserved:
+                    slot["invocation_id"] = actual
+            return True
+
+        await self._transition(workflow_id, change)
+        await self.advance(workflow_id)  # they may have finished already
+
+    async def _fail_refused(
+        self, workflow_id: str, refused: list[tuple[_Dispatch, str, str]]
+    ) -> None:
+        """Fail the steps and map members whose payload was too large."""
+
+        async def change(document: dict[str, Any], effects: _Effects) -> bool:
+            steps = {step["name"]: step for step in document["definition"]["steps"]}
+            for dispatch, reserved, error in refused:
+                slot = dispatch.slot(document)
+                if slot.get("invocation_id") != reserved or slot["status"] != "running":
+                    continue  # cancelled or retried since
+                if await self._scheduler.persistence.get_invocation(reserved) is not None:
+                    continue  # enqueued by a process with a higher limit
+                slot.update(status="failed", error=error, invocation_id=None)
+                slot.pop("reserved_at", None)
+                if dispatch.kind == "step":
+                    step = steps[dispatch.step_name]
+                    self._step_transition(document, step, slot, "running", effects)
+            return True
+
+        await self._transition(workflow_id, change)
+        await self.advance(workflow_id)  # no completion event will do it
+
+    async def recover(self, *, limit: int = 100) -> None:
+        """Advance unfinished workflows whose completion event was lost.
+
+        Bounded: each call visits up to *limit* workflows per status and the
+        next call continues after them.
+        """
+        for status in ("running", "compensating"):
+            offset = self._recovery_offsets.get(status, 0)
+            page = await self._scheduler.persistence.list_workflows(
+                status=status, limit=limit, offset=offset
+            )
+            following = offset + len(page.items)
+            self._recovery_offsets[status] = (
+                following if page.items and following < page.total else 0
+            )
+            for item in page.items:
+                workflow_id = item.get("id") if isinstance(item, dict) else item.id
+                if workflow_id is None:
+                    continue
+                try:
+                    await self.advance(workflow_id)
+                except Exception:
+                    logger.exception("workflow %s recovery failed", workflow_id)
 
     # ------------------------------------------------------------------ #
     async def start(self, workflow: Workflow, **inputs: Any) -> WorkflowHandle:
@@ -97,7 +314,12 @@ class WorkflowRuntime:
             "status": "running",
         }
         await self._scheduler.persistence.save_workflow_state(workflow_id, document)
-        await self.advance(workflow_id)
+        try:
+            await self.advance(workflow_id)
+        except Exception:
+            # The caller gets no handle, so recovery must not run it later.
+            await self.cancel(workflow_id)
+            raise
         return WorkflowHandle(self._scheduler, workflow_id)
 
     async def add_step(self, workflow_id: str, step: Step) -> bool:
@@ -113,26 +335,30 @@ class WorkflowRuntime:
         from :func:`validate_dependency_graph` (duplicate name, unknown
         dependency, cycle) and leave the document untouched.
         """
-        document = await self._scheduler.persistence.get_workflow_state(workflow_id)
-        if document is None or document.get("status") not in _STEP_ADDABLE_STATUSES:
+
+        async def change(document: dict[str, Any], effects: _Effects) -> bool:
+            if document.get("status") not in _STEP_ADDABLE_STATUSES:
+                return False
+            steps: list[dict[str, Any]] = document["definition"]["steps"]
+            step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
+            name = unique_step_name(step, list(step_state))
+            depends_on = tuple(step.depends_on) or ((steps[-1]["name"],) if steps else ())
+            spec = normalize_step(step, name=name, depends_on=depends_on)
+            # Definition-time validation is reused verbatim, against the whole
+            # (existing + new) graph.
+            validate_dependency_graph(
+                [
+                    {"name": entry["name"], "depends_on": entry.get("depends_on", ())}
+                    for entry in [*steps, spec]
+                ]
+            )
+            self._check_step_payload(spec, document["definition"].get("inputs") or [])
+            steps.append(spec)
+            step_state[name] = self._initial_step_state(spec)
+            return True
+
+        if not await self._transition(workflow_id, change):
             return False
-        steps: list[dict[str, Any]] = document["definition"]["steps"]
-        step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
-        name = unique_step_name(step, list(step_state))
-        depends_on = tuple(step.depends_on) or ((steps[-1]["name"],) if steps else ())
-        spec = normalize_step(step, name=name, depends_on=depends_on)
-        # Definition-time validation is reused verbatim, against the whole
-        # (existing + new) graph.
-        validate_dependency_graph(
-            [
-                {"name": entry["name"], "depends_on": entry.get("depends_on", ())}
-                for entry in [*steps, spec]
-            ]
-        )
-        self._check_step_payload(spec, document["definition"].get("inputs") or [])
-        steps.append(spec)
-        step_state[name] = self._initial_step_state(spec)
-        await self._scheduler.persistence.save_workflow_state(workflow_id, document)
         await self.advance(workflow_id)
         return True
 
@@ -174,75 +400,64 @@ class WorkflowRuntime:
 
     # ------------------------------------------------------------------ #
     async def advance(self, workflow_id: str) -> None:
-        document = await self._scheduler.persistence.get_workflow_state(workflow_id)
-        if document is None:
-            logger.warning("workflow %s has no persisted state", workflow_id)
-            return
-        status = document.get("status")
-        if status not in ("running", "compensating"):
-            return
+        """Move a workflow as far as its finished invocations allow."""
+        await self._transition(workflow_id, self._advance)
+
+    async def _advance(self, document: dict[str, Any], effects: _Effects) -> bool:
+        if document.get("status") not in ("running", "compensating"):
+            return False
         steps = document["definition"]["steps"]
         step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
 
-        await self._sync_invocation_statuses(workflow_id, steps, step_state)
-        if document.get("status") == "compensating":
-            await self._settle_compensations(workflow_id, document, steps, step_state)
-            return
-
-        await self._apply_failures(document, steps, step_state)
+        await self._sync_invocation_statuses(document, effects)
         if document["status"] == "compensating":
-            await self._scheduler.persistence.save_workflow_state(workflow_id, document)
-            return
-        self._settle_empty_maps(workflow_id, steps, step_state)
-        await self._skip_unsatisfiable_steps(workflow_id, steps, step_state)
-        await self._suspend_on_wait_steps(document, steps, step_state)
-        if document["status"] == "suspended":
-            await self._scheduler.persistence.save_workflow_state(workflow_id, document)
-            return
-        refused = False
+            await self._settle_compensations(document, effects)
+            return True
+
+        self._apply_failures(document, effects)
+        if document["status"] != "running":
+            return True
+        self._settle_empty_maps(document, effects)
+        self._skip_unsatisfiable_steps(document, effects)
+        self._suspend_on_wait_steps(document, steps, step_state)
         if document["status"] == "running":
-            refused = await self._enqueue_ready(workflow_id, document)
-            if not refused:
-                await self._maybe_complete(document, step_state)
-        await self._scheduler.persistence.save_workflow_state(workflow_id, document)
-        if refused:
-            # No invocation will report these failures: settle them now. Ends
-            # because a refused step is failed and never enqueued again.
-            await self.advance(workflow_id)
+            self._reserve_ready(document, effects)
+            self._maybe_complete(document, step_state)
+        return True
 
     async def cancel(self, workflow_id: str) -> bool:
-        document = await self._scheduler.persistence.get_workflow_state(workflow_id)
-        if document is None:
-            return False
-        if document.get("status") in ("completed", "failed", "cancelled", "compensated"):
-            return False
-        step_state = document["state"]["steps"]
-        for name, info in step_state.items():
-            invocation_id = info.get("invocation_id")
-            if invocation_id and info["status"] not in _TERMINAL_STEP_STATUSES:
-                try:
-                    await self._scheduler.handle_cancel(invocation_id)
-                except Exception:
-                    logger.debug("could not cancel step %s of %s", name, workflow_id)
+        async def change(document: dict[str, Any], effects: _Effects) -> bool:
+            if document.get("status") in ("completed", "failed", "cancelled", "compensated"):
+                return False
+            await self._sync_invocation_statuses(document, effects)
+            effects.dispatches.clear()
+            self._cancel_unfinished(document, effects)
+            document["status"] = "cancelled"
+            return True
+
+        return await self._transition(workflow_id, change)
+
+    def _cancel_unfinished(self, document: dict[str, Any], effects: _Effects) -> None:
+        for name, info in document["state"]["steps"].items():
             for member in info.get("fanout") or ():
-                if member.get("invocation_id") and member["status"] not in _TERMINAL_STEP_STATUSES:
-                    try:
-                        await self._scheduler.handle_cancel(member["invocation_id"])
-                    except Exception:
-                        logger.debug("could not cancel fanout member of %s", name)
-        document["status"] = "cancelled"
-        await self._scheduler.persistence.save_workflow_state(workflow_id, document)
-        return True
+                if member["status"] not in _TERMINAL_STEP_STATUSES:
+                    if member.get("invocation_id"):
+                        effects.cancels.append(member["invocation_id"])
+                    member["status"] = "cancelled"
+            if info["status"] not in _TERMINAL_STEP_STATUSES:
+                if info.get("invocation_id"):
+                    effects.cancels.append(info["invocation_id"])
+                info["status"] = "cancelled"
+                effects.events.append(
+                    WorkflowStepCancelled(workflow_id=document.get("id") or "", step_name=name)
+                )
 
     # ------------------------------------------------------------------ #
     # Saga compensation (PRD 6.5 / WF-007)
     # ------------------------------------------------------------------ #
-    async def _apply_failures(
-        self,
-        document: dict[str, Any],
-        steps: list[dict[str, Any]],
-        step_state: dict[str, dict[str, Any]],
-    ) -> None:
+    def _apply_failures(self, document: dict[str, Any], effects: _Effects) -> None:
+        steps: list[dict[str, Any]] = document["definition"]["steps"]
+        step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
         blocking_failures = [
             step["name"]
             for step in steps
@@ -259,34 +474,7 @@ class WorkflowRuntime:
             and step_state[step["name"]]["compensation"].get("task")
             and step_state[step["name"]]["compensation"].get("status") is None
         ]
-        # Skip/cancel everything not yet terminal.
-        workflow_id = document.get("id") or ""
-        for step in steps:
-            info = step_state[step["name"]]
-            if info["status"] not in _TERMINAL_STEP_STATUSES:
-                invocation_id = info.get("invocation_id")
-                if invocation_id:
-                    try:
-                        await self._scheduler.handle_cancel(invocation_id)
-                    except Exception:
-                        logger.debug("cancel during failure propagation failed", exc_info=True)
-                info["status"] = "cancelled"
-                self._emit(
-                    WorkflowStepCancelled(workflow_id=workflow_id, step_name=step["name"])
-                )
-            for member in info.get("fanout") or ():
-                if member["status"] not in _TERMINAL_STEP_STATUSES:
-                    member["status"] = "cancelled"
-        for step in steps:
-            if step_state[step["name"]]["status"] == "pending" and any(
-                step_state[dep]["status"] in ("failed", "cancelled")
-                for dep in step.get("depends_on", ())
-                if step.get("condition", "all_success") == "all_success"
-            ):
-                step_state[step["name"]]["status"] = "skipped"
-                self._emit(
-                    WorkflowStepSkipped(workflow_id=workflow_id, step_name=step["name"])
-                )
+        self._cancel_unfinished(document, effects)
 
         if not compensable:
             document["status"] = "failed"
@@ -300,42 +488,27 @@ class WorkflowRuntime:
         document["state"]["failed_by"] = blocking_failures
         order = [step["name"] for step in reversed(compensable)]
         document["state"]["compensation_order"] = order
-        head = step_state[order[0]]["compensation"]
-        head_step = next(step for step in steps if step["name"] == order[0])
-        try:
-            handle = await self._scheduler.enqueue(
-                head["task"],
-                **dict(head_step.get("compensation_kwargs") or {}),
-                workflow_id=document.get("id"),
-                options={ACCEPTED_WORK: True},
-            )
-        except TypeError:
-            handle = await self._scheduler.enqueue(head["task"])
-        head["invocation_id"] = handle.id
-        head["status"] = "running"
+        effects.reserve(document, _Dispatch("compensation", order[0]))
         document["status"] = "compensating"
 
-    async def _settle_compensations(
-        self,
-        workflow_id: str,
-        document: dict[str, Any],
-        steps: list[dict[str, Any]],
-        step_state: dict[str, dict[str, Any]],
-    ) -> None:
+    async def _settle_compensations(self, document: dict[str, Any], effects: _Effects) -> None:
         """Drive the reverse-order compensation chain one step at a time."""
+        step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
         order: list[str] = list(document["state"].get("compensation_order") or [])
         all_succeeded = bool(document["state"].get("compensated", True))
-        progressed = False
         while order:
             head_name = order[0]
             comp = step_state.get(head_name, {}).get("compensation")
             if comp is None:
                 order.pop(0)
-                progressed = True
                 continue
             invocation_id = comp.get("invocation_id")
             if comp.get("status") == "running" and invocation_id:
                 invocation = await self._scheduler.persistence.get_invocation(invocation_id)
+                if invocation is None and comp.get("reserved_at"):
+                    effects.check_reservation(document, _Dispatch("compensation", head_name))
+                    break  # not enqueued yet
+                comp.pop("reserved_at", None)
                 if invocation is None:
                     comp["status"] = "unknown"
                 elif invocation.status is TaskState.SUCCEEDED:
@@ -348,37 +521,19 @@ class WorkflowRuntime:
             if comp.get("status") == "running":
                 break  # nothing to do yet
             order.pop(0)
-            progressed = True
             if not order:
                 break
             # Dispatch the next compensation in reverse order.
-            next_name = order[0]
-            next_comp = step_state[next_name]["compensation"]
-            next_step = next(step for step in steps if step["name"] == next_name)
-            try:
-                handle = await self._scheduler.enqueue(
-                    next_comp["task"],
-                    **dict(next_step.get("compensation_kwargs") or {}),
-                    workflow_id=document.get("id"),
-                    options={ACCEPTED_WORK: True},
-                )
-            except TypeError:
-                handle = await self._scheduler.enqueue(next_comp["task"])
-            next_comp["invocation_id"] = handle.id
-            next_comp["status"] = "running"
+            effects.reserve(document, _Dispatch("compensation", order[0]))
+        document["state"]["compensation_order"] = order
         if not order:
             document["state"]["compensated"] = all_succeeded
-            document["state"]["compensation_order"] = []
             document["status"] = "failed"
-        else:
-            document["state"]["compensation_order"] = order
-        if progressed or document["status"] == "failed":
-            await self._scheduler.persistence.save_workflow_state(workflow_id, document)
 
     # ------------------------------------------------------------------ #
     # Suspension (PRD 6.6 / WF-006)
     # ------------------------------------------------------------------ #
-    async def _suspend_on_wait_steps(
+    def _suspend_on_wait_steps(
         self,
         document: dict[str, Any],
         steps: list[dict[str, Any]],
@@ -409,22 +564,26 @@ class WorkflowRuntime:
         ``event_type=None`` forces the resume regardless of the awaited event
         (manual operator override); the wait step then succeeds with *payload*.
         """
-        document = await self._scheduler.persistence.get_workflow_state(workflow_id)
-        if document is None or document.get("status") != "suspended":
+
+        async def change(document: dict[str, Any], effects: _Effects) -> bool:
+            if document.get("status") != "suspended":
+                return False
+            waiting_on = (document.get("state") or {}).get("waiting_on") or {}
+            if event_type is not None and waiting_on.get("event_type") != event_type:
+                return False
+            step_state = document["state"]["steps"]
+            step_name = waiting_on.get("step")
+            if step_name and step_name in step_state:
+                info = step_state[step_name]
+                info["status"] = "succeeded"
+                info["invocation_id"] = None
+                info["result_payload"] = payload
+            document["state"].pop("waiting_on", None)
+            document["status"] = "running"
+            return True
+
+        if not await self._transition(workflow_id, change):
             return False
-        waiting_on = (document.get("state") or {}).get("waiting_on") or {}
-        if event_type is not None and waiting_on.get("event_type") != event_type:
-            return False
-        step_state = document["state"]["steps"]
-        step_name = waiting_on.get("step")
-        if step_name and step_name in step_state:
-            info = step_state[step_name]
-            info["status"] = "succeeded"
-            info["invocation_id"] = None
-            info["result_payload"] = payload
-        document["state"].pop("waiting_on", None)
-        document["status"] = "running"
-        await self._scheduler.persistence.save_workflow_state(workflow_id, document)
         await self.advance(workflow_id)
         return True
 
@@ -433,31 +592,42 @@ class WorkflowRuntime:
     # ------------------------------------------------------------------ #
     async def retry(self, workflow_id: str) -> bool:
         """Reset failed nodes to pending without touching succeeded ones."""
-        document = await self._scheduler.persistence.get_workflow_state(workflow_id)
-        if document is None:
+
+        async def change(document: dict[str, Any], effects: _Effects) -> bool:
+            if document.get("status") not in ("failed", "compensated"):
+                return False
+            step_state = document["state"]["steps"]
+            for step in document["definition"]["steps"]:
+                info = step_state[step["name"]]
+                if info["status"] in ("failed", "skipped", "cancelled"):
+                    info["accepted"] = await self._was_accepted(info)
+                    info["status"] = "pending"
+                    info["invocation_id"] = None
+                    info["error"] = None
+                    for member in info.get("fanout") or ():
+                        member["accepted"] = await self._was_accepted(member)
+                        member["invocation_id"] = None
+                        member["status"] = "pending"
+            document["state"].pop("failed_by", None)
+            document["status"] = "running"
+            return True
+
+        if not await self._transition(workflow_id, change):
             return False
-        if document.get("status") not in ("failed", "compensated"):
-            return False
-        step_state = document["state"]["steps"]
-        for step in document["definition"]["steps"]:
-            info = step_state[step["name"]]
-            if info["status"] in ("failed", "skipped", "cancelled"):
-                # Work that was enqueued before stays accepted.
-                info["accepted"] = bool(info.get("accepted") or info.get("invocation_id"))
-                info["status"] = "pending"
-                info["invocation_id"] = None
-                info["error"] = None
-                for member in info.get("fanout") or ():
-                    member["accepted"] = bool(
-                        member.get("accepted") or member.get("invocation_id")
-                    )
-                    member["invocation_id"] = None
-                    member["status"] = "pending"
-        document["state"].pop("failed_by", None)
-        document["status"] = "running"
-        await self._scheduler.persistence.save_workflow_state(workflow_id, document)
         await self.advance(workflow_id)
         return True
+
+    # ------------------------------------------------------------------ #
+    async def _was_accepted(self, slot: dict[str, Any]) -> bool:
+        """Whether this step or map member was ever really enqueued."""
+        if slot.get("accepted"):
+            return True
+        invocation_id = slot.get("invocation_id")
+        if not invocation_id:
+            return False
+        if slot.get("reserved_at") is None:
+            return True  # its invocation was seen
+        return await self._scheduler.persistence.get_invocation(invocation_id) is not None
 
     # ------------------------------------------------------------------ #
     # Visualization (PRD 16.4)
@@ -501,11 +671,10 @@ class WorkflowRuntime:
 
     # ------------------------------------------------------------------ #
     async def _sync_invocation_statuses(
-        self,
-        workflow_id: str,
-        steps: list[dict[str, Any]],
-        step_state: dict[str, dict[str, Any]],
+        self, document: dict[str, Any], effects: _Effects
     ) -> None:
+        steps = document["definition"]["steps"]
+        step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
         for step in steps:
             info = step_state[step["name"]]
             previous = info["status"]
@@ -513,28 +682,38 @@ class WorkflowRuntime:
             if not invocation_id or info["status"] in _TERMINAL_STEP_STATUSES:
                 # Map steps: aggregate fanout members.
                 if info.get("fanout") and info["status"] != "succeeded":
-                    await self._sync_fanout(info)
-                self._emit_step_transition(workflow_id, step, info, previous)
+                    await self._sync_fanout(document, step, info, effects)
+                self._step_transition(document, step, info, previous, effects)
                 continue
             invocation = await self._scheduler.persistence.get_invocation(invocation_id)
             if invocation is None:
+                effects.check_reservation(document, _Dispatch("step", step["name"]))
                 continue
+            info.pop("reserved_at", None)
             info["status"] = _map_status(invocation.status)
             if invocation.last_error:
                 info["error"] = invocation.last_error
             if info.get("fanout"):
-                await self._sync_fanout(info)
-            self._emit_step_transition(workflow_id, step, info, previous)
+                await self._sync_fanout(document, step, info, effects)
+            self._step_transition(document, step, info, previous, effects)
 
-    async def _sync_fanout(self, info: dict[str, Any]) -> None:
+    async def _sync_fanout(
+        self,
+        document: dict[str, Any],
+        step: dict[str, Any],
+        info: dict[str, Any],
+        effects: _Effects,
+    ) -> None:
         members = info.get("fanout") or []
-        for member in members:
+        for index, member in enumerate(members):
             member_id = member.get("invocation_id")
             if not member_id or member["status"] in _TERMINAL_STEP_STATUSES:
                 continue
             invocation = await self._scheduler.persistence.get_invocation(member_id)
             if invocation is None:
+                effects.check_reservation(document, _Dispatch("member", step["name"], index))
                 continue
+            member.pop("reserved_at", None)
             member["status"] = _map_status(invocation.status)
             if invocation.last_error:
                 member["error"] = invocation.last_error
@@ -549,13 +728,10 @@ class WorkflowRuntime:
         elif statuses and all(s in _TERMINAL_STEP_STATUSES for s in statuses):
             info["status"] = "failed"
 
-    def _settle_empty_maps(
-        self,
-        workflow_id: str,
-        steps: list[dict[str, Any]],
-        step_state: dict[str, dict[str, Any]],
-    ) -> None:
+    def _settle_empty_maps(self, document: dict[str, Any], effects: _Effects) -> None:
         """Succeed ready map steps without items: no invocation will ever do it."""
+        steps = document["definition"]["steps"]
+        step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
         settled = True
         while settled:  # one empty map can make another one ready
             settled = False
@@ -569,132 +745,95 @@ class WorkflowRuntime:
                 ):
                     continue
                 info["status"] = "succeeded"
-                self._emit_step_transition(workflow_id, step, info, "pending")
+                self._step_transition(document, step, info, "pending", effects)
                 settled = True
 
-    async def _enqueue_ready(self, workflow_id: str, document: dict[str, Any]) -> bool:
-        """Enqueue every ready step; the caller persists the document.
-
-        A step over the payload limit is failed with that error. Returns
-        whether there was one.
-        """
-        refused = False
-        steps = document["definition"]["steps"]
+    def _reserve_ready(self, document: dict[str, Any], effects: _Effects) -> None:
+        """Reserve an invocation for every ready step and map member."""
         step_state = document["state"]["steps"]
-        for step in steps:
-            info = step_state[step["name"]]
+        for step in document["definition"]["steps"]:
+            name = step["name"]
+            info = step_state[name]
             if info["status"] != "pending" or info.get("invocation_id"):
                 continue
             if not self._deps_satisfied(step, step_state):
                 continue
+            invocation_id = ""
             if step.get("map_over") is not None:
-                refused |= await self._enqueue_map_step(workflow_id, document, step, info)
-                self._emit(
-                    WorkflowStepStarted(
-                        workflow_id=workflow_id,
-                        step_name=step["name"],
-                        task_name=step.get("task") or "",
-                    )
-                )
-                continue
-            succeeded_parents = [
-                step_state[dep]
-                for dep in step.get("depends_on", ())
-                if step_state[dep]["status"] == "succeeded"
-            ]
-            parent_ids = [
-                parent["invocation_id"]
-                for parent in succeeded_parents
-                if parent.get("invocation_id")
-            ]
-            kwargs = dict(step.get("kwargs") or {})
-            args = list(step.get("args") or ())
-            if not args:
-                if succeeded_parents:
-                    # Documented chaining rule (PRD 13.1): a step that declares
-                    # no arguments receives the previous successful step's
-                    # return value; a join (multiple dependencies) receives the
-                    # ordered list of all parent results.
-                    if len(succeeded_parents) == 1:
-                        parent_result = await self._step_result(succeeded_parents[0])
-                        if parent_result is not None:
-                            args = [parent_result]
-                    else:
-                        parent_results = [
-                            await self._step_result(parent) for parent in succeeded_parents
-                        ]
-                        args = [parent_results]
-                elif not step.get("depends_on"):
-                    args = list(document["definition"].get("inputs") or [])
-            invoke_kwargs: dict[str, Any] = {
-                "workflow_id": workflow_id,
-                "parent_task_id": parent_ids[-1] if parent_ids else None,
-            }
-            if step.get("queue"):
-                invoke_kwargs["queue"] = step["queue"]
-            if step.get("timeout") is not None:
-                invoke_kwargs["timeout"] = step["timeout"]
-            if info.get("accepted"):
-                invoke_kwargs["options"] = {ACCEPTED_WORK: True}
-            try:
-                handle = await self._scheduler.enqueue(
-                    step["task"], *args, **kwargs, **invoke_kwargs
-                )
-            except PayloadTooLargeError as exc:
-                refused = True
-                info["status"] = "failed"
-                info["error"] = f"{type(exc).__name__}: {exc}"
-                self._emit_step_transition(workflow_id, step, info, "pending")
-                continue
-            info["invocation_id"] = handle.id
-            info["status"] = "running"
-            self._emit(
+                # Fan-out (PRD 6.2 Map): one invocation per item.
+                for index, member in enumerate(info.get("fanout") or ()):
+                    if member["status"] == "pending" or not member.get("invocation_id"):
+                        effects.reserve(document, _Dispatch("member", name, index))
+                info["status"] = "running"
+            else:
+                invocation_id = effects.reserve(document, _Dispatch("step", name))
+            effects.events.append(
                 WorkflowStepStarted(
-                    workflow_id=workflow_id,
-                    step_name=step["name"],
+                    workflow_id=document.get("id") or "",
+                    step_name=name,
                     task_name=step.get("task") or "",
-                    invocation_id=handle.id,
+                    invocation_id=invocation_id,
                 )
             )
-        return refused
 
-    async def _enqueue_map_step(
-        self,
-        workflow_id: str,
-        document: dict[str, Any],
-        step: dict[str, Any],
-        info: dict[str, Any],
-    ) -> bool:
-        """Fan-out (PRD 6.2 Map): one invocation per item, fan-in the list.
-
-        Returns whether an item was refused for its payload size.
-        """
-        refused = False
-        members = info.get("fanout") or []
-        for member in members:
-            if member.get("invocation_id") and member["status"] not in ("pending",):
-                continue
-            item_args = [member["item"]] if not step.get("args") else list(step.get("args") or ())
-            invoke_kwargs: dict[str, Any] = {"workflow_id": workflow_id}
+    async def _dispatch(
+        self, workflow_id: str, document: dict[str, Any], dispatch: _Dispatch
+    ) -> str:
+        """Enqueue one reserved invocation; returns the id that will run."""
+        step = next(s for s in document["definition"]["steps"] if s["name"] == dispatch.step_name)
+        slot = dispatch.slot(document)
+        invoke_kwargs: dict[str, Any] = {"workflow_id": workflow_id}
+        if dispatch.kind == "compensation":
+            task = slot["task"]
+            args: list[Any] = []
+            kwargs = dict(step.get("compensation_kwargs") or {})
+            kwargs.pop("workflow_id", None)
+        else:
+            task = step["task"]
+            args = list(step.get("args") or ())
+            kwargs = dict(step.get("kwargs") or {})
             if step.get("queue"):
                 invoke_kwargs["queue"] = step["queue"]
             if step.get("timeout") is not None:
                 invoke_kwargs["timeout"] = step["timeout"]
-            if member.get("accepted"):
-                invoke_kwargs["options"] = {ACCEPTED_WORK: True}
-            try:
-                handle = await self._scheduler.enqueue(
-                    step["task"], *item_args, **dict(step.get("kwargs") or {}), **invoke_kwargs
-                )
-            except PayloadTooLargeError as exc:
-                refused = True
-                member["status"] = "failed"
-                member["error"] = f"{type(exc).__name__}: {exc}"
-                continue
-            member["invocation_id"] = handle.id
-            member["status"] = "running"
-        info["status"] = "running"
-        return refused
+            if dispatch.kind == "member":
+                args = args or [slot["item"]]
+            else:
+                parent_args, invoke_kwargs["parent_task_id"] = await self._parent_args(document, step)
+                args = args or parent_args
+        options = {**(kwargs.pop("options", None) or {}), "invocation_id": slot["invocation_id"]}
+        if dispatch.kind == "compensation" or slot.get("accepted"):
+            options[ACCEPTED_WORK] = True
+        handle = await self._scheduler.enqueue(
+            task, *args, options=options, **kwargs, **invoke_kwargs
+        )
+        return str(handle.id)
+
+    async def _parent_args(
+        self, document: dict[str, Any], step: dict[str, Any]
+    ) -> tuple[list[Any], str | None]:
+        """Arguments of a step that declares none, and its parent task id.
+
+        Documented chaining rule (PRD 13.1): the previous successful step's
+        return value; a join (multiple dependencies) receives the ordered list
+        of all parent results; an entry step receives the workflow inputs.
+        """
+        if not step.get("depends_on"):
+            return list(document["definition"].get("inputs") or []), None
+        step_state = document["state"]["steps"]
+        parents = [
+            step_state[dep]
+            for dep in step["depends_on"]
+            if step_state[dep]["status"] == "succeeded"
+        ]
+        parent_ids = [p["invocation_id"] for p in parents if p.get("invocation_id")]
+        parent_id = parent_ids[-1] if parent_ids else None
+        if step.get("args"):
+            return [], parent_id
+        results = [await self._step_result(parent) for parent in parents]
+        if len(results) != 1:
+            return [results], parent_id
+        return ([] if results[0] is None else results), parent_id
 
     async def _step_result(self, info: dict[str, Any]) -> Any:
         """A succeeded step's result: map list, event payload or return value."""
@@ -725,13 +864,10 @@ class WorkflowRuntime:
             return any(status == "succeeded" for status in statuses)
         return all(status == "succeeded" for status in statuses)
 
-    async def _skip_unsatisfiable_steps(
-        self,
-        workflow_id: str,
-        steps: list[dict[str, Any]],
-        step_state: dict[str, dict[str, Any]],
-    ) -> None:
+    def _skip_unsatisfiable_steps(self, document: dict[str, Any], effects: _Effects) -> None:
         """Mark steps whose dependencies are terminal but unsatisfied as skipped."""
+        steps = document["definition"]["steps"]
+        step_state: dict[str, dict[str, Any]] = document["state"]["steps"]
         for step in steps:
             info = step_state[step["name"]]
             if info["status"] != "pending" or info.get("invocation_id"):
@@ -742,11 +878,13 @@ class WorkflowRuntime:
             if all(step_state[d]["status"] in _TERMINAL_STEP_STATUSES for d in deps):
                 if not self._deps_satisfied(step, step_state):
                     info["status"] = "skipped"
-                    self._emit(
-                        WorkflowStepSkipped(workflow_id=workflow_id, step_name=step["name"])
+                    effects.events.append(
+                        WorkflowStepSkipped(
+                            workflow_id=document.get("id") or "", step_name=step["name"]
+                        )
                     )
 
-    async def _maybe_complete(
+    def _maybe_complete(
         self,
         document: dict[str, Any],
         step_state: dict[str, dict[str, Any]],
@@ -768,26 +906,29 @@ class WorkflowRuntime:
         if bus is not None:
             bus.emit(event)
 
-    def _emit_step_transition(
+    def _step_transition(
         self,
-        workflow_id: str,
+        document: dict[str, Any],
         step: dict[str, Any],
         info: dict[str, Any],
         previous: str,
+        effects: _Effects,
     ) -> None:
+        """Record the lifecycle event for a step whose status changed."""
         current = info["status"]
         if current == previous:
             return
+        workflow_id = document.get("id") or ""
         name = step["name"]
         invocation_id = info.get("invocation_id")
         if current == "succeeded":
-            self._emit(
+            effects.events.append(
                 WorkflowStepSucceeded(
                     workflow_id=workflow_id, step_name=name, invocation_id=invocation_id
                 )
             )
         elif current == "failed":
-            self._emit(
+            effects.events.append(
                 WorkflowStepFailed(
                     workflow_id=workflow_id,
                     step_name=name,
@@ -796,9 +937,9 @@ class WorkflowRuntime:
                 )
             )
         elif current == "skipped":
-            self._emit(WorkflowStepSkipped(workflow_id=workflow_id, step_name=name))
+            effects.events.append(WorkflowStepSkipped(workflow_id=workflow_id, step_name=name))
         elif current == "cancelled":
-            self._emit(WorkflowStepCancelled(workflow_id=workflow_id, step_name=name))
+            effects.events.append(WorkflowStepCancelled(workflow_id=workflow_id, step_name=name))
 
 
 def _map_status(state: TaskState) -> str:

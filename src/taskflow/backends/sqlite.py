@@ -37,6 +37,7 @@ from taskflow.persistence.models import (
     CheckpointRecord,
     DeadLetterRecord,
     EventRecord,
+    ExecutionClaim,
     ExecutionRecord,
     OutboxRecord,
     ScheduleRecord,
@@ -754,6 +755,7 @@ class SQLitePersistence:
             json_queries=False,
             dead_letter=True,
             idempotency=True,
+            fenced_transitions=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -814,6 +816,7 @@ class SQLitePersistence:
         next_retry_at: datetime | None = None,
         last_error: str | None = None,
         result_id: str | None = None,
+        owner: ExecutionClaim | None = None,
     ) -> TaskInvocation | None:
         expected = sorted(state.value for state in expected_from)
 
@@ -822,6 +825,13 @@ class SQLitePersistence:
                 row = conn.execute("SELECT * FROM invocations WHERE id=?", (invocation_id,)).fetchone()
                 if row is None or row["status"] not in expected:
                     return None
+                if owner is not None:
+                    owned = conn.execute(
+                        "SELECT 1 FROM executions WHERE id=? AND fence=? AND status='running'",
+                        (owner.execution_id, owner.fence),
+                    ).fetchone()
+                    if owned is None:
+                        return None
                 sets = ["status=?", "updated_at=?"]
                 params: list[Any] = [to_status.value, utcnow().timestamp()]
                 if worker_id is not None:
@@ -1000,28 +1010,36 @@ class SQLitePersistence:
     # -- executions ----------------------------------------------------------
     async def start_execution(self, record: ExecutionRecord) -> None:
         def _write() -> None:
-            self._db.execute(
-                """INSERT OR REPLACE INTO executions
-                   (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
-                    result_ref, error, exc_type, traceback, fence, lease_expires)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    record.id,
-                    record.invocation_id,
-                    record.attempt,
-                    record.status.value,
-                    record.worker_id,
-                    record.started_at.timestamp() if record.started_at else None,
-                    record.finished_at.timestamp() if record.finished_at else None,
-                    record.duration,
-                    record.result_ref,
-                    record.error,
-                    record.exc_type,
-                    record.traceback,
-                    record.fence,
-                    record.lease_expires_at.timestamp() if record.lease_expires_at else None,
-                ),
-            )
+            def txn(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    """UPDATE executions SET status='lost', finished_at=?
+                       WHERE invocation_id=? AND status='running' AND id<>?""",
+                    (_db_now(conn), record.invocation_id, record.id),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO executions
+                       (id, invocation_id, attempt, status, worker_id, started_at, finished_at, duration,
+                        result_ref, error, exc_type, traceback, fence, lease_expires)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        record.id,
+                        record.invocation_id,
+                        record.attempt,
+                        record.status.value,
+                        record.worker_id,
+                        record.started_at.timestamp() if record.started_at else None,
+                        record.finished_at.timestamp() if record.finished_at else None,
+                        record.duration,
+                        record.result_ref,
+                        record.error,
+                        record.exc_type,
+                        record.traceback,
+                        record.fence,
+                        record.lease_expires_at.timestamp() if record.lease_expires_at else None,
+                    ),
+                )
+
+            self._db.transaction(txn)
 
         await self._db.run(_write)
 
@@ -1655,29 +1673,42 @@ class SQLitePersistence:
         return await self._db.run(_read)
 
     # -- workflows ------------------------------------------------------------------
-    async def save_workflow_state(self, workflow_id: str, document: dict[str, Any]) -> None:
-        def _write() -> None:
-            def txn(conn: sqlite3.Connection) -> None:
+    async def save_workflow_state(
+        self,
+        workflow_id: str,
+        document: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> bool:
+        def _write() -> bool:
+            def txn(conn: sqlite3.Connection) -> bool:
                 now_ts = _db_now(conn)
                 existing = conn.execute(
-                    "SELECT created_at FROM workflows WHERE id=?", (workflow_id,)
+                    "SELECT created_at, document_json FROM workflows WHERE id=?", (workflow_id,)
                 ).fetchone()
+                stored = json.loads(existing["document_json"]) if existing is not None else {}
+                revision = int(stored.get("revision") or 0)
+                if expected_revision is not None and (
+                    existing is None or revision != expected_revision
+                ):
+                    return False
                 created = existing["created_at"] if existing is not None else now_ts
                 conn.execute(
                     """INSERT OR REPLACE INTO workflows (id, document_json, status, created_at, updated_at)
                        VALUES (?,?,?,?,?)""",
                     (
                         workflow_id,
-                        json.dumps(document, default=str),
+                        json.dumps({**document, "revision": revision + 1}, default=str),
                         document.get("status", "running"),
                         created,
                         now_ts,
                     ),
                 )
+                return True
 
-            self._db.transaction(txn)
+            return bool(self._db.transaction(txn))
 
-        await self._db.run(_write)
+        return bool(await self._db.run(_write))
 
     async def get_workflow_state(self, workflow_id: str) -> dict[str, Any] | None:
         def _read() -> dict[str, Any] | None:

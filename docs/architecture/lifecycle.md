@@ -29,13 +29,16 @@ Mapping to code:
 | PENDING→SCHEDULED | `schedule_once` / `enqueue_at` | direct persist |
 | SCHEDULED→QUEUED | engine fires a pre-created invocation | persist copy |
 | QUEUED→CLAIMED | worker claim | **CAS** expected `{QUEUED, CLAIMED}` |
-| CLAIMED→RUNNING | worker before execution | CAS expected `{CLAIMED}` |
-| RUNNING→SUCCEEDED | worker finalize | CAS expected `{CLAIMED, RUNNING}` |
-| RUNNING→RETRYING | worker on retryable failure/timeout | CAS expected `{CLAIMED, RUNNING}` |
+| CLAIMED→RUNNING | worker before execution | owned CAS expected `{CLAIMED}` |
+| RUNNING→SUCCEEDED | worker finalize | owned CAS expected `{CLAIMED, RUNNING}` |
+| RUNNING→RETRYING | worker on retryable failure/timeout | owned CAS expected `{CLAIMED, RUNNING}` |
 | RUNNING→QUEUED | draining worker / lease recovery | CAS expected `{CLAIMED, RUNNING}` |
 | RETRYING→QUEUED | `Scheduler._submit_retry` after enqueue | CAS expected `{RETRYING}` |
-| RUNNING→FAILED / TIMED_OUT | worker on exhausted retries | CAS + dead letter |
+| RUNNING→FAILED / TIMED_OUT | worker on exhausted retries | owned CAS + dead letter |
 | FAILED→QUEUED | `scheduler.retry_task` | CAS + result deleted |
+
+An *owned* CAS also requires the worker's own execution to be running (see
+[guarantees](guarantees.md#stale-worker-ownership-and-fencing)).
 
 The CAS `expected_from` sets intentionally overlap the transition table:
 `CLAIMED→CLAIMED` is a valid CAS (redelivery after crash) but not a logical

@@ -11,7 +11,7 @@ import contextlib
 import pytest
 from tests.fixtures.helpers import fast_config
 
-from taskflow import Scheduler, task
+from taskflow import Scheduler, middleware, task
 from taskflow._utils import new_id, utcnow
 from taskflow.backends.sqlite import (
     SQLiteCoordination,
@@ -21,6 +21,7 @@ from taskflow.backends.sqlite import (
 )
 from taskflow.core.messages import TaskMessage
 from taskflow.core.states import ExecutionStatus, TaskState
+from taskflow.persistence.models import ExecutionRecord
 from taskflow.worker.worker import Worker
 
 
@@ -47,9 +48,11 @@ async def scheduler(request, tmp_path):
 
 
 @contextlib.asynccontextmanager
-async def running_worker(scheduler, name, **options):
+async def running_worker(scheduler, name, *, renew_every=None, **options):
     options = {"lease_seconds": 10.0, "poll_timeout": 0.02, "heartbeat_interval": 1.0, **options}
     worker = Worker(scheduler=scheduler, name=name, **options)
+    if renew_every is not None:  # before the first renewal is due
+        worker._heartbeat._interval = renew_every  # below the public 1s minimum
     await worker.start()
     try:
         yield worker
@@ -74,11 +77,29 @@ def duplicate_of(invocation_id, task_name):
     )
 
 
+async def settled(worker):
+    """The result is visible before the attempt is finalized and acked."""
+
+    async def succeeded():
+        return worker.counts["succeeded"] == 1
+
+    await eventually(succeeded)
+
+
 async def crash(worker):
     """Stop everything a dead process stops; no handback, no lease renewal."""
     worker._loop_task.cancel()
     await asyncio.gather(worker._loop_task, return_exceptions=True)
     await worker._heartbeat.stop()
+
+
+async def expire_leases(worker):
+    """End the leases a crashed worker holds now, without waiting for them."""
+    for claimed, _context, _lease, execution_id in worker._heartbeat._active.values():
+        await worker._scheduler.queue.renew_lease(claimed, lease_seconds=0.01)
+        assert await worker._scheduler.persistence.renew_execution_lease(
+            execution_id, fence=claimed.lease.fence, lease_seconds=0.01
+        )
 
 
 async def test_crash_while_running_is_redelivered(scheduler):
@@ -222,10 +243,10 @@ async def test_task_outliving_its_lease_runs_once(scheduler):
         return "finished"
 
     scheduler.register(body)
-    async with running_worker(scheduler, "a", lease_seconds=1.0) as worker:
-        worker._heartbeat._interval = 0.2  # below the public 1s minimum
+    async with running_worker(scheduler, "a", renew_every=0.2, lease_seconds=1.0) as worker:
         handle = await scheduler.enqueue(body)
         assert await handle.result(timeout=8) == "finished"
+        await settled(worker)
         assert worker.counts["skipped_stale"] == 0
     assert len(starts) == 1
     history = await scheduler.persistence.get_execution_history(handle.id)
@@ -243,8 +264,7 @@ async def test_crash_after_renewals_is_still_recovered(scheduler):
         return "recovered"
 
     scheduler.register(body)
-    async with running_worker(scheduler, "a", lease_seconds=0.6) as dead:
-        dead._heartbeat._interval = 0.1
+    async with running_worker(scheduler, "a", renew_every=0.1, lease_seconds=0.6) as dead:
         handle = await scheduler.enqueue(body)
         await asyncio.sleep(1.3)  # two leases: only renewals keep it owned
         record = await scheduler.persistence.get_invocation(handle.id)
@@ -253,3 +273,130 @@ async def test_crash_after_renewals_is_still_recovered(scheduler):
         async with running_worker(scheduler, "b", lease_seconds=1.0):
             assert await handle.result(timeout=6) == "recovered"
     assert len(starts) == 2
+
+
+@pytest.mark.parametrize(
+    "ending", ["success", "failure", "retryable", "timeout", "cancelled", "drain"]
+)
+async def test_stale_owner_cannot_settle_the_new_owners_claim(scheduler, ending):
+    """A stalls, B takes over and runs; A's late outcome must change nothing."""
+    release = {1: asyncio.Event(), 2: asyncio.Event()}
+    starts = []
+
+    @task(
+        name="redelivery.stale",
+        retries=1 if ending == "retryable" else 0,
+        timeout=4.0 if ending == "timeout" else None,
+    )
+    async def body() -> str:
+        starts.append(1)
+        attempt = len(starts)
+        await release[attempt].wait()
+        if attempt == 1 and ending in ("failure", "retryable"):
+            raise ValueError("stale failure")
+        return f"attempt {attempt}"
+
+    async def second_attempt_started():
+        return len(starts) == 2
+
+    async def released():  # by recovery; B would otherwise defer the message
+        return (await persistence.get_invocation(handle.id)).status is TaskState.QUEUED
+
+    scheduler.register(body)
+    persistence = scheduler.persistence
+    async with running_worker(scheduler, "a") as stale:
+        handle = await scheduler.enqueue(body)
+        await eventually(lambda: asyncio.sleep(0, bool(starts)))
+        await crash(stale)  # only stops claiming and heartbeats: the body lives on
+        (attempt,) = stale._active
+        await expire_leases(stale)
+        await eventually(released)
+        async with running_worker(scheduler, "b") as owner:
+            await eventually(second_attempt_started)
+            if ending == "cancelled":
+                first = (await persistence.get_execution_history(handle.id)).items[0]
+                assert await scheduler.executor.cancel_execution(first.id)
+            elif ending == "drain":
+                await stale.stop(grace=0)
+            elif ending != "timeout":
+                release[1].set()
+            await asyncio.wait({attempt}, timeout=8)
+            assert attempt.done()
+
+            record = await persistence.get_invocation(handle.id)
+            assert (record.status, record.worker_id) == (TaskState.RUNNING, owner.id)
+            assert await scheduler.results.get_result(handle.id) is None
+            assert (await scheduler.list_dead_letters()).total == 0
+            assert stale.counts["skipped_stale"] == 1
+            # B's message is still in flight: A neither acked nor requeued it.
+            stats = await scheduler.queue.stats("default")
+            assert (stats.in_flight, stats.ready, stats.delayed) == (1, 0, 0)
+
+            release[2].set()
+            assert await handle.result(timeout=5) == "attempt 2"
+            await settled(owner)
+    history = await persistence.get_execution_history(handle.id)
+    assert [item.status for item in history.items] == [
+        ExecutionStatus.LOST,
+        ExecutionStatus.SUCCEEDED,
+    ]
+
+
+async def test_claim_taken_over_before_the_start_does_not_execute(scheduler):
+    """Losing the claim while waiting to start must not run the body."""
+    ran = []
+
+    @task(name="redelivery.overtaken")
+    async def body() -> None:
+        ran.append(1)
+
+    @middleware()
+    class Overtake:
+        async def before_execution(self, context, definition):
+            await scheduler.persistence.start_execution(
+                ExecutionRecord(
+                    id="exe-other", invocation_id=context.invocation_id, attempt=1, fence=99
+                )
+            )
+
+    scheduler.register(body)
+    scheduler.middlewares.add_global(Overtake())
+    handle = await scheduler.enqueue(body)
+    claimed = await scheduler.queue.dequeue(queues=["default"], timeout=2.0, lease_seconds=10)
+    worker = Worker(scheduler=scheduler, name="slow")
+    await worker._process(claimed)
+
+    assert ran == []
+    assert worker.counts["skipped_stale"] == 1
+    record = await scheduler.persistence.get_invocation(handle.id)
+    assert record.status is TaskState.CLAIMED
+    assert (await scheduler.queue.stats("default")).in_flight == 1  # not acked
+
+
+async def test_worker_death_after_a_final_failure_is_recovered(scheduler, monkeypatch):
+    """The attempt stays recoverable until the terminal state is written."""
+
+    @task(name="redelivery.dies_failing")
+    async def body() -> None:
+        raise ValueError("boom")
+
+    persistence = scheduler.persistence
+    transition = persistence.transition_invocation
+
+    async def dies_before_the_terminal_state(invocation_id, **changes):
+        if changes["to_status"] is TaskState.FAILED:
+            raise ConnectionError("worker died")
+        return await transition(invocation_id, **changes)
+
+    scheduler.register(body)
+    handle = await scheduler.enqueue(body)
+    claimed = await scheduler.queue.dequeue(queues=["default"], timeout=2.0, lease_seconds=0.3)
+    monkeypatch.setattr(persistence, "transition_invocation", dies_before_the_terminal_state)
+    with pytest.raises(ConnectionError):
+        await Worker(scheduler=scheduler, name="dying")._process(claimed)
+    monkeypatch.undo()
+
+    async def requeued():
+        return (await persistence.get_invocation(handle.id)).status is TaskState.QUEUED
+
+    await eventually(requeued)

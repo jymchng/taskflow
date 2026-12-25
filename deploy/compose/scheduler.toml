@@ -1,0 +1,9 @@
+# Scheduler configuration for deploy/docker-compose.yml.
+#
+# Same database as the worker (taskflow.toml), with the engine on: this process
+# fires schedules and executes nothing itself.
+
+[taskflow]
+backend = "sqlite"
+sqlite_path = "/data/taskflow.sqlite3"
+default_queue = "default"
