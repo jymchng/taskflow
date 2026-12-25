@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -17,6 +19,7 @@ from taskflow.core.context import TaskContext
 from taskflow.core.unreadable import UnreadableValue
 from taskflow.scheduler.scheduler import Scheduler
 from taskflow.secrets import SecretRef
+from taskflow.workflow.workflow import Step, Workflow
 
 VIEWER = Principal("viewer", roles=(Role.VIEWER,))
 OPERATOR = Principal("operator", roles=(Role.OPERATOR,))
@@ -195,3 +198,107 @@ def test_cli_dead_letters_hide_them(
     [letter] = output if command == "export" else [output]
     assert letter["args"] == ["bob" if app else "***", "***"]
     assert letter["kwargs"] == {"card": "***"}
+
+
+WORKFLOW_TASKS = """
+from taskflow import task
+
+@task(name="login", sensitive_args=("card",))
+async def login(user="", password="", card=""): ...
+
+@task(name="undo", sensitive_args=("card",))
+async def undo(user="", card=""): ...
+
+@task(name="each")
+async def each(item): ...
+"""
+
+
+@pytest.mark.parametrize("app", [True, False])
+async def test_cli_workflow_inspect_hides_them(
+    sqlite_sandbox: Any,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    app: bool,
+) -> None:
+    module = tmp_path / "workflow_tasks.py"
+    module.write_text(WORKFLOW_TASKS)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "workflow_tasks", raising=False)
+    scheduler = sqlite_sandbox.scheduler
+    scheduler.register_module(importlib.import_module("workflow_tasks"))
+    workflow = Workflow(
+        steps=[
+            Step(
+                task="login",
+                args=("bob", "hunter2"),
+                kwargs={"card": "hunter3"},
+                compensation="undo",
+                compensation_kwargs={"user": "bob", "card": "hunter4"},
+            ),
+            Step(task="each", map_over=["hunter5", "hunter6"]),
+            Step(name="gate", wait_for_event="paid"),
+            Step(task="each", name="last", wait_for_event="shipped"),
+        ]
+    )
+    handle = await scheduler.run_workflow(workflow, secret="hunter7")
+    async with asyncio.timeout(60):
+        while (await handle.status())["status"] != "suspended":
+            await asyncio.sleep(0.02)
+        await scheduler.emit_event("paid", {"iban": "hunter8"})
+        while (await handle.status())["state"]["steps"]["gate"]["status"] != "succeeded":
+            await asyncio.sleep(0.02)
+    stored = await scheduler.get_workflow(handle.id)
+    assert all(f"hunter{n}" in json.dumps(stored) for n in range(2, 9))
+
+    config = tmp_path / "taskflow.toml"
+    config.write_text(
+        f'[scheduler]\nbackend = "sqlite"\nsqlite_path = "{tmp_path / "taskflow.sqlite3"}"\n'
+    )
+    argv = ["--config", str(config), "workflow", "inspect", handle.id, "--json"]
+    assert await asyncio.to_thread(cli, argv + (["--app", "workflow_tasks"] if app else [])) == 0
+    output = capsys.readouterr().out
+    assert "hunter" not in output
+
+    shown = json.loads(output)
+    user = "bob" if app else "***"
+    first, each, gate, _ = shown["definition"]["steps"]
+    assert first["args"] == [user, "***"]
+    assert first["kwargs"] == {"card": "***"}
+    assert first["compensation_kwargs"] == {"user": user, "card": "***"}
+    assert each["map_over"] == ["***", "***"]
+    assert shown["definition"]["inputs"] == ["***"]
+    assert gate["wait_for_event"] == "paid"
+    assert shown["id"] == handle.id
+    assert shown["status"] == stored["status"]
+    for name, info in stored["state"]["steps"].items():
+        assert shown["state"]["steps"][name]["status"] == info["status"]
+        assert shown["state"]["steps"][name]["invocation_id"] == info["invocation_id"]
+    fanout = shown["state"]["steps"]["each"]["fanout"]
+    assert [(member["status"], member["item"]) for member in fanout] == [("succeeded", "***")] * 2
+
+
+def test_unknown_fields_of_a_workflow_document_are_hidden() -> None:
+    from taskflow.workflow.runtime import shown_document
+
+    step = {"name": "a", "task": "login", "args": [], "kwargs": {}, "new": "hunter2"}
+    info = {
+        "status": "failed",
+        "error": "RuntimeError: no",
+        "early_event": {"x": "hunter3"},
+        "event_payload": "hunter4",
+        "new": ["hunter5"],
+    }
+    document = {
+        "id": "wf_1",
+        "status": "failed",
+        "definition": {"name": "w", "version": 1, "steps": [step]},
+        "state": {"steps": {"a": info}, "failed_by": ["a"], "new": "hunter6"},
+    }
+    before = json.dumps(document)
+    shown = shown_document(document, lambda name: None)
+    assert "hunter" not in json.dumps(shown)
+    assert shown["state"]["steps"]["a"]["error"] == "RuntimeError: no"
+    assert shown["state"]["failed_by"] == ["a"]
+    assert json.dumps(document) == before

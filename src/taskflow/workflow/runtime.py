@@ -52,6 +52,7 @@ from typing import Any
 
 from taskflow._utils import new_id
 from taskflow.core.states import TaskState
+from taskflow.core.task import TaskDefinition
 from taskflow.events.events import (
     WorkflowStepCancelled,
     WorkflowStepFailed,
@@ -60,6 +61,7 @@ from taskflow.events.events import (
     WorkflowStepSucceeded,
 )
 from taskflow.exceptions import PayloadTooLargeError, TaskflowError
+from taskflow.secrets import REDACTED, redact_arguments
 from taskflow.workflow.graph import validate_dependency_graph
 from taskflow.workflow.workflow import (
     Step,
@@ -1217,3 +1219,97 @@ def _map_status(state: TaskState) -> str:
     if state in (TaskState.PENDING, TaskState.SCHEDULED):
         return "pending"
     return "running"
+
+
+# What a workflow document may show: its structure, statuses, ids and errors.
+# Anything else, including fields added later, can hold task arguments.
+_SHOWN_DOCUMENT = frozenset({"id", "status", "revision"})
+_SHOWN_DEFINITION = frozenset({"name", "version", "description"})
+_SHOWN_SPEC = frozenset(
+    {
+        "name",
+        "task",
+        "depends_on",
+        "on_failure",
+        "condition",
+        "queue",
+        "timeout",
+        "compensation",
+        "wait_for_event",
+        "wait_timeout",
+    }
+)
+_SHOWN_STATE = frozenset(
+    {"failed_by", "compensation_order", "compensated", "waiting_on", "resumed_at"}
+)
+_SHOWN_INFO = frozenset(
+    {
+        "name",
+        "task",
+        "status",
+        "invocation_id",
+        "error",
+        "accepted",
+        "reserved_at",
+        "wait_event",
+        "wait_started_at",
+        "wait_deadline",
+    }
+)
+
+
+def shown_document(
+    document: dict[str, Any], find_task: Callable[[str], TaskDefinition | None]
+) -> dict[str, Any]:
+    """A copy of a workflow document that is safe for showing.
+
+    Arguments of steps and compensations follow ``redact_arguments``. Workflow
+    inputs, mapped items and event payloads are always hidden: nothing declares
+    which of them are sensitive.
+    """
+    definition = document.get("definition") or {}
+    state = document.get("state") or {}
+
+    def shown_step(step: dict[str, Any]) -> dict[str, Any]:
+        shown = _shown(step, _SHOWN_SPEC)
+        task = find_task(step.get("task") or "")
+        shown["args"], shown["kwargs"] = redact_arguments(
+            task, step.get("args") or (), step.get("kwargs") or {}
+        )
+        undo = find_task(step.get("compensation") or "")
+        shown["compensation_kwargs"] = redact_arguments(
+            undo, (), step.get("compensation_kwargs") or {}
+        )[1]
+        return shown
+
+    def shown_info(info: dict[str, Any]) -> dict[str, Any]:
+        shown = _shown(info, _SHOWN_INFO)
+        if info.get("fanout"):
+            shown["fanout"] = [_shown(member, _SHOWN_INFO) for member in info["fanout"]]
+        if info.get("compensation"):
+            shown["compensation"] = _shown(info["compensation"], _SHOWN_INFO)
+        return shown
+
+    return {
+        **_shown(document, _SHOWN_DOCUMENT),
+        "definition": {
+            **_shown(definition, _SHOWN_DEFINITION),
+            "steps": [shown_step(step) for step in definition.get("steps") or ()],
+        },
+        "state": {
+            **_shown(state, _SHOWN_STATE),
+            "steps": {name: shown_info(info) for name, info in (state.get("steps") or {}).items()},
+        },
+    }
+
+
+def _shown(fields: dict[str, Any], visible: frozenset[str]) -> dict[str, Any]:
+    """*fields* with the values of all but the *visible* ones hidden."""
+    return {key: value if key in visible else _hidden(value) for key, value in fields.items()}
+
+
+def _hidden(value: Any) -> Any:
+    """``***``; for a list one per item, so that their number stays visible."""
+    if value is None:
+        return None
+    return [REDACTED] * len(value) if isinstance(value, list) else REDACTED

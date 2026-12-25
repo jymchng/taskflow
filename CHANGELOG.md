@@ -158,6 +158,10 @@ versions follow [Semantic Versioning](https://semver.org).
   registered in the process, which arguments are sensitive is unknown, and all
   are hidden. The two commands accept `--app` for that. `Scheduler.list_tasks`,
   `get_task` and `list_dead_letters` still return the stored values.
+- Security: `taskflow workflow inspect` printed the stored workflow with all its
+  arguments. It now hides workflow inputs, mapped items and event payloads, and
+  the arguments of steps and compensations like `taskflow dead-letter inspect`.
+  `Scheduler.get_workflow` still returns the stored values.
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the
