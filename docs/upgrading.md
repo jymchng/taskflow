@@ -76,6 +76,7 @@ copy of yours first.
      rewrites no rows.
    - Redis: no conversion step.
    - PostgreSQL: see [below](#postgresql).
+
    Leave the new `retention_days` unset for this start. It deletes old finished tasks for
    good, and the first pass begins right after the scheduler starts.
 5. Read its log for warnings about `@schedule()` declarations (next section), then
