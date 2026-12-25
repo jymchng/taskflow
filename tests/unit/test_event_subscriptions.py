@@ -130,6 +130,7 @@ def test_async_listener_without_running_loop_is_dropped_cleanly(caplog):
     bus.subscribe(handler)
     bus.subscribe(ran.append)
     event = TaskSucceeded(task_name="a")
+    gc.collect()  # what earlier tests left behind must not warn below
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         bus.emit(event)
