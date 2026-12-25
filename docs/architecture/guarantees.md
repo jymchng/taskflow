@@ -299,6 +299,10 @@ so duplicates remain possible until every scheduler and worker is upgraded.
 
 ## What is NOT guaranteed
 
+- **Records are not kept forever if `retention_days` is set.** Finished tasks are
+  then deleted for good. The state is checked in the same atomic operation that
+  deletes, so a task retried meanwhile stays, and unfinished work is never deleted.
+  See [Deleting finished tasks](../guides/reliability.md#deleting-finished-tasks).
 - Exactly-once execution (see above).
 - Durable workflow execution across scheduler crashes — workflow state is
   persisted and a crash mid-advance is recovered (see above), but

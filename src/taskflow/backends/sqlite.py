@@ -45,7 +45,13 @@ from taskflow.persistence.models import (
     ScheduleRecord,
     WorkerRecord,
 )
-from taskflow.persistence.protocols import InvocationFilter, Page, PersistenceCapabilities
+from taskflow.persistence.protocols import (
+    FINISHED_STATES,
+    FINISHED_WORKFLOWS,
+    InvocationFilter,
+    Page,
+    PersistenceCapabilities,
+)
 from taskflow.persistence.workflow_documents import (
     dump_workflow_document,
     load_workflow_document,
@@ -82,6 +88,20 @@ ALTER TABLE dead_letters ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE dead_letters ADD COLUMN archived_at REAL;
 ALTER TABLE dead_letters ADD COLUMN tenant TEXT;
 """
+
+# Finished invocations of one range of ids that nothing needs any more, except that
+# schedules are checked separately. MAX: a cancel does not set finished_at, and a
+# retried invocation keeps the old one until it finishes again.
+_SELECT_DELETABLE = f"""SELECT i.id FROM invocations i
+    WHERE i.id > ? AND i.id <= ?
+      AND i.status IN ({", ".join(f"'{state.value}'" for state in FINISHED_STATES)})
+      AND MAX(COALESCE(i.finished_at, 0), COALESCE(i.updated_at, 0), COALESCE(i.created_at, 0))
+          BETWEEN 1 AND ?
+      AND NOT EXISTS (SELECT 1 FROM idempotency k
+                      WHERE k.key = i.idempotency_key AND k.invocation_id = i.id AND k.expires_at > ?)
+      AND NOT EXISTS (SELECT 1 FROM workflows w
+                      WHERE w.id = i.workflow_id AND w.status NOT IN {FINISHED_WORKFLOWS})
+      AND i.id NOT IN (SELECT invocation_id FROM dead_letters WHERE NOT resolved)"""
 
 # Version 3: each rate event carries the end of its own window, so cleanup does
 # not have to guess how long the event still counts.
@@ -785,6 +805,7 @@ class SQLitePersistence:
             idempotency=True,
             fenced_transitions=True,
             transition_effects=True,
+            retention=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -1908,6 +1929,51 @@ class SQLitePersistence:
 
         return await self._db.run(_write)
 
+    async def delete_finished_invocations(
+        self, *, before: datetime, limit: int = 200, cursor: str | None = None
+    ) -> tuple[list[str], str | None]:
+        after = cursor or ""
+
+        def _write() -> tuple[list[str], str | None]:
+            page = self._db.query(
+                "SELECT id FROM invocations WHERE id > ? ORDER BY id LIMIT ?", (after, limit)
+            )
+            if not page:
+                return [], None
+            last = page[-1]["id"]
+
+            def deletable(conn: sqlite3.Connection) -> list[str]:
+                rows = conn.execute(
+                    _SELECT_DELETABLE, (after, last, to_utc(before).timestamp(), _db_now(conn))
+                ).fetchall()
+                if not rows:
+                    return []
+                schedules = conn.execute(
+                    """SELECT options_json FROM schedules WHERE status NOT IN ('completed', 'deleted')
+                       AND options_json LIKE '%invocation_id%'"""
+                )
+                needed = {json.loads(s["options_json"]).get("invocation_id") for s in schedules}
+                return [row["id"] for row in rows if row["id"] not in needed]
+
+            def txn(conn: sqlite3.Connection) -> list[str]:
+                ids = deletable(conn)
+                for table, column in (
+                    ("executions", "invocation_id"),
+                    ("checkpoints", "invocation_id"),
+                    ("results", "invocation_id"),
+                    ("invocations", "id"),
+                ):
+                    conn.executemany(f"DELETE FROM {table} WHERE {column}=?", [(i,) for i in ids])
+                return ids
+
+            # Most pages have nothing to delete and need no write lock.
+            with self._db._lock:
+                found = deletable(self._db._conn)
+            deleted = self._db.transaction(txn) if found else []
+            return deleted, last if len(page) == limit else None
+
+        return await self._db.run(_write)
+
 
 # ====================================================================== #
 # Results
@@ -1962,6 +2028,16 @@ class SQLiteResultStore:
         await self._db.run(
             lambda: self._db.execute("DELETE FROM results WHERE invocation_id=?", (invocation_id,))
         )
+
+    async def delete_results(self, invocation_ids: Sequence[str]) -> None:
+        def _write() -> None:
+            self._db.transaction(
+                lambda conn: conn.executemany(
+                    "DELETE FROM results WHERE invocation_id=?", [(i,) for i in invocation_ids]
+                )
+            )
+
+        await self._db.run(_write)
 
     async def purge_expired(self, now: datetime) -> int:
         def _write() -> int:

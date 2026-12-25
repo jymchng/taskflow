@@ -8,6 +8,12 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- `SchedulerConfig.retention_days` (`TASKFLOW_RETENTION_DAYS`) permanently deletes
+  tasks, with their attempts, results and checkpoints, that many days after they
+  finished. Off by default. Tasks that an unresolved dead letter, an unfinished
+  workflow, a one-off schedule or an idempotency key still needs are kept. Custom
+  persistence backends need the new `retention` capability. See
+  `docs/guides/reliability.md`.
 - Web console: run, schedule and submission details show why stored task
   arguments can't be read (`arguments_error`) and what to do about it.
 - Web console: `/workflows` lists workflow executions with a status filter and

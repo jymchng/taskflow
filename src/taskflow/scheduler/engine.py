@@ -32,7 +32,7 @@ import random
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from taskflow._utils import new_id, to_utc, utcnow
@@ -63,6 +63,12 @@ _OVERLAP_ACTIVE = frozenset({
 
 # Page size when the due index is built from the persistence layer.
 _DUE_INDEX_PAGE = 500
+
+# How often finished tasks are looked through for ``retention_days``, how many are
+# examined per backend call, and the pause between two calls, in seconds.
+_RETENTION_INTERVAL = 3600.0
+_RETENTION_BATCH = 200
+_RETENTION_PAUSE = 0.05
 
 # How often a claim is released anew when edits keep changing its schedule.
 _RELEASE_ATTEMPTS = 5
@@ -97,6 +103,8 @@ class SchedulerEngine:
         event_schedule_refresh_interval: float = 5.0,
         due_index_refresh_interval: float = 5.0,
         default_misfire_policy: MisfirePolicy | str = MisfirePolicy.FIRE_ONCE,
+        results: Any | None = None,
+        retention_days: float | None = None,
     ) -> None:
         if tick_interval <= 0:
             raise ValueError("tick_interval must be positive")
@@ -123,7 +131,10 @@ class SchedulerEngine:
         self._event_refresh_interval = event_schedule_refresh_interval
         self._due_refresh_interval = due_index_refresh_interval
         self._default_policy = MisfirePolicy(default_misfire_policy)
+        self._results = results
+        self._retention_days = retention_days
         self._task: asyncio.Task[None] | None = None
+        self._retention_task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         # Due-schedule index (SCH-011): a min-heap of (due epoch, schedule id)
         # mirroring persisted ACTIVE schedules. _due_times is the live view;
@@ -178,6 +189,10 @@ class SchedulerEngine:
             return
         self._stop.clear()
         self._task = asyncio.create_task(self._run(), name="taskflow-scheduler-engine")
+        if self._retention_days is not None:
+            self._retention_task = asyncio.create_task(
+                self._run_retention(), name="taskflow-scheduler-retention"
+            )
 
     async def stop(self) -> None:
         self._stop.set()
@@ -185,6 +200,11 @@ class SchedulerEngine:
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(self._task), timeout=10.0)
             self._task = None
+        if self._retention_task is not None:
+            # It ends between two batches; one that hangs is cancelled.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._retention_task, timeout=10.0)
+            self._retention_task = None
         with contextlib.suppress(Exception):
             await self._coordinator.shutdown()
 
@@ -929,6 +949,56 @@ class SchedulerEngine:
                     )
         except Exception:
             logger.exception("lost worker detection failed; continuing")
+
+    async def _run_retention(self) -> None:
+        """Own task, so that a long pass never delays a tick."""
+        while not self._stop.is_set():
+            try:
+                await self.delete_finished()
+            except Exception:
+                logger.exception("deleting finished tasks failed; continuing in the next pass")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=_RETENTION_INTERVAL)
+
+    async def delete_finished(self) -> int:
+        """Delete tasks that finished more than ``retention_days`` ago; returns how many.
+
+        One pass over all tasks in small batches. Several schedulers may do this at
+        once: each task is deleted by one of them.
+        """
+        if self._retention_days is None:
+            return 0
+        before = await self._now() - timedelta(days=self._retention_days)
+        deleted = 0
+        cursor: str | None = None
+        try:
+            while not self._stop.is_set():
+                ids, cursor = await self._persistence.delete_finished_invocations(
+                    before=before, limit=_RETENTION_BATCH, cursor=cursor
+                )
+                deleted += len(ids)
+                if ids:
+                    await self._delete_results(ids)
+                if cursor is None:
+                    break
+                await asyncio.sleep(_RETENTION_PAUSE)
+        finally:
+            if deleted:
+                logger.info(
+                    "deleted %d task(s) that finished more than %g day(s) ago",
+                    deleted,
+                    self._retention_days,
+                )
+        return deleted
+
+    async def _delete_results(self, invocation_ids: list[str]) -> None:
+        """The results may live in a store of their own."""
+        delete_many = getattr(self._results, "delete_results", None)
+        if delete_many is not None:
+            await delete_many(invocation_ids)
+        elif self._results is not None:
+            for invocation_id in invocation_ids:
+                await self._results.delete_result(invocation_id)
 
     async def _run_cleanup(self, now: datetime) -> None:
         try:
