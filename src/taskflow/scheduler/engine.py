@@ -61,6 +61,9 @@ _OVERLAP_ACTIVE = frozenset({
 # Page size when the due index is built from the persistence layer.
 _DUE_INDEX_PAGE = 500
 
+# How often a claim is released anew when edits keep changing its schedule.
+_RELEASE_ATTEMPTS = 5
+
 
 class SchedulerEngine:
     """Periodic schedule evaluation loop."""
@@ -575,17 +578,7 @@ class SchedulerEngine:
         next_run = decision.next_after
         if next_run is None:
             next_run = trigger.next_fire_time(after=now, anchor=anchor_utc, last_fire=last_fire)
-        status: ScheduleStatus | None = None
-        if next_run is None:
-            status = ScheduleStatus.COMPLETED
-        if schedule.max_runs is not None and run_count >= schedule.max_runs:
-            status = ScheduleStatus.COMPLETED
-        if (
-            schedule.end_at is not None
-            and next_run is not None
-            and to_utc(next_run) > to_utc(schedule.end_at)
-        ):
-            status = ScheduleStatus.COMPLETED
+        status = _status_after(schedule, run_count, next_run)
 
         released = await self._coordinator.release(
             schedule.id,
@@ -596,7 +589,12 @@ class SchedulerEngine:
             expected_revision=claimed_revision,
         )
         if not released:
-            # The schedule changed while we processed it (pause/update/…):
+            settled = await self._release_edited(schedule, len(fires), last_fire or now, next_run)
+            if settled is not None:
+                released = True
+                next_run, status = settled
+        if not released:
+            # The schedule changed while we processed it (pause/delete/…):
             # our advancement is stale and was discarded by the backend (SCH-005).
             self.stale_revisions += 1
             self.skipped_by_reason["stale_revision"] += 1
@@ -629,6 +627,35 @@ class SchedulerEngine:
                 decision.skipped_count,
                 policy.value,
             )
+
+    async def _release_edited(
+        self, schedule: Any, fired: int, last_run_at: datetime, next_run: datetime | None
+    ) -> tuple[datetime | None, ScheduleStatus | None] | None:
+        """Add our progress to a schedule that was edited while it fired.
+
+        A changed ``@schedule()`` declaration keeps our claim. Without a release
+        the schedule would stand still until the claim expires and then repeat
+        the fires just dispatched. Returns the next fire and new status, or
+        ``None`` when the schedule is no longer active or no longer ours.
+        """
+        for _ in range(_RELEASE_ATTEMPTS):
+            current = await self._persistence.get_schedule(schedule.id)
+            if current is None or current.status is not ScheduleStatus.ACTIVE:
+                return None
+            # An edit of the timing already computed the next fire.
+            upcoming = next_run if _same_timing(current, schedule) else current.next_run_at
+            run_count = current.run_count + fired
+            status = _status_after(current, run_count, upcoming)
+            if await self._coordinator.release(
+                schedule.id,
+                next_run_at=upcoming or last_run_at,
+                run_count=run_count,
+                last_run_at=last_run_at,
+                status=status,
+                expected_revision=current.revision,
+            ):
+                return upcoming, status
+        return None
 
     async def _keep_progress(self, schedule: Any, fires: list[datetime], done: int) -> None:
         """Release a partly dispatched backlog so a retry skips its first *done* fires."""
@@ -874,3 +901,25 @@ class SchedulerEngine:
                 await self._recover_workflows()
             except Exception:
                 logger.exception("workflow recovery failed; continuing")
+
+
+def _status_after(
+    schedule: Any, run_count: int, next_run: datetime | None
+) -> ScheduleStatus | None:
+    """``COMPLETED`` when *schedule* has no further runs, else ``None`` (unchanged)."""
+    if (
+        next_run is None
+        or (schedule.max_runs is not None and run_count >= schedule.max_runs)
+        or (schedule.end_at is not None and to_utc(next_run) > to_utc(schedule.end_at))
+    ):
+        return ScheduleStatus.COMPLETED
+    return None
+
+
+def _same_timing(current: Any, claimed: Any) -> bool:
+    return bool(
+        current.next_run_at == claimed.next_run_at
+        and current.trigger == claimed.trigger
+        and current.timezone == claimed.timezone
+        and current.start_at == claimed.start_at
+    )

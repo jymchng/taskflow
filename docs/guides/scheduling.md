@@ -66,6 +66,11 @@ while (page := await scheduler.list_schedules(status="active", offset=offset)).i
 `taskflow schedule resume <id>` does the same. In the web console, pause the
 schedule first, then resume it.
 
+Earlier versions could also leave a `scheduled` invocation without any schedule,
+if the process died while `schedule_once` was saving. Nothing can fire it, and it
+looks the same as one whose schedule was deleted on purpose, so it is not
+repaired. Cancel it, and enqueue the work again if it is still needed.
+
 ## Intervals: fixed-rate vs fixed-delay
 
 ```python
@@ -208,7 +213,7 @@ logged. Give them different keys to keep both.
 | On start | Effect on the stored schedule |
 |---|---|
 | Declaration unchanged | Nothing is written: pause, run count, next fire and console edits stay. |
-| Declaration changed | Only the changed fields are updated. The next fire is recomputed only if the trigger, timezone or `start_at` changed. A paused, disabled or cancelled schedule stays so; one that ended by itself (`max_runs`, `end_at`, one-shot fired) resumes if the change allows more runs. |
+| Declaration changed | Only the changed fields are updated. The next fire is recomputed only if the trigger, timezone or `start_at` changed. A one-shot that is overdue still fires once. A paused, disabled or cancelled schedule stays so; one that ended by itself (`max_runs`, `end_at`, one-shot fired) resumes if the change allows more runs. |
 | Edited in the console or API | The edit stays until the code changes that same field; then the code wins. |
 | Deleted in the console or API | It is created again. Pause it, or remove the declaration. |
 | Declaration removed | The schedule stays and **keeps firing**; a warning names it on every start. Delete it if you no longer need it. Declaring the same thing again picks it up. |

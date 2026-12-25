@@ -42,6 +42,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Changed
 
+- Starting a workflow takes one write transaction less: its first save already
+  contains the first steps' reservations. If the process dies right after that
+  save, recovery enqueues the steps once the 60-second reservation has expired.
 - `taskflow doctor` also probes the `web` (`fastapi`, `uvicorn`) and
   `tracing` (`opentelemetry`) extras and prints the matching
   `taskflow[web]` / `taskflow[tracing]` install hints. Missing optional
@@ -61,6 +64,10 @@ versions follow [Semantic Versioning](https://semver.org).
   seconds"; the command palette scrolls to the selected option; keyboard focus
   survives opening and closing the schedule editor; error details meet contrast
   requirements.
+- `schedule_once` and `enqueue_at` store the run and its schedule in one atomic
+  write on the memory, SQLite, Redis and PostgreSQL backends. A process that died
+  between the two writes left a run that stayed `scheduled` forever. Custom
+  backends work as before and can add `save_scheduled_invocation` for this.
 - `bulk_retry_dead_letters` no longer stops with `ConfigurationError` at a run
   that was already retried. It skips resolved dead letters, retries a run with
   several open ones once, goes on after an entry that cannot be retried, and
@@ -78,6 +85,12 @@ versions follow [Semantic Versioning](https://semver.org).
   take a claimed task from a live worker. Together these could run a task twice
   or leave it waiting for its lease. Custom persistence backends should
   implement `claim_invocation`; see `docs/development/custom_backend.md`.
+- A retry is no longer lost when the worker dies between recording the failure
+  and requeueing the task, or when another worker receives the retry message in
+  that moment. The task stayed `RETRYING`, or `QUEUED` without a message,
+  forever. A message that finds its task `RETRYING` or `RUNNING` without any
+  running attempt now restarts it, which also frees tasks stranded earlier if
+  their message still exists. See `docs/architecture/guarantees.md`.
 - Redis: recovery of a task whose worker died now marks the attempt lost and
   requeues the task in one atomic step. A recovery interrupted between the two
   left the task `RUNNING` forever.
@@ -189,7 +202,10 @@ versions follow [Semantic Versioning](https://semver.org).
   by earlier versions are reported, never deleted: see "Copies left by earlier
   versions" in `docs/guides/scheduling.md` before upgrading. PostgreSQL
   processes starting together no longer deadlock while creating the tables.
-  versions" in `docs/guides/scheduling.md` before upgrading.
+- Changing a `@schedule()` declaration while another scheduler fires that schedule
+  no longer blocks it for up to a minute and then repeats the run. A one-shot
+  that came due while no scheduler ran is no longer lost when its declaration's
+  timing changes in the same restart.
 - `schedule_interval()` accepts `jitter=` and `align_to=`, as the scheduling
   guide showed and `@schedule()` already did. Every Python example in that guide
   now runs as written and is executed by a test.
@@ -308,6 +324,9 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Performance
 
+- A stored workflow value whose class now refuses it (a stricter dataclass, or a
+  module that fails to import) no longer stops events, recovery and listings for
+  all other workflows. It stays plain, like a value whose class is missing.
 - Redis queue: claims read a per-queue priority index instead of scanning the
   whole keyspace, so their cost no longer grows with stored records (idle claim
   with 100,000 other keys: 163 ms -> 0.2 ms). Messages pushed by older versions

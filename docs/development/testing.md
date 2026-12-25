@@ -31,18 +31,26 @@ Pull requests should be gated by CI rather than a local full run.
 
 ## Optional live services
 
-The contract suite accepts live backends through environment variables:
+Contract, integration and reliability tests accept live backends through
+environment variables:
 
 ```bash
 TASKFLOW_TEST_REDIS_URL=redis://localhost:6379/0 \
 TASKFLOW_TEST_POSTGRES_URL=postgresql://taskflow:taskflow@localhost:5432/taskflow_contract \
-pytest tests/contract
+pytest -m "redis or postgres"
 ```
 
 Without them the PostgreSQL and live-Redis variants skip; Redis contract
 tests still run against `fakeredis` (with Lua via `lupa`). Point both URLs at
 disposable instances: the fixtures truncate the `tf_*` tables and delete the
-keys they create. CI runs this combination in the `contract-services` job.
+keys they create. CI runs this combination in the `contract-services` job, with
+`TASKFLOW_REQUIRE_LIVE_SERVICES=1`: a live test then fails instead of skipping
+when its URL or driver is missing.
+
+Mark every live variant with `pytest.mark.redis` or `pytest.mark.postgres` and
+get its URL through `tests/contract/services.py`. CI selects live tests by these
+markers, and the helpers fail a test that lacks its marker, with or without
+services.
 
 ## Writing tests
 

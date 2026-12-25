@@ -22,7 +22,7 @@ from typing import Any
 from taskflow._utils import to_utc
 from taskflow.core.states import ScheduleStatus
 from taskflow.persistence.models import ScheduleRecord
-from taskflow.scheduler.triggers import build_trigger
+from taskflow.scheduler.triggers import OnceTrigger, build_trigger
 
 __all__ = ["MARKER", "Declaration", "Plan", "apply_declaration", "plan_declarations"]
 
@@ -237,6 +237,9 @@ def apply_declaration(
         anchor=anchor,
         last_fire=updated.last_run_at,
     )
+    overdue = record.next_run_at is not None and to_utc(record.next_run_at) <= to_utc(now)
+    if upcoming is None and isinstance(trigger, OnceTrigger) and overdue and not record.last_run_at:
+        upcoming = to_utc(trigger.run_at)  # its only run came due while no scheduler ran
     if retimed:
         updated.next_run_at = upcoming
     if (
