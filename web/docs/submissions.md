@@ -147,6 +147,8 @@ Requires the admin API on `:8000` and `npm run dev` in `web/`.
       text) with a copy action.
 - [ ] A failed submission shows the error text; a traceback stays readable and
       scrollable.
+- [ ] A submission whose stored arguments the console can't read shows a notice
+      with the reason and what to do.
 - [ ] An active submission polls and shows "In progress" for the finish time.
 - [ ] `/submissions/missing` (via a stale id) shows "Submission not found"
       without a retry button.

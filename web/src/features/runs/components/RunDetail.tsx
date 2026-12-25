@@ -1,6 +1,7 @@
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import { ArgumentsNotice } from "@/components/common/ArgumentsNotice";
 import { ErrorState } from "@/components/common/ErrorState";
 import { PageHeader } from "@/components/layout/PageHeader";
 import {
@@ -95,6 +96,12 @@ export function RunDetail({ runId }: { runId: string }) {
         <div className="grid gap-5 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)] lg:items-start">
           <div className="flex min-w-0 flex-col gap-5">
             <RunSummaryCard run={run} now={now} />
+            <ArgumentsNotice
+              reason={run.arguments_error}
+              record="run"
+              id={run.id}
+              status={run.status}
+            />
             <RunErrorCard error={run.error} />
           </div>
           <div className="flex min-w-0 flex-col gap-5">

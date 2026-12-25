@@ -1,5 +1,6 @@
 import { Ban, RefreshCw } from "lucide-react";
 
+import { ArgumentsNotice } from "@/components/common/ArgumentsNotice";
 import { ErrorState } from "@/components/common/ErrorState";
 import {
   Button,
@@ -179,6 +180,12 @@ export function SubmissionDetailDialog({
             </Meta>
           </dl>
 
+          <ArgumentsNotice
+            reason={submission.arguments_error}
+            record="submission"
+            id={submission.id}
+            status={submission.status}
+          />
           <RunErrorCard error={submission.error} />
 
           {result !== null ? (

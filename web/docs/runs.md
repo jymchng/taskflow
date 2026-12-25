@@ -101,6 +101,8 @@ and `npm run dev` in `web/`.
       far" duration, **Live** polling and no error card.
 - [ ] A failed run with a traceback renders it verbatim in a scrollable,
       focusable monospace block; the copy button copies the whole text.
+- [ ] A run whose stored arguments the console can't read shows a notice with
+      the reason and what to do; other runs show nothing extra.
 - [ ] A plain error message wraps instead of being cut off.
 - [ ] The schedule card shows the schedule name, status, trigger and next run,
       with Open schedule and All runs for this schedule links.

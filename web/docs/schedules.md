@@ -113,6 +113,8 @@ Run the backend and frontend, then walk through:
       when paused).
 - [ ] Recent runs show status, started, duration, attempts and errors, and the
       "All runs" link points at `/runs?schedule_id=<id>`.
+- [ ] A schedule whose stored arguments the console can't read shows a notice
+      with the reason and a link to create a replacement.
 - [ ] Unknown schedule id shows the not-found state, not a crash.
 
 **Quality**
