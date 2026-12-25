@@ -63,6 +63,10 @@ versions follow [Semantic Versioning](https://semver.org).
   old one. Resuming no longer overwrites a concurrent change or repeats a run,
   drops a due run of a schedule that is already active, or runs a schedule once
   more after its `end_at`.
+- Editing a schedule no longer overwrites a concurrent change, repeats a run or
+  drops one that is due, and an edit that is refused changes nothing. A paused
+  schedule can no longer fire while it is edited in the web console.
+  `taskflow schedule recalc` waits for a `start_at` that is still ahead.
 - Cancelling a task while its worker submits a retry, or a `schedule_once` run
   just as it fires, can no longer be undone; the task could run after it was
   reported as cancelled.

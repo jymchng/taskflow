@@ -134,7 +134,7 @@ OpenAPI document: `/api/openapi.json`.
 | GET | `/api/schedules?limit=&offset=` | One page of schedules, soonest fire first |
 | POST | `/api/schedules` | Create a schedule (`201`) |
 | GET | `/api/schedules/{id}` | One schedule |
-| PATCH | `/api/schedules/{id}` | Update trigger/queue/description/limits/enabled |
+| PATCH | `/api/schedules/{id}` | Update trigger/queue/description/limits/enabled; a paused schedule stays paused unless `enabled` is `true` |
 | DELETE | `/api/schedules/{id}` | Delete (`204`) |
 | POST | `/api/schedules/{id}/pause` | Pause |
 | POST | `/api/schedules/{id}/resume` | Resume from the next fire that is still ahead |
