@@ -125,6 +125,9 @@ happens before the original message is acked.
   *abandoned*, not killed. Python cannot safely terminate arbitrary sync code,
   and taskflow does not pretend otherwise. Long tasks should poll
   `context.is_cancelled()` for cooperative shutdown.
+- **Process task whose child dies**: that attempt fails and follows the retry
+  policy; process tasks in other children are not affected. The task may have
+  done part of its work before the child died, so it should be idempotent.
 
 ## Cancellation
 
