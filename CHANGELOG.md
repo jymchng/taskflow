@@ -128,6 +128,10 @@ versions follow [Semantic Versioning](https://semver.org).
 - `Scheduler.stop(grace=...)` returns although an async task suppresses
   cancellation. It waited for that task without a limit, so the backends were
   never closed. It now waits up to 5 seconds after cancelling, as the worker does.
+- `Worker.stop()` returns only once the worker has stopped claiming. A poll in
+  progress could still claim a message after it. A result that is being saved
+  when `drain_grace` ends gets up to 5 more seconds; the save was interrupted,
+  which left the task `succeeded` without a result.
 - SQLite: blocking synchronous tasks no longer hold up the store. They shared a
   small thread pool (8 threads on 4 CPUs) with it, so when they filled it, leases
   were not renewed and a stopping worker could not hand its tasks back.
