@@ -1896,25 +1896,32 @@ class RedisResultStore(_RedisBase):
             "format": record.format,
             "result_type": record.result_type,
             "created_at": (record.created_at or utcnow()).timestamp(),
+            "expires_at": to_utc(record.expires_at).timestamp() if record.expires_at else None,
         }
-        await self.client.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
-        if record.expires_at is not None:
-            ttl = (to_utc(record.expires_at) - utcnow()).total_seconds()
-            if ttl > 0:
-                await self.client.expire(key, int(ttl) + 1)
+        ttl = (to_utc(record.expires_at) - utcnow()).total_seconds() if record.expires_at else 0
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(key, mapping={k: json.dumps(v, default=str) for k, v in mapping.items()})
+        if ttl > 0:
+            pipe.expire(key, int(ttl) + 1)
+        else:
+            pipe.persist(key)  # do not inherit the TTL of an overwritten result
+        await pipe.execute()
 
     async def get_result(self, invocation_id: str) -> ResultRecord | None:
         mapping = await self.client.hgetall(self.key("res", invocation_id))
         if not mapping:
             return None
-        created = json.loads(mapping.get("created_at", "null"))
+        # Every field is JSON-encoded, as in the persistence hashes. Results of
+        # older versions have no ``expires_at``.
+        values = {name: json.loads(raw) for name, raw in mapping.items()}
+        created, expires = values.get("created_at"), values.get("expires_at")
         return ResultRecord(
             invocation_id=invocation_id,
-            payload=base64.b64decode(mapping["payload"]),
-            format=mapping["format"],
-            result_type=mapping["result_type"],
+            payload=base64.b64decode(values["payload"]),
+            format=values["format"],
+            result_type=values["result_type"],
             created_at=from_epoch(created) if created else None,
-            expires_at=None,
+            expires_at=from_epoch(expires) if expires else None,
         )
 
     async def delete_result(self, invocation_id: str) -> None:

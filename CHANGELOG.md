@@ -126,6 +126,10 @@ versions follow [Semantic Versioning](https://semver.org).
   longer raises `IntegrityError` on SQLite or silently stops deduplicating on
   PostgreSQL. On Redis the key and its invocation record are now written
   together, so concurrent callers cannot both be treated as the first one.
+- Redis result store: `handle.result()` works again. Results were read back with
+  JSON quotes around their format and type, so every result failed with
+  `ConfigurationError`. Results stored by earlier versions become readable,
+  `expires_at` is kept, and overwriting a result also replaces its TTL.
 
 ### Performance
 
