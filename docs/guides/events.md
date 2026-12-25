@@ -90,8 +90,10 @@ and overlap settings with the event's arrival time as the fire time.
 
 A workflow step that declares `wait_for_event="approval.received"` suspends
 the whole workflow — state is persisted and no worker is occupied — until the
-event is emitted (payload becomes the step's result for downstream chaining)
-or an operator calls `await scheduler.resume_workflow(workflow_id)`.
+event is emitted or an operator calls
+`await scheduler.resume_workflow(workflow_id)`. The payload becomes the step's
+result, or the argument of its task if it has one. See
+[wait steps](workflows.md#wait-steps) for timeouts and several waits.
 
 ## Internal lifecycle events
 

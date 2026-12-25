@@ -66,6 +66,10 @@ versions follow [Semantic Versioning](https://semver.org).
 - `PersistenceBackend.save_workflow_state` takes `expected_revision` and returns
   whether it saved. Third-party backends must implement both.
 - Redis: a workflow is listed only under its current status.
+- Workflow wait steps: `wait_timeout` is enforced; a step with both a task and
+  `wait_for_event` runs its task after the event, with the payload as argument;
+  an event for another wait step is no longer lost while the workflow is
+  suspended. This also applies to workflows that are already suspended.
 
 ### Performance
 
