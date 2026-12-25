@@ -188,8 +188,10 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   `taskflow schedule recalc` waits for a `start_at` that is still ahead.
 - A schedule no longer runs once after its `end_at`.
 - Event-triggered schedules (`@schedule(on_event=...)`) stop at `max_runs` and count their
-  runs correctly, also with simultaneous events and several schedulers. They ran on every
-  event.
+  runs correctly, also with simultaneous events and several schedulers. They respect
+  `start_at`, `end_at` and `overlap_policy`; they ran on every event. Beyond 500 active
+  schedules, some were never found. `overlap_policy="queue"` with `on_event` had no effect
+  and now raises `ConfigurationError`. See `docs/guides/events.md`.
 - Daylight saving time: when clocks go back, periodic expressions such as
   `*/15 * * * *` run through both passes of the repeated hour. When clocks go forward,
   cron expressions and calendar rules no longer lose a fire.

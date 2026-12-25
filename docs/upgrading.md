@@ -164,6 +164,15 @@ Scheduling:
 - `schedule_once` and `enqueue_at` with a time in the past run at once, subject to
   the misfire policy. They never ran. A time without a timezone is read as UTC, as
   before, so a naive local time can now start a run immediately.
+- **`@schedule(on_event=..., overlap_policy="queue")` raises `ConfigurationError`** when
+  the application is imported. 0.3.0 accepted it without effect. Before you upgrade,
+  change it to `allow`, which is what it did, or to `forbid`, `coalesce` or `replace`.
+- Event-triggered schedules respect `max_runs`, `start_at`, `end_at` and the other overlap
+  policies. They ran on every event, so check these settings: such a schedule may now
+  run less often or complete. With several schedulers, the overlap policies need a
+  shared `coordination` backend; the default one is in memory, and events that arrive at
+  the same moment can then each start a run. See
+  [events](guides/events.md#event-triggered-schedules).
 - A schedule's first fire is no longer dropped when the scheduler reaches it late.
 - `misfire_policy="fire_all"` runs the whole backlog. It ran only the latest fire
   when that one was within `misfire_grace_seconds`.
