@@ -133,7 +133,7 @@ async def test_an_interrupted_acquire_keeps_nothing(
 
 
 @pytest.mark.parametrize("key", [QUEUE, GLOBAL, TASK])
-@pytest.mark.parametrize("method", ["lease_set_add", "lease_set_count"])
+@pytest.mark.parametrize("method", ["lease_set_try_add"])
 @pytest.mark.parametrize("limits", ["distributed", "sqlite"], indirect=True)
 async def test_cancel_while_the_backend_grants_a_slot(
     limits: LimitsEnforcer, monkeypatch: pytest.MonkeyPatch, method: str, key: str

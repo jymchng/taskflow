@@ -83,6 +83,15 @@ class CoordinationBackend(Protocol):
 
     async def lease_set_remove(self, key: str, member: str) -> bool: ...
 
+    async def lease_set_try_add(
+        self, key: str, member: str, *, limit: int, ttl: float, now: datetime
+    ) -> bool:
+        """Add a member with a lease if the set has fewer than *limit*. Atomic.
+
+        Returns ``False`` when it is full or the member is already present.
+        """
+        ...
+
     async def lease_set_renew(
         self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
     ) -> None:

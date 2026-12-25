@@ -32,9 +32,11 @@ class Distributed(MemoryCoordination):
     async def now(self) -> datetime:
         return await super().now() + self.offset
 
-    async def lease_set_add(self, key: str, member: str, *, ttl: float, now: datetime) -> bool:
+    async def lease_set_try_add(
+        self, key: str, member: str, *, limit: int, ttl: float, now: datetime
+    ) -> bool:
         self.asked += 1
-        return await super().lease_set_add(key, member, ttl=ttl, now=now)
+        return await super().lease_set_try_add(key, member, limit=limit, ttl=ttl, now=now)
 
 
 @pytest.mark.parametrize("limit", ["task", "queue", "global"])

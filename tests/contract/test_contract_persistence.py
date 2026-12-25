@@ -1006,6 +1006,29 @@ async def test_coordination_lease_sets(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_concurrent_callers_fill_a_lease_set_to_its_limit(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+
+    async def try_add(member: str, ttl: float = 3600) -> bool:
+        now = await coordination.now()
+        return await coordination.lease_set_try_add("s", member, limit=3, ttl=ttl, now=now)
+
+    # Nobody stands aside: exactly the free places are taken, at the first try.
+    added = await asyncio.gather(*(try_add(f"e{i}") for i in range(12)))
+    assert sum(added) == 3
+    holder = f"e{added.index(True)}"
+    assert not await try_add(holder)
+    assert await coordination.lease_set_count("s", now=await coordination.now()) == 3
+    await coordination.lease_set_remove("s", holder)
+    assert not await try_add(f"e{added.index(True, added.index(True) + 1)}")  # already in
+    assert await try_add("next", ttl=0.05)
+    assert not await try_add("too-many")
+    await asyncio.sleep(0.1)
+    assert await try_add("after-expiry")
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_lease_set_renewal_extends_only_present_members(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()

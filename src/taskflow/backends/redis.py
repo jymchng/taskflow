@@ -626,6 +626,7 @@ return 1
 _LUA_LEASE_SET_ADD = _LUA_LEASE_SET_EXPIRE_FN + """
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[2]))
 if redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
+if ARGV[4] and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[4]) then return 0 end
 redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), ARGV[1])
 expire_with_last(KEYS[1], tonumber(ARGV[2]))
 return 1
@@ -2590,6 +2591,15 @@ class RedisCoordination(_RedisBase):
 
     async def lease_set_remove(self, key: str, member: str) -> bool:
         return bool(await self.client.zrem(self.key("lset", key), member))
+
+    async def lease_set_try_add(
+        self, key: str, member: str, *, limit: int, ttl: float, now: datetime
+    ) -> bool:
+        now_ts = to_utc(now).timestamp()
+        result = await self._eval(
+            _LUA_LEASE_SET_ADD, 1, self.key("lset", key), member, now_ts, now_ts + ttl, limit
+        )
+        return bool(int(result or 0))
 
     async def lease_set_renew(
         self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
