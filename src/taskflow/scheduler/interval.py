@@ -130,13 +130,28 @@ class IntervalTrigger:
             # fixed delay has no precomputable grid
             return []
         anchor_ts = self._grid_origin(anchor)
-        k0 = math.floor((to_utc(start_exclusive).timestamp() - anchor_ts) / self.every + 1e-9) + 1
-        k1 = math.floor((to_utc(until_inclusive).timestamp() - anchor_ts) / self.every + 1e-9)
+        k0, k1 = self._grid_slots(start_exclusive, until_inclusive, anchor)
         if k1 < k0:
             return []
         if k1 - k0 + 1 > max_count:
             k0 = k1 - max_count + 1
         return [datetime.fromtimestamp(anchor_ts + k * self.every, tz=UTC) for k in range(k0, k1 + 1)]
+
+    def count_between(
+        self, start_exclusive: datetime, until_inclusive: datetime, *, anchor: datetime
+    ) -> int:
+        """How many grid fires ``fires_between`` would return without a bound."""
+        if not self.fixed_rate:
+            return 0
+        k0, k1 = self._grid_slots(start_exclusive, until_inclusive, anchor)
+        return max(0, k1 - k0 + 1)
+
+    def _grid_slots(self, start: datetime, until: datetime, anchor: datetime) -> tuple[int, int]:
+        """First and last grid index in ``(start, until]``."""
+        anchor_ts = self._grid_origin(anchor)
+        k0 = math.floor((to_utc(start).timestamp() - anchor_ts) / self.every + 1e-9) + 1
+        k1 = math.floor((to_utc(until).timestamp() - anchor_ts) / self.every + 1e-9)
+        return k0, k1
 
     def __repr__(self) -> str:
         mode = "fixed_rate" if self.fixed_rate else "fixed_delay"
