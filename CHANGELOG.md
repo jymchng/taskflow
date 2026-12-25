@@ -200,6 +200,12 @@ versions follow [Semantic Versioning](https://semver.org).
   suspended. This also applies to workflows that are already suspended.
 - A workflow step that is being enqueued while the workflow is cancelled or
   fails is now cancelled too, instead of running in a finished workflow.
+- Redis: a workflow is listed only under its current status. Entries that earlier
+  versions left under an old status are skipped and removed when listing.
+- `list_workflows` returns the newest workflow first in a stable order on every
+  backend. PostgreSQL returned the oldest first and Redis had no order, so pages
+  could repeat or miss workflows. On Redis, workflows started by an earlier
+  version have no creation time and are listed last.
 - Web console API: creating or updating a schedule with an invalid `queue` name
   returns 422 instead of storing it.
   Submissions report it as `validation_error` (was `invalid_submission`) and no

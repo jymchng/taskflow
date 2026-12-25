@@ -52,6 +52,10 @@ scheduler = Scheduler(
   uses them to refuse an owner whose message has been delivered again since. If
   one `RedisQueue` object claims a message again after losing its lease, its
   first `reject()` is refused too; the message returns when the lease expires.
+- `taskflow:wf:created` holds the creation time of each workflow, for listing the
+  newest first. Workflows started by versions without it are listed last, ordered
+  by id. `taskflow:wf:status:{status}` sets are checked against the documents
+  when listing by status, which reads every workflow with that status.
 - Outbox records being relayed sit in `taskflow:outbox:processing` with a claim
   in `taskflow:outbox:claims`. If the relay fails or its process dies, they are
   relayed again once the claim expires (after 30 seconds by default).

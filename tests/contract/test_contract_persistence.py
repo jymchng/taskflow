@@ -683,6 +683,105 @@ async def test_workflow_list_returns_documents(stack):
     assert (filtered.total, list(filtered.items)) == (1, [documents["wf2"]])
 
 
+async def _list_all(persistence, status: str | None = None, limit: int = 7) -> list[str]:
+    """Workflow ids collected page by page."""
+    seen: list[str] = []
+    while True:
+        page = await persistence.list_workflows(status=status, limit=limit, offset=len(seen))
+        seen += [item["id"] for item in page.items]
+        if not page.items:
+            assert page.total == len(seen)
+            return seen
+
+
+async def _save_workflows(persistence, ids: list[str], *, pause: float = 0.0) -> None:
+    for workflow_id in ids:
+        document = {"id": workflow_id, "definition": {}, "state": {}, "status": "running"}
+        await persistence.save_workflow_state(workflow_id, document)
+        await asyncio.sleep(pause)
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_workflows_are_listed_newest_first_in_stable_pages(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    ids = [f"wf{(index * 7) % 20:02}" for index in range(20)]  # not in creation order
+    await _save_workflows(persistence, ids, pause=0.005)
+    # A later save changes neither the position nor the creation time.
+    for workflow_id in (ids[0], ids[9]):
+        document = await persistence.get_workflow_state(workflow_id)
+        await persistence.save_workflow_state(workflow_id, {**document, "status": "completed"})
+
+    assert await _list_all(persistence) == ids[::-1]
+    running = [i for i in reversed(ids) if i not in (ids[0], ids[9])]
+    assert await _list_all(persistence, "running") == running
+    assert await _list_all(persistence, "completed") == [ids[9], ids[0]]
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS[1:], indirect=True)
+async def test_workflows_created_at_the_same_time_keep_their_order(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    ids = [f"wf{(index * 7) % 20:02}" for index in range(20)]
+    await _save_workflows(persistence, ids)
+    if hasattr(persistence, "client"):
+        created = persistence.key("wf", "created")
+        await persistence.client.zadd(created, dict.fromkeys(ids, 1.0))
+    elif hasattr(persistence, "_db"):
+        await persistence._db.run(
+            lambda: persistence._db.execute("UPDATE workflows SET created_at=1")
+        )
+    else:
+        await persistence._execute("UPDATE tf_workflows SET created_at=1")
+    assert await _list_all(persistence) == sorted(ids, reverse=True)
+    document = await persistence.get_workflow_state("wf05")
+    await persistence.save_workflow_state("wf05", document)
+    assert await _list_all(persistence) == sorted(ids, reverse=True)
+
+
+@pytest.mark.parametrize(
+    "stack", ["redis", pytest.param("redis-live", marks=pytest.mark.redis)], indirect=True
+)
+async def test_redis_lists_workflows_of_earlier_versions(stack):
+    """They have no creation time and can sit in the set of an old status."""
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    old = ["wf-b", "wf-c", "wf-a"]
+    await _save_workflows(persistence, old)
+    await persistence.client.delete(persistence.key("wf", "created"))
+    document = await persistence.get_workflow_state("wf-b")
+    await persistence.save_workflow_state("wf-b", {**document, "status": "completed"})
+    running = persistence.key("wf", "status", "running")
+    await persistence.client.sadd(running, "wf-b", "wf-missing")
+    await _save_workflows(persistence, ["new"])
+
+    assert await _list_all(persistence) == ["new", "wf-c", "wf-b", "wf-a"]
+    assert await _list_all(persistence, "running", limit=1) == ["new", "wf-c", "wf-a"]
+    # Listing repaired the set, so it is not read again next time.
+    assert await persistence.client.smembers(running) == {"new", "wf-c", "wf-a"}
+
+
+async def test_redis_status_repair_does_not_undo_a_concurrent_change(monkeypatch):
+    from taskflow.backends.redis import RedisPersistence
+
+    persistence = RedisPersistence(client=fake_redis_client())
+    await _save_workflows(persistence, ["wf"])
+    document = await persistence.get_workflow_state("wf")
+    await persistence.save_workflow_state("wf", {**document, "status": "failed"})
+    running = persistence.key("wf", "status", "running")
+    await persistence.client.sadd(running, "wf")
+    evaluate = persistence._eval
+
+    async def retried_meanwhile(*args):
+        monkeypatch.undo()
+        await persistence.save_workflow_state("wf", {**document, "status": "running"})
+        return await evaluate(*args)
+
+    monkeypatch.setattr(persistence, "_eval", retried_meanwhile)
+    await persistence.list_workflows(status="running")
+    assert (await persistence.list_workflows(status="running")).total == 1
+
+
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_iter_workflows_survives_status_changes(stack):
     """Nothing is skipped or repeated while the listed workflows change status."""

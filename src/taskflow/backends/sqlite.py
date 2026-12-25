@@ -1737,7 +1737,7 @@ class SQLitePersistence:
             total_row = self._db.query(f"SELECT COUNT(*) AS n FROM workflows {where}", params)
             total = int(total_row[0]["n"]) if total_row else 0
             rows = self._db.query(
-                f"SELECT document_json FROM workflows {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                f"SELECT document_json FROM workflows {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             )
             return Page(items=[load_workflow_document(r["document_json"]) for r in rows], total=total, offset=offset, limit=limit)
