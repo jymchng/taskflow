@@ -87,6 +87,12 @@ versions follow [Semantic Versioning](https://semver.org).
   newest first, instead of `WorkflowRecord` objects, which made
   `GET /api/workflows` return 500. The protocol documents the item type and
   the contract suite checks it on every backend.
+- Workflows: a `map_over` step over an empty collection succeeds instead of
+  never finishing, ordered map results and `wait_for_event` payloads are
+  passed to dependent steps as documented, and a `wait_for_event` entry step
+  suspends the workflow instead of being run immediately. A step without
+  declared `args` that follows a map or wait step now receives that result as
+  its first argument.
 
 ### Performance
 

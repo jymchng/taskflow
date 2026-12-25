@@ -25,6 +25,10 @@ Sequential steps chain implicitly (documented chaining rule):
   return value as its first argument;
 - a step with **multiple** dependencies (a join) and no declared args receives
   the ordered list of all parent results;
+- a `map_over` parent's result is the list of its members' results in item
+  order (`[]` for an empty collection, which succeeds without running anything);
+- a `wait_for_event` parent's result is the event payload, which is `{}` for an
+  event emitted without one; a manual resume has no result;
 - entry steps without declared args receive the workflow inputs
   (`run_workflow(workflow, **inputs)`).
 
@@ -128,8 +132,10 @@ workflow = Workflow(steps=[Step(task=resize, map_over=[640, 1280, 1920])])
 
 - **Saga compensation** is persisted; compensations run strictly in reverse
   completion order and record `compensated` or `compensation_failed` per step.
-- **Suspension** resumes when the awaited application event is emitted (its
-  payload becomes the step result) or an operator calls
+- **Suspension** also applies to an entry step: the workflow parks right after
+  it starts. The whole workflow is suspended, so parallel siblings that are not
+  running yet start after the resume. It resumes when the awaited application
+  event is emitted (its payload becomes the step result) or an operator calls
   `await scheduler.resume_workflow(workflow_id)`.
 - **Failed-node retry** (`scheduler.retry_workflow(id)` or `handle.retry()`)
   resets failed/skipped nodes without re-running successes.
