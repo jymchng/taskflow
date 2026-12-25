@@ -77,6 +77,20 @@ class BaseExecutor:
             return True
         return False
 
+    async def abandon_execution(self, execution_id: str, *, timeout: float) -> bool:
+        """Cancel an in-flight attempt and wait for it to unwind.
+
+        Returns ``False`` when the attempt is still running after *timeout*
+        (it suppresses cancellation). For thread and process kinds only the
+        awaiting side unwinds; the callable itself cannot be terminated.
+        """
+        task = self._running.get(execution_id)
+        if task is None:
+            return True
+        await self.cancel_execution(execution_id)
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        return bool(done)
+
     # ------------------------------------------------------------------ #
     async def _guarded_execute(
         self,
@@ -109,7 +123,8 @@ class BaseExecutor:
         except asyncio.CancelledError:
             # The awaiting worker coroutine was cancelled (e.g. worker
             # shutdown); the attempt task keeps running until explicitly
-            # cancelled via cancel_execution() or drained in stop().
+            # cancelled via cancel_execution()/abandon_execution() or drained
+            # in stop().
             raise
 
 

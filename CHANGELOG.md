@@ -43,6 +43,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- Tasks running when their worker crashed, or that outlived `drain_grace`, are
+  no longer lost. A redelivered message whose invocation is still `RUNNING` is
+  deferred instead of acked (new `deferred` worker counter), and a draining
+  worker cancels the attempt and returns the invocation to `QUEUED` before
+  requeueing its message. See `docs/architecture/guarantees.md`.
 - PostgreSQL backend parity found by running the contract suites against a
   live server: rows are now mapped to dictionaries consistently, delayed
   messages become claimable when due, the transactional outbox insert matches

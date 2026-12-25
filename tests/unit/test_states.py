@@ -21,6 +21,7 @@ def test_happy_path_transitions():
         (TaskState.QUEUED, TaskState.CLAIMED),
         (TaskState.CLAIMED, TaskState.RUNNING),
         (TaskState.RUNNING, TaskState.SUCCEEDED),
+        (TaskState.RUNNING, TaskState.QUEUED),
     ]
     for current, new in path:
         assert can_transition(current, new)
