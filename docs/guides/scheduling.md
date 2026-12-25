@@ -38,10 +38,21 @@ await scheduler.schedule_cron(cleanup, cron="0 */6 * * *")
 ```
 
 Five-field expressions with ranges, steps, lists, month/weekday names, the
-cron dom/dow OR rule, and timezone-aware evaluation (DST: nonexistent local
-times resolve with fold=0 semantics — documented in
-`scheduler/cron.py`). Six-field/extended syntax delegates to croniter when
-`taskflow[cron]` is installed.
+cron dom/dow OR rule, and timezone-aware evaluation. Six-field/extended syntax
+delegates to croniter when `taskflow[cron]` is installed; it follows the same
+timezone and DST rules.
+
+When clocks change, each instant fires at most once:
+
+| Clocks | Expression | Behaviour |
+|---|---|---|
+| Forward (02:00 → 03:00) | `30 2 * * *` | the skipped time runs one shift later, at 03:30 (fold=0 semantics) |
+| Back (02:00 → 01:00) | `*/15 * * * *`, `0 * * * *`, `*/30 1 * * *` | runs through both passes of the repeated hour |
+| Back (02:00 → 01:00) | `30 1 * * *`, `0,30 1 * * *` | fixed local times fire once, in the first pass |
+
+An expression runs through both passes when its minute or hour field starts
+with `*`, or its hour field covers the whole day (the vixie-cron convention).
+Use `timezone="UTC"` for schedules that must ignore clock changes.
 
 ## Calendar rules
 

@@ -56,6 +56,14 @@ versions follow [Semantic Versioning](https://semver.org).
   schedules. A one-shot dropped by `skip` has its invocation cancelled, and a
   one-shot whose invocation was already started or cancelled is not
   dispatched again.
+- Cron and daylight saving time: when clocks go back, periodic expressions such
+  as `*/15 * * * *` run through both passes of the repeated hour instead of
+  pausing for it, and a schedule first evaluated inside that hour no longer
+  fires on every tick. Fixed local times such as `30 1 * * *` still fire once.
+  When clocks go forward, no skipped local time is dropped any more.
+- Six-field cron expressions (croniter) are evaluated in the schedule's
+  timezone. They were evaluated in UTC, so **their fire times change** for
+  schedules in any other timezone.
 
 ### Performance
 
