@@ -163,8 +163,9 @@ load as before, with the values already turned into strings and lists.
 During a rolling upgrade, older instances read the plain values, as they always
 did, and carry the typed ones along, so a step enqueued by an older instance
 still gets strings and lists while one enqueued by an upgraded instance gets the
-real types. If a process cannot import an enum or model class, it sees the plain
-value and logs a warning; the typed copy is kept for the others.
+real types. If a process cannot import an enum or model class, or the
+class no longer accepts the stored value, it sees the plain value and logs a
+warning; the typed copy is kept for the others.
 
 ### Wait steps
 

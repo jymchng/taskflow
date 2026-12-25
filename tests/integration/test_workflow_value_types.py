@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any
+from typing import Any, ClassVar
 from uuid import UUID
 
 import pytest
@@ -41,6 +41,16 @@ class Color(Enum):
 class Point:
     x: int
     at: datetime
+
+
+@dataclass
+class Amount:
+    value: int
+    limit: ClassVar[int] = 100
+
+    def __post_init__(self) -> None:
+        if self.value > self.limit:
+            raise ValueError("over the limit")
 
 
 WHEN = datetime(2027, 3, 14, 9, 30, tzinfo=UTC)
@@ -276,6 +286,37 @@ def test_unknown_class_stays_plain_and_is_not_lost(monkeypatch) -> None:
         assert values == {"color": "Color.RED", "at": WHEN}
         saved = dump_workflow_document(loaded)
     assert same(load_workflow_document(saved), _document(color=Color.RED, at=WHEN))
+
+
+def test_value_its_class_no_longer_accepts_stays_plain_and_is_not_lost(monkeypatch) -> None:
+    stored = dump_workflow_document(_document(amount=Amount(50)))
+    with monkeypatch.context() as stricter:
+        stricter.setattr(Amount, "limit", 10)
+        loaded = load_workflow_document(stored)
+        assert loaded["definition"]["steps"][0]["args"] == [{"amount": "Amount(value=50)"}]
+        saved = dump_workflow_document(loaded)
+    assert same(load_workflow_document(saved), _document(amount=Amount(50)))
+
+
+async def test_unreadable_value_does_not_affect_other_workflows(scheduler, monkeypatch) -> None:
+    unreadable = await scheduler.run_workflow(
+        Workflow(
+            name="unreadable",
+            steps=[
+                Step(wait_for_event="other", name="wait"),
+                Step("later", name="later", args=(Amount(50),)),
+            ],
+        )
+    )
+    waiting = await scheduler.run_workflow(
+        Workflow(name="waiting", steps=[Step(wait_for_event="go", name="wait")])
+    )
+    monkeypatch.setattr(Amount, "limit", 10)
+    await scheduler.emit_event("go", {})
+    assert (await waiting.status())["status"] == "completed"
+    assert (await scheduler.list_workflows()).total == 2
+    await scheduler._workflows.recover()
+    assert (await unreadable.status())["status"] == "suspended"
 
 
 def test_values_without_a_typed_form_are_stored_as_text() -> None:
