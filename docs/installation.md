@@ -42,15 +42,18 @@ With the default prefix (`~/.local`):
 | taskflow tool environment | `~/.local/share/uv/tools/taskflow/` |
 | `taskflow` executable | `~/.local/bin/taskflow` |
 
+With `--no-uv` and no `uv`, the environment is a virtualenv in
+`~/.local/share/taskflow/venv/` instead.
+
 The installer is idempotent: re-running it reuses or upgrades the existing
-tool instead of creating duplicates, and it only ever touches the
-`taskflow` tool directory inside the prefix.
+tool instead of creating duplicates. It replaces a broken virtualenv only if it
+made that one itself; otherwise it stops and names the directory.
 
 ## Options
 
 ```
---version <ver>     taskflow version to install (default: latest release)
---from-source <p>   install from a local checkout instead of the package index
+--version <ver>     install this release from GitHub, e.g. 0.3.0
+--from-source <p>   install from this checkout (default: the one install.sh is in)
 --prefix <dir>      install prefix (default: ~/.local)
 --system            opt in to a system-wide install using sudo/root
 --dry-run           show what would happen without changing anything
@@ -61,9 +64,9 @@ tool instead of creating duplicates, and it only ever touches the
 Examples:
 
 ```bash
-./scripts/install.sh                          # latest taskflow from the package index
+./scripts/install.sh                          # the checkout the script is in
 ./scripts/install.sh --version 0.3.0          # a pinned release
-./scripts/install.sh --from-source .          # this checkout, built as a wheel
+./scripts/install.sh --from-source ../other   # another checkout, built as a wheel
 ./scripts/install.sh --prefix "$HOME/.taskflow"  # everything under a custom prefix
 ./scripts/install.sh --dry-run                # print the plan, change nothing
 ```
@@ -76,11 +79,13 @@ exist elsewhere on `PATH`.
 
 The default install writes only inside your home directory and never calls
 `sudo`. If you point `--prefix` at a directory you cannot write to, the
-installer stops with an explanation instead of half-installing.
+installer stops with an explanation before it downloads anything.
 
 `--system` is the explicit opt-in for a machine-wide install. It re-runs the
-script through `sudo` (or requires root), defaults the prefix to
-`/usr/local`, and may use the system package manager. Use it for a shared
+script through `sudo` (or requires root) and defaults the prefix to
+`/usr/local`. Every user can run the result: a Python inside a private home
+directory is not used, and a uv-managed one goes to `<prefix>/share/taskflow/`.
+If `uv` is missing it goes to root's home directory. Use `--system` for a shared
 server or a container image; use the default for your own account.
 
 ## PATH setup
@@ -113,6 +118,10 @@ or simply remove the two paths:
 rm -rf "$HOME/.local/share/uv/tools/taskflow" "$HOME/.local/bin/taskflow"
 ```
 
+After a `--system` install, run these as root with `/usr/local` (or your prefix)
+in place of `$HOME/.local`, and also remove `/usr/local/share/taskflow`, which
+holds the managed Python if one was needed.
+
 If the installer fell back to pip (only possible with `--no-uv` and no `uv`),
 remove the dedicated virtual environment instead:
 
@@ -127,14 +136,23 @@ The installer prints the exact uninstall command for the method it used.
 If you already have Python 3.12+:
 
 ```bash
-pip install taskflow                 # core: memory + SQLite, no dependencies
-pip install "taskflow[web]"          # web console / remote submission API
-pip install "taskflow[all]"          # every runtime integration
+pip install -e .                     # core: memory + SQLite, no dependencies
+pip install -e ".[web]"              # web console / remote submission API
+pip install -e ".[all]"              # every runtime integration
 ```
 
-From a checkout use `pip install -e .` (optionally with an extra such as
-`".[redis]"`). See [getting_started.md](getting_started.md) for the first
-task and [pyproject.toml](../pyproject.toml) for the full extras list.
+Without a checkout, install a release by its tag:
+
+```bash
+pip install "taskflow[web] @ https://github.com/jymchng/taskflow/archive/refs/tags/v0.3.0.tar.gz"
+```
+
+> **Do not run `pip install taskflow` in a new environment.** That name on PyPI
+> is OpenStack's unrelated TaskFlow library. Once this project is installed,
+> `pip install "taskflow[redis]"`, as the CLI's hints suggest, adds the extra to
+> it and does not replace it.
+
+See [getting_started.md](getting_started.md) for the first task and [pyproject.toml](../pyproject.toml) for the full extras list.
 
 ## Troubleshooting
 
@@ -157,7 +175,7 @@ home, or use `--system`.
 
 **Unsupported OS**
 Only Linux (including WSL) and macOS are supported. On other systems use
-`pip install taskflow` with your own Python 3.12+.
+[pip](#pip--uv) with your own Python 3.12+.
 
 **Want to see the plan first?**
 Run with `--dry-run`; nothing is downloaded or written.
