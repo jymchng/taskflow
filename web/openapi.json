@@ -1596,6 +1596,17 @@
           "attempts": {
             "type": "integer",
             "title": "Attempts"
+          },
+          "arguments_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Arguments Error"
           }
         },
         "type": "object",
@@ -1845,6 +1856,17 @@
           },
           "stats": {
             "$ref": "#/components/schemas/ScheduleStats"
+          },
+          "arguments_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Arguments Error"
           }
         },
         "type": "object",
@@ -2301,6 +2323,17 @@
               }
             ],
             "title": "Error"
+          },
+          "arguments_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Arguments Error"
           }
         },
         "type": "object",
