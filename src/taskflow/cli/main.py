@@ -476,24 +476,28 @@ async def _build_scheduler(args: argparse.Namespace) -> Any:
 
     config = SchedulerConfig.from_dict(scheduler_data) if scheduler_data else SchedulerConfig()
     config.builtin_worker = False  # CLI manages worker processes explicitly
-    scheduler = Scheduler(config=config)
-    if backend == "sqlite":
-        from taskflow.backends.sqlite import (
-            SQLiteCoordination,
-            SQLitePersistence,
-            SQLiteQueue,
-            SQLiteResultStore,
-        )
+    if backend != "sqlite":
+        return Scheduler(config=config)
 
-        path = scheduler_data.get("sqlite_path", "taskflow.sqlite3")
-        scheduler.queue = SQLiteQueue(path)
-        scheduler.persistence = SQLitePersistence(path)
-        scheduler.results = SQLiteResultStore(path)
-        scheduler.coordination = SQLiteCoordination(path)
-        from taskflow.limits.concurrency import LimitsEnforcer
+    from taskflow.backends.sqlite import (
+        SQLiteCoordination,
+        SQLitePersistence,
+        SQLiteQueue,
+        SQLiteResultStore,
+    )
 
-        scheduler.limits = LimitsEnforcer(coordination=scheduler.coordination, distributed=True)
-    return scheduler
+    config.validate()  # before the backends open (and create) the database file
+    path = scheduler_data.get("sqlite_path", "taskflow.sqlite3")
+    # Inject backends at construction: the dispatcher and the limits enforcer
+    # capture them there, so assigning attributes afterwards would leave
+    # dispatches going to a discarded in-memory queue.
+    return Scheduler(
+        config=config,
+        queue=SQLiteQueue(path),
+        persistence=SQLitePersistence(path),
+        results=SQLiteResultStore(path),
+        coordination=SQLiteCoordination(path),
+    )
 
 
 async def _run_command(args: argparse.Namespace) -> int:

@@ -45,6 +45,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 - Web console: an open dialog no longer moves keyboard focus when the page
   behind it re-renders, for example on each poll of a running submission.
+- CLI with `backend = "sqlite"`: worker retries, `task retry`,
+  `dead-letter retry` and schedule fires are dispatched to the configured
+  database. They went to a discarded in-memory queue, which left invocations
+  `queued` forever. `queue_limits`, `global_concurrency` and
+  `rate_wait_timeout` from the config file now also apply there.
 - PostgreSQL backend parity found by running the contract suites against a
   live server: rows are now mapped to dictionaries consistently, delayed
   messages become claimable when due, the transactional outbox insert matches
