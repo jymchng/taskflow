@@ -70,9 +70,6 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
-- Cancelling a task that a worker has claimed but not started, for example while it
-  waits for a concurrency slot, cancels it from any process. It was reported as
-  cancelled and ran all the same.
 - Cancelling a running task reports what happened. `cancel()`, `taskflow task
   cancel` and `DELETE /api/submissions/{id}` reported success for a task that
   runs in another process or was just finishing, although nothing stopped it.
@@ -84,6 +81,9 @@ versions follow [Semantic Versioning](https://semver.org).
   old one. Resuming no longer overwrites a concurrent change or repeats a run,
   drops a due run of a schedule that is already active, or runs a schedule once
   more after its `end_at`.
+- Cancelling a task that a worker has claimed but not started, for example while it
+  waits for a concurrency slot, cancels it from any process. It was reported as
+  cancelled and ran all the same.
 - A `sliding_window` rate limit lets waiting tasks run once the window has room.
   Their own polls counted as events, so at a short window none ever ran and each
   failed with `RateLimitExceededError` after `rate_wait_timeout`. On PostgreSQL,
