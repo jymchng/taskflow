@@ -37,6 +37,7 @@ class ScheduleSpec:
     options: dict[str, Any] = field(default_factory=dict)
     args: tuple[Any, ...] = ()
     kwargs: dict[str, Any] = field(default_factory=dict)
+    key: str | None = None  # identity of a @schedule() declaration on its task
 
 
 class Schedule:

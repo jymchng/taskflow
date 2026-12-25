@@ -71,6 +71,10 @@ backend is first-class: implement the protocol, pass the suite, ship it.
 - **Atomicity**: claims and CAS transitions must be atomic under concurrency —
   transactions (`FOR UPDATE SKIP LOCKED`), Lua scripts, or single-threaded
   primitives. Application-level check-then-write is not acceptable.
+- **Schedule writes**: implement `compare_and_save_schedule` atomically (insert
+  if absent, or update if the revision matches). Without it `@schedule()`
+  declarations still work, but a change made between the check and the write can
+  be overwritten.
 - **Clock**: use the backend clock in claim predicates where available
   (`now()`), so multi-host deployments tolerate drift.
 - **Leases**: expiry-based recovery is what makes worker crashes safe; a

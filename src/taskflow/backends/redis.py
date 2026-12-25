@@ -362,6 +362,26 @@ end
 return 1
 """
 
+# ARGV: expected revision ('' = must not exist), id, due time ('' = not due),
+# then field/value pairs.
+_LUA_COMPARE_AND_SAVE_SCHEDULE = """
+local key = KEYS[1]
+if ARGV[1] == '' then
+  if redis.call('EXISTS', key) == 1 then return 0 end
+else
+  local revision = redis.call('HGET', key, 'revision')
+  if not revision or cjson.decode(revision) ~= tonumber(ARGV[1]) then return 0 end
+end
+redis.call('HSET', key, unpack(ARGV, 4))
+if ARGV[3] ~= '' then
+  redis.call('ZADD', KEYS[2], ARGV[3], ARGV[2])
+else
+  redis.call('ZREM', KEYS[2], ARGV[2])
+end
+redis.call('SADD', KEYS[3], ARGV[2])
+return 1
+"""
+
 _LUA_RELEASE_SCHEDULE = """
 local key = KEYS[1]
 local current = redis.call('HGET', key, 'locked_by')
@@ -1355,7 +1375,46 @@ class RedisPersistence(_RedisBase):
         if existing is not None and record.revision == int(json.loads(existing)):
             # Mutation without an explicit revision bump: bump for the caller.
             record.revision += 1
-        mapping = {
+        mapping = self._schedule_mapping(record)
+        # One transaction: a due entry must never disagree with the stored status,
+        # or a concurrent resume could be dropped from the due set.
+        pipe = self.client.pipeline(transaction=True)
+        pipe.hset(key, mapping=self._encode_record(mapping))
+        if record.status is ScheduleStatus.ACTIVE and record.next_run_at is not None:
+            pipe.zadd(self.key("sch", "due"), {record.id: record.next_run_at.timestamp()})
+        else:
+            pipe.zrem(self.key("sch", "due"), record.id)
+        pipe.sadd(self.key("sch", "all"), record.id)
+        await pipe.execute()
+
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        mapping = self._schedule_mapping(record)
+        if expected_revision is not None:
+            mapping["revision"] = expected_revision + 1
+            # The claim belongs to the engine that holds it.
+            del mapping["locked_by"], mapping["lease_expires"]
+        due = record.status is ScheduleStatus.ACTIVE and record.next_run_at is not None
+        saved = await self._eval(
+            _LUA_COMPARE_AND_SAVE_SCHEDULE,
+            3,
+            self.key("sch", record.id),
+            self.key("sch", "due"),
+            self.key("sch", "all"),
+            "" if expected_revision is None else expected_revision,
+            record.id,
+            mapping["next_run_at"] if due else "",
+            *(part for field in self._encode_record(mapping).items() for part in field),
+        )
+        if not int(saved or 0):
+            return False
+        record.revision = mapping["revision"]
+        return True
+
+    @staticmethod
+    def _schedule_mapping(record: ScheduleRecord) -> dict[str, Any]:
+        return {
             "id": record.id,
             "task_name": record.task_name,
             "args": list(record.args),
@@ -1383,16 +1442,6 @@ class RedisPersistence(_RedisBase):
             "overlap_policy": record.overlap_policy,
             "tenant": record.tenant,
         }
-        # One transaction: a due entry must never disagree with the stored status,
-        # or a concurrent resume could be dropped from the due set.
-        pipe = self.client.pipeline(transaction=True)
-        pipe.hset(key, mapping=self._encode_record(mapping))
-        if record.status is ScheduleStatus.ACTIVE and record.next_run_at is not None:
-            pipe.zadd(self.key("sch", "due"), {record.id: record.next_run_at.timestamp()})
-        else:
-            pipe.zrem(self.key("sch", "due"), record.id)
-        pipe.sadd(self.key("sch", "all"), record.id)
-        await pipe.execute()
 
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         mapping = await self.client.hgetall(self.key("sch", schedule_id))

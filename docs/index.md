@@ -71,6 +71,7 @@ delivery semantics in production.
 - [0008](adr/0008-application-events-durable-log.md) — application events are a durable log, not the lifecycle bus.
 - [0009](adr/0009-overlap-policies-engine-enforced.md) — overlap policies are enforced by the scheduling engine.
 - [0010](adr/0010-rbac-at-admin-boundary.md) — RBAC is enforced at the administration boundary.
+- [0011](adr/0011-declared-schedule-identity.md) — a `@schedule()` declaration owns one stored schedule.
 
 ## Reports
 - [Acceptance matrix](acceptance.md) — every PRD criterion with its status (PASS/PARTIAL/NOT IMPLEMENTED) and the tests that verify it.

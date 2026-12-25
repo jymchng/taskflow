@@ -183,6 +183,21 @@ async def test_schedule_arguments_keep_their_types(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_compare_and_save_keeps_schedule_argument_types(stack):
+    persistence, _results, _coord = stack
+    await persistence.connect()
+    record = _due_schedule("typed", datetime.now(tz=UTC))
+    record.args = tuple(TYPED_VALUES.values())
+    record.kwargs = dict(TYPED_VALUES)
+    assert await persistence.compare_and_save_schedule(record, expected_revision=None)
+    for _ in ("inserted", "updated"):
+        loaded = await persistence.get_schedule("typed")
+        assert describe(loaded.args) == describe(record.args)
+        assert describe(loaded.kwargs) == describe(TYPED_VALUES)
+        assert await persistence.compare_and_save_schedule(loaded, expected_revision=loaded.revision)
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_cas_transitions(stack):
     persistence, _results, _coord = stack
     await persistence.connect()

@@ -159,6 +159,14 @@ versions follow [Semantic Versioning](https://semver.org).
   executed. `deploy/k8s/taskflow.yaml` runs the scheduler and worker in one pod
   on a persistent volume instead of a separate in-memory store per pod. Redis
   gets a valid `noeviction` policy.
+- `@schedule()` declarations no longer add another copy of their schedule to a
+  persistent store on every scheduler start, where all copies fired. Each
+  declaration has one schedule, also when several schedulers start together; a
+  changed declaration updates it, and pauses, run counts and console edits
+  survive restarts. New `@schedule(key=...)` names a declaration. Copies left
+  by earlier versions are reported, never deleted: see "Copies left by earlier
+  versions" in `docs/guides/scheduling.md` before upgrading. PostgreSQL
+  processes starting together no longer deadlock while creating the tables.
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.

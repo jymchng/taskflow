@@ -1075,6 +1075,30 @@ class PostgresPersistence(_PGBase):
 
         await self._transaction(txn)
 
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        row = _schedule_to_row(record, self._serializer)
+        if expected_revision is None:
+            marks = ", ".join(["%s"] * len(row))
+            status_msg = await self._execute(
+                f"""INSERT INTO tf_schedules ({', '.join(row)}) VALUES ({marks})
+                    ON CONFLICT (id) DO NOTHING""",
+                list(row.values()),
+            )
+            return _update_count(status_msg) > 0
+        row["revision"] = expected_revision + 1
+        columns = [c for c in row if c not in _SCHEDULE_CLAIM_COLUMNS]
+        status_msg = await self._execute(
+            f"""UPDATE tf_schedules SET {', '.join(f'{c}=%s' for c in columns)}
+                WHERE id=%s AND revision=%s""",
+            [*(row[c] for c in columns), record.id, expected_revision],
+        )
+        if _update_count(status_msg) == 0:
+            return False
+        record.revision = expected_revision + 1
+        return True
+
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None:
         row = await self._fetchone("SELECT * FROM tf_schedules WHERE id=%s", (schedule_id,))
         return _row_to_schedule(row, self._serializer) if row else None
@@ -2032,6 +2056,10 @@ def _row_to_execution(row: dict[str, Any]) -> ExecutionRecord:
         fence=int(row["fence"]),
         lease_expires_at=_ts("lease_expires"),
     )
+
+
+#: Written by claims and releases only.
+_SCHEDULE_CLAIM_COLUMNS = frozenset({"id", "locked_by", "lease_expires"})
 
 
 def _schedule_to_row(record: ScheduleRecord, serializer: JSONSerializer) -> dict[str, Any]:

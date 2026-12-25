@@ -127,6 +127,9 @@ A `fire_all` backlog is dispatched under one such claim, verified by
 `test_backlog_is_dispatched_once_by_two_schedulers`. If the scheduler crashes
 part-way, or the claim lease expires first, fires can be dispatched again.
 
+A `@schedule()` declaration has one stored schedule however many schedulers
+start, and however often: see [scheduling](../guides/scheduling.md#declaring-schedules-in-code).
+
 ## Clock drift
 
 Claim and misfire predicates compare against the **backend clock** where the

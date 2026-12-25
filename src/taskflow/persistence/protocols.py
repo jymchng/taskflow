@@ -226,6 +226,18 @@ class PersistenceBackend(Protocol):
 
     # -- schedules -------------------------------------------------------
     async def save_schedule(self, record: ScheduleRecord) -> None: ...
+    async def compare_and_save_schedule(
+        self, record: ScheduleRecord, *, expected_revision: int | None
+    ) -> bool:
+        """Save *record* only if the stored one is as expected, atomically.
+
+        ``None`` expects that no schedule has this id; otherwise the stored
+        revision must equal ``expected_revision``. On success the revision is
+        incremented (an insert keeps the record's own) and ``True`` returned;
+        ``False`` means nothing was written. An update never changes the claim
+        (``locked_by`` and its lease), which belongs to the engine holding it.
+        """
+        ...
     async def get_schedule(self, schedule_id: str) -> ScheduleRecord | None: ...
     async def list_schedules(
         self, *, status: Any | None = None, limit: int = 100, offset: int = 0
