@@ -486,7 +486,7 @@ class PostgresQueue(_PGBase):
             queue_pause=True,
             purge=True,
             capacity_limits=False,
-            fenced_reject=True,
+            fenced_claims=True,
         )
 
     async def health(self) -> dict[str, Any]:
@@ -596,13 +596,11 @@ class PostgresQueue(_PGBase):
             raise MessageNotFoundError(f"message {claimed.message.id} lease lost")
         return from_epoch(float(row["lease_expires"]))
 
-    async def acknowledge(self, message_id: str, *, queue: str) -> None:
-        status = await self._execute(
-            "DELETE FROM tf_messages WHERE id=%s AND queue=%s AND state='in_flight'",
-            (message_id, queue),
-        )
-        if "DELETE 0" in status:
-            raise MessageNotFoundError(f"message {message_id} is not in flight")
+    async def acknowledge(
+        self, message_id: str, *, queue: str, claim: ClaimedMessage | None = None
+    ) -> None:
+        # The same delete, with the same claim check, as dropping a message.
+        await self.reject(message_id, queue=queue, claim=claim)
 
     async def reject(
         self,

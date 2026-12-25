@@ -336,13 +336,13 @@ async def test_redis_purge_drops_messages_of_older_versions(queue):
     assert await queue.client.exists(queue.key("q", "q", "ready", "6")) == 0
 
 
-async def _claim_twice(queue):
+async def _claim_twice(queue, lease_seconds: float = 60):
     """Two claims of one message: the lease of the first expired."""
     await queue.enqueue(make_message("m"))
     stale = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=0.05)
     await asyncio.sleep(0.1)
     await queue.recover_expired()
-    current = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=60)
+    current = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=lease_seconds)
     assert stale is not None and current is not None
     return stale, current
 
@@ -352,7 +352,7 @@ STALE_REJECTS = [{"requeue": True}, {"requeue": True, "delay": 5.0}, {"requeue":
 
 @pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
 async def test_stale_reject_changes_nothing(queue):
-    assert queue.capabilities().fenced_reject
+    assert queue.capabilities().fenced_claims
     stale, current = await _claim_twice(queue)
     for kwargs in STALE_REJECTS * 2:  # retrying does not help either
         with pytest.raises(MessageNotFoundError):
@@ -384,3 +384,105 @@ async def test_reject_without_a_claim_settles_the_message_in_flight(queue):
     assert (await queue.stats("q")).ready == 1
     with pytest.raises(MessageNotFoundError):
         await queue.reject("m", queue="q", requeue=True)
+
+
+@pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
+async def test_stale_acknowledge_changes_nothing(queue):
+    stale, current = await _claim_twice(queue)
+    for _ in range(2):  # retrying does not help either
+        with pytest.raises(MessageNotFoundError):
+            await queue.acknowledge("m", queue="q", claim=stale)
+        assert (await queue.stats("q")).in_flight == 1
+    await queue.acknowledge("m", queue="q", claim=current)
+    assert (await queue.depths(["q"])) == {"q": 0}
+    with pytest.raises(MessageNotFoundError):
+        await queue.acknowledge("m", queue="q", claim=current)
+
+
+@pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
+async def test_stale_renewal_changes_nothing(queue):
+    stale, _current = await _claim_twice(queue, lease_seconds=0.3)
+    with pytest.raises(MessageNotFoundError):
+        await queue.renew_lease(stale, lease_seconds=60)
+    await asyncio.sleep(0.4)
+    # The refused renewal did not extend the lease of the new owner.
+    assert await queue.recover_expired() == 1
+
+
+@pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
+async def test_acknowledge_without_a_claim_settles_the_message_in_flight(queue):
+    await _claim_twice(queue)
+    await queue.acknowledge("m", queue="q")
+    assert (await queue.depths(["q"])) == {"q": 0}
+
+
+async def _assert_refused(queue, stale):
+    with pytest.raises(MessageNotFoundError):
+        await queue.reject("m", queue="q", requeue=True, claim=stale)
+    with pytest.raises(MessageNotFoundError):
+        await queue.renew_lease(stale, lease_seconds=60)
+    with pytest.raises(MessageNotFoundError):
+        await queue.acknowledge("m", queue="q", claim=stale)
+    assert (await queue.stats("q")).in_flight == 1
+
+
+@pytest.mark.parametrize("queue", QUEUE_BACKENDS, indirect=True)
+async def test_old_claim_does_not_match_a_message_enqueued_again(queue):
+    """A duplicate relay from the outbox enqueues a settled message id again."""
+    stale, current = await _claim_twice(queue)
+    await queue.acknowledge("m", queue="q", claim=current)
+    await queue.enqueue(make_message("m"))
+    again = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=60)
+    assert again.message.delivery_count == 1  # counted from the start, like the stale claim
+    await _assert_refused(queue, stale)
+    await queue.renew_lease(again, lease_seconds=60)
+    await queue.acknowledge("m", queue="q", claim=again)
+
+
+async def _claim_like_older_version(queue) -> None:
+    """Versions without the claims hash record only the lease and the count."""
+    client, processing = queue.client, queue.key("q", "q", "processing")
+    raw = await client.rpop(queue.key("q", "q", "ready", "0"))
+    assert raw is not None
+    await client.incr(processing + ":fence")
+    await client.zadd(processing, {raw: (await queue.now()).timestamp() + 60})
+    await client.hincrby(queue.key("q", "q", "deliveries"), "m", 1)
+
+
+@pytest.mark.parametrize("queue", REDIS_BACKENDS, indirect=True)
+async def test_redis_claims_shared_with_older_versions(queue):
+    await queue.enqueue(make_message("m"))
+    stale = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=60)
+    await queue.reject("m", queue="q", requeue=True)
+    await _claim_like_older_version(queue)
+    await _assert_refused(queue, stale)
+
+    # The older version's worker goes away; its message is claimed here again.
+    processing = queue.key("q", "q", "processing")
+    [raw] = await queue.client.zrange(processing, 0, -1)
+    await queue.client.zadd(processing, {raw: 1})
+    assert await queue.recover_expired() == 1
+    current = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=60)
+    await _assert_refused(queue, stale)
+    await queue.renew_lease(current, lease_seconds=60)
+    # A late acknowledge by an older version removes only the delivery count.
+    await queue.client.hdel(queue.key("q", "q", "deliveries"), "m")
+    await queue.acknowledge("m", queue="q", claim=current)
+
+
+@pytest.mark.parametrize("queue", REDIS_BACKENDS, indirect=True)
+async def test_redis_forgets_the_claims_of_settled_messages(queue):
+    for index, settle in enumerate(("ack", "drop", "requeue", "purge")):
+        await queue.enqueue(make_message(f"m{index}"))
+        claimed = await queue.dequeue(queues=["q"], timeout=1.0, lease_seconds=60)
+        assert await queue.client.hlen(queue.key("q", "q", "claims")) == 1
+        if settle == "ack":
+            await queue.acknowledge(claimed.message.id, queue="q", claim=claimed)
+        elif settle == "purge":
+            await queue.purge("q")
+        else:
+            await queue.reject(
+                claimed.message.id, queue="q", requeue=settle == "requeue", claim=claimed
+            )
+        assert await queue.client.exists(queue.key("q", "q", "claims")) == 0
+        await queue.purge("q")

@@ -97,11 +97,13 @@ versions follow [Semantic Versioning](https://semver.org).
   outbox no longer loses it. Outbox records are now always leased (30 seconds by
   default), so records left by a failed relay, also by earlier versions, are
   relayed again.
-- A worker that lost its lease can no longer requeue a message another worker is
-  already running. `QueueBackend.reject()` takes an optional `claim=` (what
-  `dequeue()` returned), and all built-in queues refuse a claim that is no longer
-  current with `MessageNotFoundError`. Third-party queues keep working unchanged;
-  they get the claim once they declare the new `fenced_reject` capability. On
+- A worker that lost its lease can no longer requeue, acknowledge or extend the
+  lease of a message another worker is already running. `QueueBackend.reject()` and
+  `acknowledge()` take an optional `claim=` (what `dequeue()` returned), and all
+  built-in queues refuse a claim that is no longer current with
+  `MessageNotFoundError`, also in `renew_lease()`. Third-party queues keep working
+  unchanged; they get the claim once they declare the new `fenced_claims`
+  capability. On
   PostgreSQL, `reject()` of a message that is not in flight now raises
   `MessageNotFoundError`, as on the other backends, instead of doing nothing.
 - Redis persistence: paused, disabled, completed or leased schedules no longer
