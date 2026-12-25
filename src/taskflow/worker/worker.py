@@ -168,7 +168,9 @@ class Worker:
             queue=scheduler.queue,
             worker_id=self._worker_id,
             interval=heartbeat_interval,
+            renew_slots=scheduler.limits.renew_slots,
         )
+        scheduler.limits.keep_slots_for(lease_seconds)
         self.counts: dict[str, int] = {
             "claimed": 0,
             "succeeded": 0,

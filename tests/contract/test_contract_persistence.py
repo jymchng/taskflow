@@ -1003,6 +1003,42 @@ async def test_coordination_lease_sets(stack):
 
 
 @pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
+async def test_lease_set_renewal_extends_only_present_members(stack):
+    _persistence, _results, coordination = stack
+    await coordination.connect()
+    for key, member in (("a", "e1"), ("a", "e2"), ("b", "e1")):
+        now = await coordination.now()
+        assert await coordination.lease_set_add(key, member, ttl=3600, now=now)
+    await coordination.lease_set_renew(
+        [("a", "e1"), ("b", "e1"), ("b", "released"), ("c", "unknown")],
+        ttl=-1,  # ends the renewed ones at once, which shows without waiting
+        now=await coordination.now(),
+    )
+    now = await coordination.now()
+    assert await coordination.lease_set_has("a", "e2", now=now)
+    assert await coordination.lease_set_count("a", now=now) == 1
+    assert await coordination.lease_set_count("b", now=now) == 0
+    assert await coordination.lease_set_count("c", now=now) == 0
+
+    # Longer than the first lease, and nothing that is not there is added.
+    now = await coordination.now()
+    assert await coordination.lease_set_add("d", "e1", ttl=1, now=now)
+    await coordination.lease_set_renew(
+        [("d", "e1"), ("d", "released")], ttl=3600, now=await coordination.now()
+    )
+    await asyncio.sleep(1.1)
+    now = await coordination.now()
+    assert await coordination.lease_set_has("d", "e1", now=now)
+    assert await coordination.lease_set_count("d", now=now) == 1
+
+    # A shorter lease in the same set does not shorten the others.
+    assert await coordination.lease_set_add("d", "short", ttl=0.05, now=now)
+    await asyncio.sleep(2.1)  # Redis keeps a key for a second more
+    now = await coordination.now()
+    assert await coordination.lease_set_count("d", now=now) == 1
+
+
+@pytest.mark.parametrize("stack", STACK_BACKENDS, indirect=True)
 async def test_sliding_window_counts_are_isolated_per_key(stack):
     _persistence, _results, coordination = stack
     await coordination.connect()

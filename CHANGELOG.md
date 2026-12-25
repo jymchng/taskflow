@@ -57,6 +57,11 @@ versions follow [Semantic Versioning](https://semver.org).
 
 ### Fixed
 
+- `max_concurrency`, `queue_limits` and `global_concurrency` hold for tasks that
+  run longer than 5 minutes. On SQLite, Redis and PostgreSQL such a task lost its
+  slots after that time, so more tasks ran than allowed. Workers now renew them
+  with each heartbeat. Custom coordination backends should add
+  `lease_set_renew`; without it they behave as before.
 - Queue, global and task concurrency slots are given back however an attempt
   ends. An attempt that failed waiting for its rate limit, or was stopped by
   shutdown while waiting, kept the slots it already had. Enough of these stopped

@@ -1314,6 +1314,15 @@ class MemoryCoordination:
             members = self._lease_sets.get(key, {})
             return members.pop(member, None) is not None
 
+    async def lease_set_renew(
+        self, leases: Sequence[tuple[str, str]], *, ttl: float, now: datetime
+    ) -> None:
+        async with self._lock:
+            for key, member in leases:
+                members = self._lease_sets.get(key, {})
+                if member in members:
+                    members[member] = now.timestamp() + ttl
+
     async def lease_set_count(self, key: str, *, now: datetime) -> int:
         async with self._lock:
             members = self._lease_sets.get(key, {})
