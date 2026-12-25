@@ -10,10 +10,11 @@ admin APIs. Actual resolution is the application's responsibility
 from __future__ import annotations
 
 import dataclasses
+import re
 from collections.abc import Mapping
 from typing import Any
 
-__all__ = ["REDACTED", "SECRET_KEY_PATTERN", "SecretRef", "redact_mapping"]
+__all__ = ["REDACTED", "SECRET_KEY_PATTERN", "SecretRef", "redact_mapping", "redact_url"]
 
 REDACTED = "***"
 
@@ -86,6 +87,28 @@ def redact_mapping(
         else:
             redacted[key_str] = value
     return redacted
+
+
+_URL_PASSWORD = re.compile(r"(\w*password=)[^&#]*", re.IGNORECASE)
+_DSN_PASSWORD = re.compile(
+    r"(\w*password\s*=\s*)('(?:\\.|[^'\\])*'?|(?:\\.|\S)*)", re.IGNORECASE | re.DOTALL
+)
+
+
+def redact_url(url: str) -> str:
+    """A database URL or ``key=value`` DSN with its passwords as ``***``.
+
+    Everything between the user name and the last ``@`` counts as the password,
+    so one with unescaped special characters is hidden as a whole too.
+    """
+    scheme, separator, rest = url.partition("://")
+    if not separator or not re.fullmatch(r"[\w+.-]+", scheme):
+        return _DSN_PASSWORD.sub(rf"\g<1>{REDACTED}", url)
+    userinfo, at, address = rest.rpartition("@")
+    user, colon, _ = userinfo.partition(":")
+    if colon:
+        userinfo = f"{user}:{REDACTED}"
+    return _URL_PASSWORD.sub(rf"\g<1>{REDACTED}", f"{scheme}://{userinfo}{at}{address}")
 
 
 SECRET_KEY_PATTERN = _SECRET_KEY_WORDS

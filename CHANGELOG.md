@@ -141,6 +141,11 @@ versions follow [Semantic Versioning](https://semver.org).
   `web/docs/focus.md`). Browser Back and Forward ask before they discard
   unsaved edits. A submission cancelled before it started reads "Never
   started", not "Not finished".
+- Security: `scheduler.health()` with the Redis backend returned the connection
+  URL including its password, and so did every readiness endpoint built on it.
+  The "cannot reach" errors of the Redis and PostgreSQL backends contained the
+  password as well. It is now shown as `***`. Change passwords that such an
+  endpoint or your logs may have exposed.
 - Web console, found in a real browser: long task names and database paths no
   longer widen pages at 375 px or cover the next field; Settings reports an API
   token as accepted only when a protected endpoint accepts it, and the
