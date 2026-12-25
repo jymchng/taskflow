@@ -14,6 +14,7 @@ WorkingDirectory=/opt/myapp
 ExecStart=/opt/myapp/.venv/bin/taskflow --config /etc/myapp/taskflow.toml worker start --app myapp.tasks --queues default,reports --concurrency 10
 KillSignal=SIGTERM
 TimeoutStopSec=45
+SuccessExitStatus=3
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1

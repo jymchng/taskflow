@@ -39,6 +39,9 @@ from taskflow.exceptions import (
 
 __all__ = ["main"]
 
+# The program ended while task code was still running.
+EXIT_CUT_OFF = 3
+
 #: Minimum interpreter supported by the package (see ``requires-python``).
 _REQUIRED_PYTHON = (3, 12)
 
@@ -598,6 +601,41 @@ async def _build_scheduler(loaded: _CliConfig) -> Any:
     )
 
 
+async def _finish_process(args: argparse.Namespace, scheduler: Any) -> int:
+    """Exit code after *scheduler* has stopped; may end the process at once.
+
+    Python cannot stop a thread, and waits for it at exit. Task code that is
+    still running would therefore keep the drained process alive. The process
+    is ended only when it is the ``taskflow`` program itself.
+    """
+    if not getattr(args, "own_process", False):
+        return 0
+    import asyncio
+    import logging
+    import threading
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # "did not finish joining"
+        await asyncio.get_running_loop().shutdown_default_executor(  # type: ignore[call-arg]
+            timeout=1.0
+        )
+    # Idle threads of the loop's pool have ended by now.
+    busy = sum(thread.name.startswith("asyncio_") for thread in threading.enumerate())
+    running = busy + scheduler.executor.active_count
+    if not running:
+        return 0
+    print(
+        f"warning: stopped, but the code of {running} task(s) was still running and was cut off; "
+        "unfinished tasks were requeued",
+        file=sys.stderr,
+    )
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(EXIT_CUT_OFF)
+
+
 async def _run_command(args: argparse.Namespace) -> int:
     if args.command == "version":
         if getattr(args, "json", False):
@@ -645,7 +683,7 @@ async def _run_command(args: argparse.Namespace) -> int:
             await worker.run()
         finally:
             await scheduler.stop()
-        return 0
+        return await _finish_process(args, scheduler)
 
     if args.command == "scheduler" and args.action == "start":
         loaded = _load_config(args.config)
@@ -663,7 +701,7 @@ async def _run_command(args: argparse.Namespace) -> int:
         print(f"scheduler {scheduler.scheduler_id} running; press Ctrl+C to stop")
         await stop.wait()
         await scheduler.stop(grace=10.0)
-        return 0
+        return await _finish_process(args, scheduler)
 
     scheduler = await _build_scheduler(_load_config(args.config))
     app = _import_app(getattr(args, "app", None))
@@ -1161,12 +1199,18 @@ def _print_workflow_graph(graph: dict[str, Any]) -> None:
             print(f"      ^-- depends on {dep}")
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI entry point."""
+def console_main() -> None:
+    """The ``taskflow`` program. Unlike :func:`main`, it owns the process."""
+    sys.exit(main(own_process=True))
+
+
+def main(argv: list[str] | None = None, *, own_process: bool = False) -> int:
+    """Run one CLI command and return its exit code."""
     import asyncio
 
     parser = _build_parser()
     args = parser.parse_args(argv)
+    args.own_process = own_process
     try:
         if args.command == "web":
             return _run_web(args)  # uvicorn runs its own event loop
@@ -1183,4 +1227,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover
-    sys.exit(main())
+    console_main()

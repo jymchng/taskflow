@@ -47,6 +47,7 @@ exits `1`. `--config` must precede the subcommand.
 | `0` | Success (or a healthy `doctor`). |
 | `1` | Operational error: bad config, unreachable backend, unknown id, failed check. |
 | `2` | Usage error: bad arguments, unknown command, destructive command without `--yes`. |
+| `3` | `worker start` or `scheduler start` stopped, but task code that could not be cancelled was still running and was cut off. Its unfinished tasks were requeued. |
 | `130` | Interrupted with Ctrl+C. `worker start`, `scheduler start` and `web serve` shut down gracefully instead and exit `0`. |
 
 Expected errors print a single `error:` line and, when a next step is known, a
