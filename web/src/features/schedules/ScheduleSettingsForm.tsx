@@ -213,6 +213,7 @@ export function ScheduleSettingsForm({ schedule }: { schedule: Schedule }) {
             {formError && (
               <ErrorState
                 compact
+                takeFocus
                 title="Couldn't update the schedule"
                 error={formError}
               />
