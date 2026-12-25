@@ -103,7 +103,7 @@ def test_changes_work_with_the_token(
 
 
 def test_without_a_configured_token_changes_stay_open(tmp_path: Path) -> None:
-    with TestClient(_app(tmp_path)) as client:
+    with TestClient(_app(tmp_path), base_url="http://localhost") as client:
         assert client.post("/api/schedules", json=INTERVAL).status_code == 201
 
 

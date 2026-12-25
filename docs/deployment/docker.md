@@ -166,6 +166,7 @@ The console reads `TASKFLOW_WEBADMIN_*` (see
 | `TASKFLOW_WEBADMIN_SCHEDULER` | `true` | Run the scheduler engine. |
 | `TASKFLOW_WEBADMIN_TITLE` | `taskflow web console` | API/UI title. |
 | `TASKFLOW_WEBADMIN_API_TOKEN` | unset (open) | Bearer token for every change and for submissions. |
+| `TASKFLOW_WEBADMIN_ALLOWED_HOSTS` | `localhost` and IP addresses; any name with a token | Comma-separated [host names](../web-console.md#host-names) to answer to. |
 
 The worker/scheduler CLI is configured with `--config taskflow.toml` (or
 JSON/YAML). `TASKFLOW_*` environment variables override the file, except for
@@ -223,6 +224,10 @@ task and `WorkerConfig.drain_grace` below it (compose uses 40 s / 30 s).
   move to a PostgreSQL-backed deployment.
 - **401 from the API** - `TASKFLOW_WEBADMIN_API_TOKEN` is set; send
   `Authorization: Bearer <token>`.
+- **`400 host_not_allowed`** - without a token the console answers to
+  `localhost` and IP addresses only. Add the name you use, such as a proxy's
+  public name or the compose service name `web`, to
+  `TASKFLOW_WEBADMIN_ALLOWED_HOSTS`.
 - **Wrong CPU architecture** - build on the target platform or use
   `docker buildx build --platform linux/amd64,linux/arm64`.
 

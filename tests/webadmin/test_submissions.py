@@ -336,7 +336,7 @@ def test_unknown_submission_is_404(client: TestClient) -> None:
 
 def test_open_access_when_no_token_configured(tmp_path: Path) -> None:
     app = create_app(Settings(data_dir=tmp_path / "open", tick_interval=0.05), tasks=[echo])
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         response = client.post(
             "/api/submissions", json={"task_name": "echo", "args": ["open"]}
         )

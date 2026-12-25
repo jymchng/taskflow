@@ -366,7 +366,7 @@ def test_next_runs_query_validation(client: TestClient) -> None:
 def test_scheduler_endpoints_without_running_engine(tmp_path: Path) -> None:
     settings = Settings(data_dir=tmp_path / "data", scheduler_enabled=False)
     app = create_app(settings)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         info = client.get("/api/scheduler")
         assert info.status_code == 200
         assert info.json()["running"] is False

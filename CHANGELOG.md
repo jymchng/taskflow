@@ -66,7 +66,8 @@ lost, stuck and repeated tasks. **Not strictly additive**: read
   editor, runs with live status, submissions, workflows with their step graph, and
   the JSON API behind them with an OpenAPI document. With
   `TASKFLOW_WEBADMIN_API_TOKEN` set, every change needs the token; viewing schedules,
-  runs and workflows does not. An edit keeps a paused schedule paused, and
+  runs and workflows does not. Without a token it answers only to `localhost` and IP
+  addresses; list other names in `TASKFLOW_WEBADMIN_ALLOWED_HOSTS`. An edit keeps a paused schedule paused, and
   `"max_runs": null` in a `PATCH` clears the limit. The package and the Docker image
   hold the API only; build the pages from `web/`. See `docs/web-console.md`.
 - Remote submission: `RemoteClient` and `taskflow remote` submit tasks to a running

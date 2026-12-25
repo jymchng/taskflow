@@ -664,6 +664,34 @@ class Scheduler:
         dispatched by the engine when due. Misfires follow the configured
         policy.
         """
+        return await self._schedule_once(
+            task,
+            args,
+            call_kwargs,
+            run_at=run_at,
+            misfire_policy=misfire_policy,
+            queue=queue,
+            correlation_id=correlation_id,
+            tenant=tenant,
+            tags=tags,
+            description=description,
+        )
+
+    async def _schedule_once(
+        self,
+        task: str | TaskDefinition | Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+        *,
+        run_at: datetime,
+        misfire_policy: str = "fire_once",
+        queue: str | None = None,
+        correlation_id: str | None = None,
+        tenant: str | None = None,
+        tags: Sequence[str] = (),
+        description: str | None = None,
+    ) -> TaskHandle:
+        """:meth:`schedule_once` for task arguments of any name."""
         await self._ensure_started()
         definition = self.registry.resolve(task)
         run_at_utc = to_utc(run_at)
@@ -674,7 +702,7 @@ class Scheduler:
             id=invocation_id,
             task_name=definition.name,
             args=args,
-            kwargs=dict(call_kwargs),
+            kwargs=dict(kwargs),
             queue=queue_name,
             priority=definition.priority,
             status=TaskState.SCHEDULED,
@@ -699,7 +727,7 @@ class Scheduler:
             tags=tuple(tags) or definition.tags,
             description=description,
             args=args,
-            kwargs=dict(call_kwargs),
+            kwargs=dict(kwargs),
             options={"invocation_id": invocation_id},
         )
         await self._create_schedule(definition.name, spec, invocation=invocation)

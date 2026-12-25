@@ -322,6 +322,10 @@ from a development version:
   a trigger is sent with it.
 - The console refuses request bodies above three times `payload_max_bytes` plus 64 KiB
   with `413 payload_too_large`.
+- Without a token, the console answers only to `localhost` and IP addresses. If you open it
+  under another name, such as a proxy's or a Docker service's, list the name in
+  `TASKFLOW_WEBADMIN_ALLOWED_HOSTS`. Others get `400 host_not_allowed`. See
+  [Host names](web-console.md#host-names).
 - `RemoteClient` no longer sends its token on when it is redirected to another server.
 - The console API returns 422 for invalid queue names and for numbers and dates out
   of range. Submissions report a bad queue name as `validation_error`, no longer as
