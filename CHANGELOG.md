@@ -91,6 +91,12 @@ versions follow [Semantic Versioning](https://semver.org).
   ignored. Precedence is flag, environment, file, default. Concurrency above
   `worker_concurrency` (default `10`) is no longer capped by the task executor.
   See `docs/cli.md`.
+- `payload_max_bytes` applies to every path that creates work. It was only
+  checked on schedule fires, where a refused fire was retried forever with
+  nothing but a log line; it is now recorded as a `FAILED` run. Refusals raise
+  the new `PayloadTooLargeError` (a `SerializationError`; 422
+  `payload_too_large` in the web console API). Lowering the limit no longer
+  blocks a pending `schedule_once` run. See `docs/guides/tasks.md`.
 - `SchedulerConfig.from_env()` parses dict fields such as
   `TASKFLOW_QUEUE_LIMITS` as JSON and rejects unrecognized booleans, which
   were read as `false`. `WorkerConfig.from_env()` is new.
@@ -188,6 +194,12 @@ versions follow [Semantic Versioning](https://semver.org).
 - `PersistenceBackend.save_workflow_state` takes `expected_revision` and returns
   whether it saved. Third-party backends must implement both.
 - Redis: a workflow is listed only under its current status.
+- Workflow wait steps: `wait_timeout` is enforced; a step with both a task and
+  `wait_for_event` runs its task after the event, with the payload as argument;
+  an event for another wait step is no longer lost while the workflow is
+  suspended. This also applies to workflows that are already suspended.
+- A workflow step that is being enqueued while the workflow is cancelled or
+  fails is now cancelled too, instead of running in a finished workflow.
 - Web console API: creating or updating a schedule with an invalid `queue` name
   returns 422 instead of storing it.
   Submissions report it as `validation_error` (was `invalid_submission`) and no

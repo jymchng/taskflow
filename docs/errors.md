@@ -17,6 +17,7 @@ TaskflowError
 ├── StateError
 │   └── InvalidTransitionError
 ├── SerializationError
+│   ├── PayloadTooLargeError      # new work over payload_max_bytes
 │   └── DeserializationError
 ├── BackendError
 │   ├── BackendUnavailableError

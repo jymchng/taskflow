@@ -28,6 +28,8 @@ class Headers:
     # Poison-message tracking (PRD 8.5): last failure signature + run length.
     POISON_SIGNATURE = "x-taskflow-poison-signature"
     POISON_COUNT = "x-taskflow-poison-count"
+    #: On an invocation: recorded as failed because its payload was too large.
+    PAYLOAD_REFUSED = "x-taskflow-payload-refused"
 
 
 @dataclass(slots=True)

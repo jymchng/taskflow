@@ -31,6 +31,9 @@ whenever a member task completes (the worker calls
   invocation. Once it is older than the dispatch lease, the next advance
   enqueues it again under the same id. ``recover`` (driven by the engine)
   provides that advance when no completion event will;
+* a reservation refused for its payload size fails its step or map member in
+  a transition of its own (a crash before that is recovered as above, and
+  refused again);
 * delivery of member tasks is at-least-once; workflow coordination itself is
   *not* a durable-execution engine and needs a running scheduler.
 """
@@ -56,7 +59,7 @@ from taskflow.events.events import (
     WorkflowStepStarted,
     WorkflowStepSucceeded,
 )
-from taskflow.exceptions import TaskflowError
+from taskflow.exceptions import PayloadTooLargeError, TaskflowError
 from taskflow.workflow.graph import validate_dependency_graph
 from taskflow.workflow.workflow import (
     Step,
@@ -67,6 +70,11 @@ from taskflow.workflow.workflow import (
 )
 
 logger = logging.getLogger("taskflow.workflow")
+
+#: Private ``Scheduler.enqueue`` option: this work was accepted earlier (a
+#: compensation, a node retry), so a payload limit lowered since must not
+#: refuse it.
+ACCEPTED_WORK = "_accepted_work"
 
 _TERMINAL_STEP_STATUSES = frozenset({"succeeded", "failed", "cancelled", "skipped"})
 # A workflow accepts new steps only while it can still make progress; terminal
@@ -191,6 +199,7 @@ class WorkflowRuntime:
             await self._cancel_invocation(workflow_id, invocation_id)
         first_error: Exception | None = None
         replaced: list[tuple[_Dispatch, str, str]] = []
+        refused: list[tuple[_Dispatch, str, str]] = []
         enqueued: list[tuple[_Dispatch, str]] = []
         revoked: set[str] = set()
         checked_at = time.monotonic()
@@ -209,6 +218,10 @@ class WorkflowRuntime:
                 continue
             try:
                 actual = await self._dispatch(workflow_id, document, dispatch)
+            except PayloadTooLargeError as exc:
+                # Enqueuing it again cannot help, unlike the errors below.
+                refused.append((dispatch, reserved, f"{type(exc).__name__}: {exc}"))
+                continue
             except Exception as exc:
                 # The reservation stays; it is retried once its lease expires.
                 logger.warning(
@@ -226,6 +239,8 @@ class WorkflowRuntime:
             await self._cancel_invocation(workflow_id, invocation_id)
         if replaced:
             await self._adopt(workflow_id, replaced)
+        if refused:
+            await self._fail_refused(workflow_id, refused)
         if first_error is not None:
             raise first_error
 
@@ -269,6 +284,29 @@ class WorkflowRuntime:
         await self._transition(workflow_id, change)
         await self.advance(workflow_id)  # they may have finished already
 
+    async def _fail_refused(
+        self, workflow_id: str, refused: list[tuple[_Dispatch, str, str]]
+    ) -> None:
+        """Fail the steps and map members whose payload was too large."""
+
+        async def change(document: dict[str, Any], effects: _Effects) -> bool:
+            steps = {step["name"]: step for step in document["definition"]["steps"]}
+            for dispatch, reserved, error in refused:
+                slot = dispatch.slot(document)
+                if slot.get("invocation_id") != reserved or slot["status"] != "running":
+                    continue  # cancelled or retried since
+                if await self._scheduler.persistence.get_invocation(reserved) is not None:
+                    continue  # enqueued by a process with a higher limit
+                slot.update(status="failed", error=error, invocation_id=None)
+                slot.pop("reserved_at", None)
+                if dispatch.kind == "step":
+                    step = steps[dispatch.step_name]
+                    self._step_transition(document, step, slot, "running", effects)
+            return True
+
+        await self._transition(workflow_id, change)
+        await self.advance(workflow_id)  # no completion event will do it
+
     async def recover(self, *, limit: int = 100) -> None:
         """Advance workflows whose completion event was lost; time out waits.
 
@@ -300,6 +338,8 @@ class WorkflowRuntime:
     async def start(self, workflow: Workflow, **inputs: Any) -> WorkflowHandle:
         workflow_id = new_id("wf")
         steps = workflow.steps
+        for step in steps:
+            self._check_step_payload(step, list(inputs.values()))
         document: dict[str, Any] = {
             "id": workflow_id,  # carried in-document so any backend can resume
             "definition": {
@@ -359,6 +399,7 @@ class WorkflowRuntime:
                     for entry in [*steps, spec]
                 ]
             )
+            self._check_step_payload(spec, document["definition"].get("inputs") or [])
             steps.append(spec)
             step_state[name] = self._initial_step_state(spec)
             return True
@@ -367,6 +408,27 @@ class WorkflowRuntime:
             return False
         await self.advance(workflow_id)
         return True
+
+    def _check_step_payload(self, step: dict[str, Any], inputs: list[Any]) -> None:
+        """Refuse a definition with arguments over the payload limit up front.
+
+        Arguments received from a previous step or an event are only known,
+        and checked, when the step is enqueued.
+        """
+        check = self._scheduler._check_payload
+        if step.get("compensation"):
+            check(step["compensation"], (), step.get("compensation_kwargs") or {})
+        if not step.get("task"):
+            return
+        args = step.get("args") or ()
+        kwargs = step.get("kwargs") or {}
+        if step.get("map_over") is not None and not args:
+            for item in step["map_over"]:
+                check(step["task"], (item,), kwargs)
+            return
+        if not args and not step.get("depends_on") and not step.get("wait_for_event"):
+            args = inputs
+        check(step["task"], args, kwargs)
 
     def _initial_step_state(self, step: dict[str, Any]) -> dict[str, Any]:
         info: dict[str, Any] = {
@@ -677,11 +739,13 @@ class WorkflowRuntime:
             for step in document["definition"]["steps"]:
                 info = step_state[step["name"]]
                 if info["status"] in ("failed", "skipped", "cancelled"):
+                    info["accepted"] = await self._was_accepted(info)
                     info["status"] = "pending"
                     info["invocation_id"] = None
                     info["error"] = None
                     info.pop("wait_deadline", None)
                     for member in info.get("fanout") or ():
+                        member["accepted"] = await self._was_accepted(member)
                         member["invocation_id"] = None
                         member["status"] = "pending"
             document["state"].pop("failed_by", None)
@@ -692,6 +756,18 @@ class WorkflowRuntime:
             return False
         await self.advance(workflow_id)
         return True
+
+    # ------------------------------------------------------------------ #
+    async def _was_accepted(self, slot: dict[str, Any]) -> bool:
+        """Whether this step or map member was ever really enqueued."""
+        if slot.get("accepted"):
+            return True
+        invocation_id = slot.get("invocation_id")
+        if not invocation_id:
+            return False
+        if slot.get("reserved_at") is None:
+            return True  # its invocation was seen
+        return await self._scheduler.persistence.get_invocation(invocation_id) is not None
 
     # ------------------------------------------------------------------ #
     # Visualization (PRD 16.4)
@@ -869,6 +945,8 @@ class WorkflowRuntime:
                     parent_args = [] if payload is None else [payload]
                 args = args or parent_args
         options = {**(kwargs.pop("options", None) or {}), "invocation_id": slot["invocation_id"]}
+        if dispatch.kind == "compensation" or slot.get("accepted"):
+            options[ACCEPTED_WORK] = True
         handle = await self._scheduler.enqueue(
             task, *args, options=options, **kwargs, **invoke_kwargs
         )

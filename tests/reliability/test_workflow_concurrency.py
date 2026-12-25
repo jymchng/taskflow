@@ -245,6 +245,68 @@ async def test_failed_enqueue_is_retried_after_the_lease(pair, monkeypatch) -> N
     assert await _enqueued(first) == {"a": 1, "join": 1}
 
 
+# -- payloads over the limit ------------------------------------------------------
+@pytest.mark.parametrize("fanout", [False, True], ids=["step", "map"])
+async def test_refused_payload_fails_its_step_once(pair, fanout) -> None:
+    """A limit lowered while the workflow waits: no reservation is left behind."""
+    first, _ = pair
+    big = "x" * 5_000
+    refused = Step(task="b", map_over=["ok", big]) if fanout else Step(task="b", args=(big,))
+    handle = await first.run_workflow(Workflow(steps=[Step(task="a"), refused]))
+    failures: list[Any] = []
+    for scheduler in pair:
+        scheduler.config.payload_max_bytes = 1_000
+        scheduler.subscribe(failures.append, "WorkflowStepFailed")
+    await _finish(first, "a")
+    await _advance_everywhere(pair, handle.id)
+
+    state = await handle.status()
+    step = state["state"]["steps"]["b"]
+    assert (state["status"], step["status"]) == ("failed", "failed")
+    assert "exceeding payload_max_bytes=1000" in step["error"]
+    slot = step["fanout"][1] if fanout else step
+    assert slot["invocation_id"] is None and "reserved_at" not in slot
+    assert len(failures) == 1
+    assert await _enqueued(first) == ({"a": 1, "b": 1} if fanout else {"a": 1})
+
+
+async def test_crash_before_failing_a_refused_step_is_recovered(pair, monkeypatch) -> None:
+    first, second = pair
+    steps = [Step(task="a"), Step(task="b", args=("x" * 5_000,))]
+    handle = await first.run_workflow(Workflow(steps=steps))
+    for scheduler in pair:
+        scheduler.config.payload_max_bytes = 1_000
+
+    async def died(*args: Any) -> None: ...
+
+    monkeypatch.setattr(first._workflows, "_fail_refused", died)
+    await _finish(first, "a")
+    await first._workflows.advance(handle.id)
+    assert (await handle.status())["state"]["steps"]["b"]["status"] == "running"
+
+    await second._workflows.recover()  # the lease has not expired
+    assert (await handle.status())["status"] == "running"
+    _expire_leases(monkeypatch)
+    await second._workflows.recover()
+    assert (await handle.status())["status"] == "failed"
+    assert await _enqueued(first) == {"a": 1}
+
+
+async def test_retried_step_stays_accepted_across_a_crash(pair, monkeypatch) -> None:
+    first, second = pair
+    handle = await first.run_workflow(Workflow(steps=[Step(task="b", args=("x" * 5_000,))]))
+    await _finish(first, "b", TaskState.FAILED)
+    await first._workflows.advance(handle.id)
+    for scheduler in pair:
+        scheduler.config.payload_max_bytes = 1_000
+    with monkeypatch.context() as patch:
+        _crash_before_enqueue(patch, first)
+        assert await first.retry_workflow(handle.id)
+    _expire_leases(monkeypatch)
+    await second._workflows.recover()
+    assert await _enqueued(first) == {"b": 2}
+
+
 async def test_engine_recovers_a_lost_completion_event(tmp_path, monkeypatch) -> None:
     """The worker dies after acking the last member and before advancing."""
     scheduler = Scheduler(config=fast_config(cleanup_interval=0.1))
