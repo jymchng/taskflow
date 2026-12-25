@@ -69,6 +69,12 @@ versions follow [Semantic Versioning](https://semver.org).
 - Web console: editing the interval of a fixed-delay schedule
   (`fixed_rate: false`) keeps it fixed-delay instead of silently switching it
   to fixed rate.
+- Scheduler: the first fire of a schedule is no longer lost when the engine
+  reaches it late (after a restart or a slow tick). It now follows the
+  schedule's misfire policy for one-shot, cron, calendar and interval
+  schedules. A one-shot dropped by `skip` has its invocation cancelled, and a
+  one-shot whose invocation was already started or cancelled is not
+  dispatched again.
 
 ### Performance
 

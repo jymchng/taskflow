@@ -72,7 +72,11 @@ its `misfire_policy`:
 | `fire_all` | run every missed fire, capped by `misfire_catchup_limit` (latest kept) |
 
 A fire within `misfire_grace_seconds` of its scheduled time is normal
-operation, not a misfire. Configure globally
+operation, not a misfire. The policy also covers a schedule's very first fire:
+if the engine reaches it late (for example after a restart), it is resolved
+like any other. A one-shot dropped by `skip` has its invocation `cancelled`.
+A one-shot invocation that was already started or cancelled is not dispatched
+again. Configure globally
 (`SchedulerConfig.misfire_*`) or per schedule (`misfire_policy=`).
 
 ## Managing schedules
