@@ -1,13 +1,17 @@
 # Deployment: Docker & Docker Compose
 
-Container assets live at the repository root:
+The console stack lives at the repository root; a stack without the console is
+in `deploy/`:
 
 | File | Purpose |
 | --- | --- |
 | `Dockerfile` | Multi-stage image: a builder produces the wheel, a slim runtime installs it. |
 | `.dockerignore` | Keeps the context to what the wheel build needs. |
 | `docker-compose.yml` | Reference stack: `web`, `worker`, `postgres`, `redis`. |
-| `deploy/compose/taskflow.toml` | Worker configuration used by the compose stack. |
+| `deploy/docker-compose.yml` | [Scheduler and workers](#scheduler-and-workers-without-the-console) without the console. |
+| `deploy/Dockerfile` | Image for that stack; also contains `examples/`. |
+| `deploy/compose/taskflow.toml` | Worker configuration used by both compose stacks. |
+| `deploy/compose/scheduler.toml` | Scheduler configuration used by `deploy/docker-compose.yml`. |
 
 ## What the image contains
 
@@ -98,8 +102,8 @@ Services:
   It shares the SQLite database with `web` and runs with the scheduler engine
   off (`deploy/compose/taskflow.toml`), so it only executes queued work.
 - **postgres** - `postgres:16-alpine`, health-checked, `postgres-data` volume.
-- **redis** - `redis:7-alpine` with `--noeviction --appendonly yes`,
-  health-checked, `redis-data` volume.
+- **redis** - `redis:7-alpine` with `--maxmemory-policy noeviction
+  --appendonly yes`, health-checked, `redis-data` volume.
 - Worker startup is gated on healthy `web`, `postgres` and `redis`
   (`depends_on.condition`), and `stop_grace_period: 40s` leaves room for
   `WorkerConfig.drain_grace` (30 s) on SIGTERM.
@@ -117,6 +121,28 @@ Services:
   TLS termination or auth proxy in front of it.
 - The console's built-in worker is still enabled, so it also executes tasks;
   run the external worker for scale, not for correctness.
+
+## Scheduler and workers without the console
+
+```bash
+docker compose -f deploy/docker-compose.yml up --build
+docker compose -f deploy/docker-compose.yml exec worker \
+  taskflow --config /etc/taskflow/taskflow.toml task list
+```
+
+- **schedules** - creates the database and a demo schedule
+  (`reports.generate`, every 10 s), then exits. Repeating it adds nothing.
+- **scheduler** - fires due schedules; it executes nothing itself.
+- **worker** - two replicas that execute the queued runs.
+
+All of them open one SQLite file on the `taskflow-data` volume. That works
+across containers on one host, not across hosts, and SQLite allows one writer
+at a time. `--profile backends` also starts Redis and PostgreSQL for your own
+application code; the services above do not use them.
+
+Create schedules from a check-first step like `examples/distributed/schedules.py`,
+not with `@schedule()`: with a persistent store, the decorator adds another copy
+of the schedule on every scheduler start, and each copy fires.
 
 ## Environment variables
 

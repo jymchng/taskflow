@@ -55,6 +55,11 @@ versions follow [Semantic Versioning](https://semver.org).
   live server: rows are now mapped to dictionaries consistently, delayed
   messages become claimable when due, the transactional outbox insert matches
   its placeholders, and `PostgresCoordination` gained `connect()`/`now()`.
+- Deployment assets: `deploy/docker-compose.yml` builds and starts again, and
+  its scheduler and workers share one SQLite database, so scheduled tasks are
+  executed. `deploy/k8s/taskflow.yaml` runs the scheduler and worker in one pod
+  on a persistent volume instead of a separate in-memory store per pod. Redis
+  gets a valid `noeviction` policy.
 - Redis backend parity: `save_schedule` bumps the revision like the other
   backends, outbox records expose `attempts`/`last_error`, and
   `mark_outbox_sent` also clears recovered (pending) outbox entries.

@@ -1,0 +1,10 @@
+# Replaces the root .dockerignore for deploy/Dockerfile (BuildKit): this image
+# also ships examples/, which the root file excludes.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src
+!examples
+**/__pycache__
+**/*.sqlite3*

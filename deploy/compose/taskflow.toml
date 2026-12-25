@@ -1,9 +1,10 @@
-# Worker configuration for the reference compose stack.
+# Worker configuration for the reference compose stacks (docker-compose.yml and
+# deploy/docker-compose.yml).
 #
-# The SQLite database is the same file the `web` service uses (the
-# `taskflow-data` volume), so this worker executes runs scheduled by the
-# console. The scheduler engine stays off here: `web` owns firing schedules,
-# the worker only claims and executes queued invocations.
+# The SQLite database is the same file the `web` or `scheduler` service uses
+# (the `taskflow-data` volume), so this worker executes the runs they schedule.
+# The scheduler engine stays off here: that service owns firing schedules, the
+# worker only claims and executes queued invocations.
 
 [taskflow]
 backend = "sqlite"
